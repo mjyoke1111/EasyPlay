@@ -1,13 +1,19 @@
 <p align="center">
-  <img src="docs/assets/brand/banner.png" alt="easyPLAY — Universal Cinema Media Player" width="100%">
+  <img src="docs/assets/brand/banner.png" alt="easyPLAY — One cinema-grade player for every screen" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/assets/brand/logo.svg" alt="easyPLAY logo" width="68" height="68">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/logo-lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/logo-lockup-light.svg">
+    <img src="docs/assets/brand/logo-lockup-dark.svg" alt="easyPLAY — Universal Cinema Player v3.9.10" width="320" height="58">
+  </picture>
 </p>
 
 <p align="center">
   <a href="#quick-start-desktop"><img src="docs/assets/brand/btn-quickstart.svg" alt="Quickstart"></a>
+  <a href="#stores"><img src="docs/assets/brand/btn-stores.svg" alt="Stores"></a>
+  <a href="https://mjyoke1111.github.io/EasyPlay/#demos"><img src="docs/assets/brand/btn-demos.svg" alt="Video Demos"></a>
   <a href="#multi-platform-architecture"><img src="docs/assets/brand/btn-architecture.svg" alt="Architecture"></a>
   <a href="https://github.com/mjyoke1111/EasyPlay/releases/latest"><img src="docs/assets/brand/btn-releases.svg" alt="Releases"></a>
   <a href="SECURITY.md"><img src="docs/assets/brand/btn-security.svg" alt="Security"></a>
@@ -15,30 +21,29 @@
 
 <div align="center">
 
-# ▶ easyPLAY
-
 **One cinema-grade open-source media player for every screen — and a self-hosted Stremio / Nuvio addon engine.**
 
-[![CI](docs/badge-ci.svg%204%2F4)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
-[![Real OS Emulators](docs/badge-real-os-emulators-7-7.svg)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/emulator-e2e.yml)
-[![End-User QA](docs/badge-end-user-qa-13-surfaces.svg)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/end-user-agent-qa.yml)
-[![Release v3.9.10](https://img.shields.io/badge/Release-v3.9.10-FF2E5B?style=for-the-badge)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
-[![Homepage & Demos](docs/badge-homepage.svg)](https://mjyoke1111.github.io/EasyPlay/#demos)
+[![CI 4/4](docs/badge-ci-4-4.svg)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
+[![Real OS Emulators 7/7](docs/badge-real-os-emulators-7-7.svg)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/emulator-e2e.yml)
+[![End-User QA 13 Surfaces](docs/badge-end-user-qa-13-surfaces.svg)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/end-user-agent-qa.yml)
+[![Release v3.9.10](docs/badge-release.svg)](https://github.com/mjyoke1111/EasyPlay/releases/latest)
 [![License: MIT](docs/badge-license.svg)](LICENSE)
-[![Self-Host](docs/badge-self-host.svg)](docs/SELF-HOSTING.md)
-[![Samsung TV](docs/badge-samsung-tv.svg)](https://github.com/mjyoke1111/EasyPlay-Tizen)
-[![Obtainium](docs/badge-obtainium.svg)](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22app.easyplay.mobile%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fmjyoke1111%2FEasyPlay%22%2C%22author%22%3A%22mjyoke1111%22%2C%22name%22%3A%22easyPLAY%22%7D)
-[![Komi Store](docs/badge-komi-store.svg)](https://github.com/mjyoke1111/EasyPlay)
-[![WinGet](docs/badge-winget.svg)](https://github.com/mjyoke1111/EasyPlay)
-[![Homebrew](docs/badge-homebrew.svg)](https://github.com/mjyoke1111/homebrew-easyplay)
-[![Scoop](docs/badge-scoop.svg)](https://github.com/mjyoke1111/scoop-bucket)
-[![Buy Me a Coffee](docs/badge-buy-me-a-coffee.svg)](https://buymeacoffee.com/mjyoke1111)
-
 [![Downloads](https://badge-service.mjyoke1111.workers.dev/mjyoke1111/EasyPlay.svg)](https://github.com/mjyoke1111/EasyPlay/releases)
 [![GitHub Stars](https://badge-service.mjyoke1111.workers.dev/mjyoke1111/EasyPlay.svg?metric=stars&label=STARS&accent=%23FBBF24)](https://github.com/mjyoke1111/EasyPlay/stargazers)
 [![GitHub Forks](docs/badge-forks.svg)](https://github.com/mjyoke1111/EasyPlay/forks)
 [![Contributors](docs/badge-contributors.svg)](https://github.com/mjyoke1111/EasyPlay/graphs/contributors)
-[![CI](docs/badge-ci.svg)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
+
+[![Obtainium](docs/badge-obtainium.svg)](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22app.easyplay.mobile%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fmjyoke1111%2FEasyPlay%22%2C%22author%22%3A%22mjyoke1111%22%2C%22name%22%3A%22easyPLAY%22%7D)
+[![Komi Store](docs/badge-komi-store.svg)](https://github-store.org/app/?repo=mjyoke1111%2FEasyPlay)
+[![AppImageHub](docs/badge-appimagehub.svg)](https://appimage.github.io/easyplay/)
+[![AM / AppMan](docs/badge-am-appman.svg)](https://github.com/ivan-hc/AM/pull/3263)
+[![WinGet](docs/badge-winget.svg)](https://github.com/microsoft/winget-pkgs/pull/518452)
+[![Homebrew](docs/badge-homebrew.svg)](https://github.com/mjyoke1111/homebrew-easyplay)
+[![Scoop](docs/badge-scoop.svg)](https://github.com/mjyoke1111/scoop-bucket)
+[![Samsung TV](docs/badge-samsung-tv.svg)](https://github.com/mjyoke1111/EasyPlay-Tizen)
+[![Self-Host](docs/badge-self-host.svg)](docs/SELF-HOSTING.md)
+[![Homepage & Demos](docs/badge-homepage.svg)](https://mjyoke1111.github.io/EasyPlay/#demos)
+[![Buy Me a Coffee](docs/badge-buy-me-a-coffee.svg)](https://buymeacoffee.com/mjyoke1111)
 
 **Windows · macOS (`arm64` + `x64`) · Linux (`x64` + `arm64`) · Samsung Tizen (`5.0–10.0`) · LG webOS (`4–24`) · Android / Android TV / Fire TV · iOS / iPadOS · Web / PWA · Stremio · Nuvio**
 
@@ -46,17 +51,24 @@
 
 <p align="center">
   <a href="#stores">
-    <img src="docs/assets/brand/stores-banner.svg" alt="Every easyPLAY release is automatically published to Obtainium, Komi Store, WinGet, Homebrew, Scoop, AppImageHub, AUR, Chocolatey, Docker Hub and Google Play" width="100%">
+    <img src="docs/assets/brand/stores-banner.svg" alt="easyPLAY multi-store status: Obtainium, Komi Store, AppImageHub, Homebrew, Scoop, Apps2Samsung and GHCR Docker live; WinGet and AM / AppMan under review; AUR, Chocolatey and Google Play CI-wired" width="100%">
   </a>
 </p>
 
 <p align="center">
-  <strong>Every tagged release is automatically published across stores &amp; package managers</strong> — <a href="#stores">see the live store matrix and install commands</a>
+  <strong>Every tagged release auto-publishes across configured stores &amp; package managers</strong> — <a href="#stores">see the live store matrix and install commands</a>
 </p>
 
 ---
 
-**easyPLAY** turns **your own** **Multi-Debrid Cloud accounts (Real-Debrid, TorBox, AllDebrid, Premiumize)**, **Stremio addons** (HTTP/Debrid + automatic Debrid resolution for raw P2P `infoHash` Torrentio/MediaFusion/Comet manifests, up to 24 stream / 16 catalog / 8 subtitle addons, `anime`/`tv`/`genre` catalogs + search fan-in, 1-click `stremio://` & `nuvio://` install), **sandboxed Nuvio JS scraper plugins** (`manifest.json` / `providers.json` / GitHub repos / `.js` scrapers isolated in `worker_threads` + VM with SSRF-guarded `fetch`/`axios`/`cheerio`/`crypto-js`), **AIOMetadata**, **MDBList**, **Local Media Folders**, **M3U / Xtream / Stalker IPTV** playlists, and web sources into a fast, ad-free living-room cinema experience across every device you own. Powered by the **34-Op FastAnything Rust N-API Hyper-Engine** (inverted 100k IPTV arena, off-heap 500k XMLTV EPG & 10k Search Corpus arenas, 174k adblock, zero-stall 0-RTT speculative stream pre-warming, zero-regex HLS/DASH/SRT/ASS/WebVTT parsers, batch Debrid cloud matcher, 3-biquad DF2T audio subtitle sync, and automatic pure-JS parity fallback), it combines **1-Click Hero Play & Continue Watching Resume**, **In-App Trailers**, **In-Player & Per-Episode Source Picker** (`RD+`/`TB+`/seeder/HDR badges), **Customizable Home Rows**, **Smart Auto-Play Filter Profiles** (resolution cap, **Dolby Vision → HDR10/SDR fallback**, max GB cap, cached preference), **Frame-1 Peak-Quality Cinema Player v3.9** (highest-first HLS + DASH prewarming, Auto-Recovery Watchdog, Progressive Hold-Seek, Speed-Adjusted `Ends at` Clock, Embedded ExoPlayer/AVPlayer Subtitles, Native Screen Brightness Gestures, Video Enhancer, Web Audio Pro DSP Rack, Dual Subtitles, **Split-Theatre Watch Party Lounge** with ExoPlayer/AVPlayer/Desktop camera tile visibility fix, **draggable floating Circle (`◯`) / Box (`▢`) camera bubbles** (`S/M/L`, `Float`/`Dock`, corner snap & self mic-only bubble), **dual-engine real-time voice-reactive halos & equalizer bars**, Electron screen sharing + macOS entitlements, Android `exoSetVoiceChat` AudioFocus coexistence + queued WebView permissions & synchronized native viewport insets, desktop/landscape right-sidebar / mobile portrait top-video bottom-lounge layout, WebRTC participant Spotlight, per-peer local volume/mute, front/back camera flip, Shared Video Queue with live in-room media switching, Live Group Polls, customizable Room Name & 4 Ambiance Themes `Cinema`/`Cozy`/`Drive-In`/`Neon`, live chat with typing indicators & emoji reactions, host lock/kick, invite link & QR code, and Quick Activities (`Roll Dice`, `Flip Coin`, `Random Queue Pick`), and **Timestamp-Preserving Screen-to-Screen Casting**), **TiviMate-grade Virtualized IPTV + 24h EPG Grid + 2×2 Multi-View**, **Household Multi-Profiles with Kids Mode**, **bidirectional Trakt & Simkl sync**, **Episode Release Calendar**, **Unified Search & `Ctrl+K` Command Palette** (Catalog + Debrid Cloud + Local Media), offline downloads, Chromecast/DLNA/AirPlay casting, and 6-digit QR/LAN sync.
+**easyPLAY** turns your own addons, Debrid clouds, playlists, and local folders into a fast, ad-free cinema experience on every screen — zero mandatory accounts, zero telemetry:
+
+| Pillar | What It Delivers |
+| :--- | :--- |
+| **Multi-Debrid & Addon Engine** | **Real-Debrid, TorBox, AllDebrid, Premiumize** cloud + automatic P2P `infoHash` resolution (Torrentio/MediaFusion/Comet), up to 24 stream / 16 catalog / 8 subtitle **Stremio addons** (`stremio://` & `nuvio://`), **sandboxed Nuvio JS scrapers** (`worker_threads` + VM with SSRF-guarded `fetch`/`axios`/`cheerio`/`crypto-js`), **AIOMetadata**, and **MDBList**. |
+| **34-Op Rust Hyper-Engine** | Native **FastAnything Rust N-API** accelerator with pure-JS parity fallback: off-heap **100k IPTV arena**, **500k XMLTV EPG** & **10k Search Corpus**, **174k FxHash adblock**, **0-RTT speculative stream pre-warming**, zero-regex HLS/DASH/SRT/ASS/WebVTT parsers, batch Debrid matcher, and 3-biquad DF2T audio subtitle sync. |
+| **Cinema Player v3.9 & Watch Party** | Frame-1 peak-quality HLS/DASH prewarming, Auto-Recovery Watchdog, **Dolby Vision → HDR10/SDR fallback**, native ExoPlayer/AVPlayer embedded subs & brightness gestures, Web Audio Pro DSP Rack, dual subtitles, and **unified cross-platform Watch Party Lounge** (6-shape draggable floating bubbles, voice-reactive halos, shared queue, live polls, 4 ambiance themes, chat/reactions, host lock/kick & QR invite). |
+| **IPTV, Local Media & Account-Free Sync** | TiviMate-grade virtualized **M3U / Xtream / Stalker IPTV** + 24h EPG grid + 2×2 Multi-View, zero-transcode **Local Media Folders**, **8 Household Profiles + Kids Mode**, bidirectional **Trakt & Simkl sync**, Episode Release Calendar, `Ctrl+K` Command Palette, offline downloads, Chromecast/DLNA/AirPlay casting, and **6-digit QR / LAN sync**. |
 
 > **Bring Your Own Sources (BYOS).** **easyPLAY** ships with **zero media content, zero bundled scrapers, zero accounts, and zero telemetry**. You configure your own addons, playlists, and media sources. Respect applicable laws and each source's terms of service.
 
@@ -72,7 +84,7 @@
 | **[Roadmap & Continuation Plan](docs/ROADMAP.md)** | Verified `v3.9.10` baseline (7/7 real OS emulators + Phase 2 13-surface End-User QA complete) & engineering invariants |
 | **[Server API & Env Reference](docs/API.md)** | Complete REST endpoints, WebSocket `/ws` events, PIN/CORS/SSRF security rules & all environment variables |
 | **[Architecture & Packaging](docs/ARCHITECTURE.md)** | Monorepo package map, 34-op Rust N-API design, site engine, [release packaging](docs/PACKAGING.md) & [verification status](docs/STATUS.md) |
-| **[Security, Support & Contributing](SUPPORT.md)** | Troubleshooting, [GitHub Discussions](https://github.com/mjyoke1111/EasyPlay/discussions), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) & [llms.txt](llms.txt) |
+| **[Security, Support & Contributing](SUPPORT.md)** | Troubleshooting, [GitHub Discussions](https://github.com/mjyoke1111/EasyPlay/discussions), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [DESIGN.md](DESIGN.md), [AGENTS.md](AGENTS.md) & [llms.txt](llms.txt) |
 
 ---
 
@@ -82,7 +94,7 @@ Watch **easyPLAY `v3.9.10`** live in action on every platform with studio voiceo
 
 <p align="center">
   <a href="https://mjyoke1111.github.io/EasyPlay/#demos?platform=flagship">
-    <img src="https://mjyoke1111.github.io/EasyPlay/assets/demos/easyplay-flagship-thumb.jpg" alt="Watch easyPLAY v3.9.5 Flagship Launch Film (All 7 Platforms)" width="760">
+    <img src="https://mjyoke1111.github.io/EasyPlay/assets/demos/easyplay-flagship-thumb.jpg" alt="Watch easyPLAY v3.9.10 Flagship Launch Film (All 7 Platforms)" width="760">
   </a>
   <br>
   <a href="https://mjyoke1111.github.io/EasyPlay/#demos?platform=flagship"><strong>▶ Watch Flagship Launch Film (All 7 Targets · 34-Op Rust · Multi-Debrid)</strong></a> ·
@@ -127,20 +139,24 @@ Every tagged release is compiled on native GitHub Actions runners with SHA-256 c
 
 ### Available on Every Store — Auto-Published on Every Tag Push
 
-Every `v*` tag push runs `release.yml` → `publish-stores` automatically (full matrix in [docs/PACKAGING.md](docs/PACKAGING.md)):
+Every `v*` tag push runs `release.yml` → `publish-stores` automatically (full matrix in [docs/PACKAGING.md](docs/PACKAGING.md) & runbook in [docs/RELEASE_DISTRIBUTION.md](docs/RELEASE_DISTRIBUTION.md)):
 
-| Store / Package Manager | Command / Link | Automation |
-| :--- | :--- | :--- |
-| **Obtainium** (Android) | [Get it on Obtainium](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22app.easyplay.mobile%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fmjyoke1111%2FEasyPlay%22%2C%22author%22%3A%22mjyoke1111%22%2C%22name%22%3A%22easyPLAY%22%7D) | Auto-tracks every GitHub Release `EasyPlay.apk`; crowdsourced directory PR opens once ≥100 stars & ≥8 months |
-| **Komi Store** (Android · Win · macOS · Linux) | Search **easyPLAY** or open `mjyoke1111/EasyPlay` in Komi Store | Topics + `POST /v1/repo/mjyoke1111/EasyPlay/refresh` on every release |
-| **WinGet** (Windows) | `winget install --id mjyoke1111.easyPLAY -e` | Manifest PR to `microsoft/winget-pkgs` on every release (one-time CLA comment needed on first PR) |
-| **Homebrew** (macOS) | `brew install --cask mjyoke1111/easyplay/easyplay` | Tap `Casks/easyplay.rb` updated on every release (upstream `homebrew-cask` needs one human-template PR) |
-| **Scoop** (Windows) | `scoop bucket add mjyoke1111 https://github.com/mjyoke1111/scoop-bucket && scoop install easyplay` | Bucket `bucket/easyplay.json` updated on every release |
-| **AUR** (Arch Linux) | `yay -S easyplay-bin` | Auto-pushed when `AUR_SSH_PRIVATE_KEY` is configured |
-| **AppImageHub** (Linux) | [AppImage catalog PR](https://github.com/AppImage/appimage.github.io) | One-time automatic PR; catalog tracks release channel |
-| **Docker Hub** (mirror) | `docker pull docker.io/mjyoke1111/easyplay:latest` | Mirrors GHCR multi-arch image when Docker Hub secrets are configured |
-| **Chocolatey** (Windows) | `choco install easyplay` | Auto-packed & pushed when `CHOCOLATEY_API_KEY` is configured |
-| **Google Play** (Android) | [Play Console](https://play.google.com/console) | Auto-uploads `EasyPlay.apk` to production when `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` is configured |
+| Store / Package Manager | Status | Command / Link | Automation |
+| :--- | :---: | :--- | :--- |
+| **Obtainium** (Android) | 🟢 **Live** | [Get it on Obtainium](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22app.easyplay.mobile%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fmjyoke1111%2FEasyPlay%22%2C%22author%22%3A%22mjyoke1111%22%2C%22name%22%3A%22easyPLAY%22%7D) | Auto-tracks GitHub Release `EasyPlay.apk`; crowdsourced directory PR auto-opens at ≥100 stars & ≥8 months |
+| **Komi Store** (Android · Win · macOS · Linux) | 🟢 **Live** | [Open in Komi Store](https://github-store.org/app/?repo=mjyoke1111%2FEasyPlay) | Indexed (`v3.9.10`, all 4 OS installers); topics + `/refresh` called on every release |
+| **AppImageHub** (Linux) | 🟢 **Live** | [appimage.github.io/easyplay](https://appimage.github.io/easyplay/) | Merged via [PR #14569](https://github.com/AppImage/appimage.github.io/pull/14569); catalog tracks releases |
+| **Homebrew** (macOS) | 🟢 **Live (tap)** | `brew install --cask mjyoke1111/easyplay/easyplay` | Tap `Casks/easyplay.rb` (`livecheck` + `zap` + `homebrew-tap` topic) updated every release |
+| **Scoop** (Windows) | 🟢 **Live (bucket)** | `scoop bucket add mjyoke1111 https://github.com/mjyoke1111/scoop-bucket && scoop install easyplay` | Bucket `bucket/easyplay.json` (`shortcuts`, `checkver`, `autoupdate`, `scoop-bucket` topic) updated every release |
+| **Apps2Samsung** (Samsung Tizen) | 🟢 **Live** | [`EasyPlay-Tizen.wgt`](https://github.com/mjyoke1111/EasyPlay-Tizen/releases/latest) | Strict single-asset BYO mirror updated every release |
+| **GHCR Docker** (`amd64` + `arm64`) | 🟢 **Live** | `docker pull ghcr.io/mjyoke1111/easyplay:latest` | Built & pushed multi-arch on every release |
+| **WinGet** (Windows) | 🟡 **Review** | [PR #518452](https://github.com/microsoft/winget-pkgs/pull/518452) | CLA signed & Azure Validation Passed (`New-Package`); awaiting moderator merge; auto-PRs per tag |
+| **AM / AppMan** (Linux `x64` + `arm64`) | 🟡 **Review** | [PR #3263](https://github.com/ivan-hc/AM/pull/3263) | AppImage v3.6 install scripts for `x86_64` & `aarch64` submitted; auto-tracks GitHub releases |
+| **FlatPark** (Linux) | 🟡 **Review** | [Issue #2559](https://github.com/flatpark/flatpark/issues/2559) | App request open for review |
+| **AUR** (Arch Linux) | 🔵 **CI-wired** | `yay -S easyplay-bin` | Auto-pushed when `AUR_SSH_PRIVATE_KEY` is configured |
+| **Chocolatey** (Windows) | 🔵 **CI-wired** | `choco install easyplay` | Auto-packed & pushed when `CHOCOLATEY_API_KEY` is configured |
+| **Docker Hub** (mirror) | 🔵 **CI-wired** | `docker pull docker.io/mjyoke1111/easyplay:latest` | Mirrors GHCR multi-arch image when Docker Hub secrets are configured |
+| **Google Play** (Android) | 🔵 **CI-wired** | [Play Console](https://play.google.com/console) | Auto-uploads `EasyPlay.apk` to production when `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` is configured |
 
 > **Morphe is not an app store** — it is a ReVanced-style APK patcher for YouTube/YouTube Music/Reddit (`morphe.software`), so easyPLAY is not published there.
 

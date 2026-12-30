@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="76" viewBox="0 0 420 76" role="img" aria-label="easyPLAY — Universal Cinema Player v3.9.10">
+  
+  <g transform="translate(4,10) scale(0.218750)">
+    <defs>
+      <linearGradient id="lk-light-bg" x1="18" y1="8" x2="238" y2="248" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#1E1832"/>
+        <stop offset="50%" stop-color="#0E0B18"/>
+        <stop offset="100%" stop-color="#07070D"/>
+      </linearGradient>
+      <linearGradient id="lk-light-rim" x1="12" y1="12" x2="244" y2="244" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#FF2E5B"/>
+        <stop offset="52%" stop-color="#8B5CF6"/>
+        <stop offset="100%" stop-color="#38BDF8"/>
+      </linearGradient>
+      <linearGradient id="lk-light-a" x1="89" y1="64" x2="193" y2="190" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#FF2E5B"/>
+        <stop offset="56%" stop-color="#C026D3"/>
+        <stop offset="100%" stop-color="#7C3AED"/>
+      </linearGradient>
+      <linearGradient id="lk-light-b" x1="95" y1="69" x2="202" y2="131" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#FF6B8A" stop-opacity="0.94"/>
+        <stop offset="52%" stop-color="#C084FC" stop-opacity="0.72"/>
+        <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.95"/>
+      </linearGradient>
+      <linearGradient id="lk-light-c" x1="123" y1="128" x2="202" y2="187" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#8B5CF6" stop-opacity="0.82"/>
+        <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.96"/>
+      </linearGradient>
+      <linearGradient id="lk-light-edge" x1="93" y1="66" x2="202" y2="134" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.62"/>
+        <stop offset="60%" stop-color="#E2E8F0" stop-opacity="0.22"/>
+        <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.85"/>
+      </linearGradient>
+      <clipPath id="lk-light-clip">
+        <path d="M93 81.5 L93 174.5 Q93 189.5 106 182 L187 135.5 Q200 128 187 120.5 L106 74 Q93 66.5 93 81.5 Z"/>
+      </clipPath>
+    </defs>
+    <rect x="10" y="10" width="236" height="236" rx="67" fill="url(#lk-light-bg)" stroke="url(#lk-light-rim)" stroke-width="8"/>
+    <g clip-path="url(#lk-light-clip)">
+      <rect x="86" y="61" width="122" height="134" fill="url(#lk-light-a)"/>
+      <polygon points="93,66.5 200,128 126,128" fill="url(#lk-light-b)"/>
+      <polygon points="126,128 200,128 93,189.5" fill="url(#lk-light-c)" opacity="0.72"/>
+      <path d="M93 66.5 L126 128 L200 128" fill="none" stroke="#FFFFFF" stroke-opacity="0.48" stroke-width="3.5" stroke-linejoin="round"/>
+      <path d="M126 128 L93 189.5" fill="none" stroke="#07070D" stroke-opacity="0.28" stroke-width="3"/>
+    </g>
+    <path d="M93 81.5 L93 174.5 Q93 189.5 106 182 L187 135.5 Q200 128 187 120.5 L106 74 Q93 66.5 93 81.5 Z" fill="none" stroke="url(#lk-light-edge)" stroke-width="2.5"/>
+  </g>
+  <text x="76" y="42" font-family="'DejaVu Sans', 'Noto Sans', Arial, sans-serif" font-size="38" font-weight="700" letter-spacing="-1.1" fill="#0F172A">easy<tspan fill="#E11D48">PLAY</tspan></text>
+  <text x="78" y="61" font-family="'DejaVu Sans Mono', 'Liberation Mono', Menlo, monospace" font-size="10.5" font-weight="700" letter-spacing="1.4" fill="#475569">UNIVERSAL CINEMA PLAYER · v3.9.10</text>
+</svg>

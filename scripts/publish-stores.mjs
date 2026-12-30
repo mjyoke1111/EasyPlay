@@ -448,7 +448,21 @@ async function publishScoop({ hashes }) {
       '64bit': {
         url: `https://github.com/${OWNER}/${REPO}/releases/download/${tag}/${portable}`,
         hash,
-        bin: portable
+        bin: portable,
+        shortcuts: [[portable, 'easyPLAY']]
+      }
+    },
+    checkver: {
+      github: `https://github.com/${OWNER}/${REPO}`
+    },
+    autoupdate: {
+      architecture: {
+        '64bit': {
+          url: `https://github.com/${OWNER}/${REPO}/releases/download/v$version/easyPLAY-$version-win-x64-portable.exe`,
+          hash: {
+            url: '$baseurl/SHA256SUMS-windows.txt'
+          }
+        }
       }
     }
   };
@@ -487,7 +501,20 @@ async function publishHomebrew({ hashes }) {
   desc "Multi-platform open-source cinema media player, Stremio/Nuvio addon engine and IPTV"
   homepage "https://github.com/${OWNER}/${REPO}"
 
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
   app "easyPLAY.app"
+
+  zap trash: [
+    "~/Library/Application Support/easyPLAY",
+    "~/Library/Caches/app.easyplay.desktop",
+    "~/Library/Caches/app.easyplay.desktop.ShipIt",
+    "~/Library/Preferences/app.easyplay.desktop.plist",
+    "~/Library/Saved Application State/app.easyplay.desktop.savedState",
+  ]
 end
 `;
   const { defaultBranch } = await ensureRepo('homebrew-easyplay', 'Homebrew tap for easyPLAY', 'https://github.com/mjyoke1111/EasyPlay');

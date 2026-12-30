@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="108" height="38" viewBox="0 0 108 38" role="img" aria-label="Stores">
+  <rect x="0.75" y="0.75" width="106.5" height="36.5" rx="8" fill="#111118" stroke="#3F4455" stroke-width="1.25"/>
+  <g stroke="#CBD5E1" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M18 16 H30 L29 24.5 H19 Z"/><path d="M20.5 16 V14.5 A3.5 3.5 0 0 1 27.5 14.5 V16"/></g>
+  <text x="64" y="23.5" text-anchor="middle" font-family="'DejaVu Sans', 'Noto Sans', Arial, sans-serif" font-size="13" font-weight="700" fill="#F8FAFC">Stores</text>
+</svg>

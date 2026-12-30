@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="166" height="28" viewBox="0 0 166 28" role="img" aria-label="AppImageHub: Live">
+  <title>AppImageHub: Live</title>
+  <rect width="166" height="28" rx="4" fill="#22C58B"/>
+  <rect width="112" height="28" rx="4" fill="#111118"/>
+  <path d="M112 0h6v28h-6z" fill="#22C58B"/>
+  <g text-anchor="middle" dominant-baseline="central" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="10.2" font-weight="700" letter-spacing="0.5">
+    <text x="56" y="14" fill="#F8FAFC">APPIMAGEHUB</text>
+    <text x="139" y="14" fill="#052E16">LIVE</text>
+  </g>
+</svg>
