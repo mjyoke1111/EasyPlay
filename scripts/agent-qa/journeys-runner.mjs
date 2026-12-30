@@ -834,7 +834,7 @@ export async function runPersonaJourneys({
         // A fast fixture stream can win the race and open the player before we reach the
         // Sources button, which then sits behind the video element. Treat an already-open
         // player as the playback path instead of fighting the overlay.
-        const playerAlreadyOpen = await page.locator('.player, .p-hud-open').first().isVisible().catch(() => false);
+        let playerAlreadyOpen = await page.locator('.player, .p-hud-open').first().isVisible().catch(() => false);
         let pickedStream = false;
         // Rows show the stream label, and hide the host when it is loopback, so the fixture row
         // is only reliably identifiable by its label, its fixture host:port, or (as a last
@@ -904,6 +904,25 @@ export async function runPersonaJourneys({
               return { error: String(err) };
             }
           }, `${fixtureBaseUrl}/direct/manifest.json`).catch(() => null);
+        }
+        // An already-open player only counts as the playback path when it is streaming the local
+        // fixture. Electron on Windows auto-plays the title's default stream the moment the page
+        // renders, which is a live third-party host: accepting it tests someone else's CDN.
+        if (playerAlreadyOpen) {
+          const fixtureHostPortEarly = fixtureBaseUrl ? new URL(fixtureBaseUrl).host : '';
+          const isFixtureHost = (h) => !h
+            || (fixtureHostPortEarly && h === fixtureHostPortEarly)
+            || /^127\.0\.0\.1(:\d+)?$/i.test(h)
+            || /^(localhost|\[::1\])(:\d+)?$/i.test(h)
+            || /^(media\.easyplay\.example|mjyoke1111\.github\.io)$/i.test(h);
+          await page.waitForTimeout(1200);
+          const earlyHosts = [...mediaHosts];
+          const autoPlayIsFixture = earlyHosts.length > 0 && earlyHosts.every(isFixtureHost);
+          logger?.log('playback-watchparty', 'Player auto-opened before stream selection', `hosts=${JSON.stringify(earlyHosts)} fixture=${autoPlayIsFixture}`);
+          if (!autoPlayIsFixture) {
+            await closePlayerIfOpen(page, 'playback-watchparty', logger);
+            playerAlreadyOpen = false;
+          }
         }
         if (playerAlreadyOpen) launchPath = 'auto-play';
         if (!playerAlreadyOpen && (await openSourcesPicker())) {
@@ -993,6 +1012,8 @@ export async function runPersonaJourneys({
           await playBtn.locator.click();
           launchPath = 'play-fab';
         }
+
+        logger?.log('playback-watchparty', 'Playback launch path', `path=${launchPath || 'none'} picked=${pickedStream} rows=${seenRows.length} race=${JSON.stringify(raceProbe).slice(0, 120)}`);
 
         playerVisible = await page.locator('.player, video').first().waitFor({ state: 'visible', timeout: 10000 }).then(() => true).catch(() => false);
         await page.waitForTimeout(600);
