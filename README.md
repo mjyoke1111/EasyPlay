@@ -34,8 +34,8 @@
 [![Scoop](docs/badge-scoop.svg)](https://github.com/mjyoke1111/scoop-bucket)
 [![Buy Me a Coffee](docs/badge-buy-me-a-coffee.svg)](https://buymeacoffee.com/mjyoke1111)
 
-[![Downloads](https://img.shields.io/github/downloads/mjyoke1111/EasyPlay/total?style=for-the-badge&color=22c55e&label=Total%20Downloads)](https://github.com/mjyoke1111/EasyPlay/releases)
-[![GitHub Stars](https://img.shields.io/github/stars/mjyoke1111/EasyPlay?style=for-the-badge&color=fbbf24&label=Stars)](https://github.com/mjyoke1111/EasyPlay/stargazers)
+[![Downloads](https://badge-service.mjyoke1111.workers.dev/mjyoke1111/EasyPlay.svg)](https://github.com/mjyoke1111/EasyPlay/releases)
+[![GitHub Stars](https://badge-service.mjyoke1111.workers.dev/mjyoke1111/EasyPlay.svg?metric=stars&label=STARS&accent=%23FBBF24)](https://github.com/mjyoke1111/EasyPlay/stargazers)
 [![GitHub Forks](docs/badge-forks.svg)](https://github.com/mjyoke1111/EasyPlay/forks)
 [![Contributors](docs/badge-contributors.svg)](https://github.com/mjyoke1111/EasyPlay/graphs/contributors)
 [![CI](docs/badge-ci.svg)](https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml)
