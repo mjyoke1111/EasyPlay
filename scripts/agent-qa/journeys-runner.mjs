@@ -779,6 +779,21 @@ export async function runPersonaJourneys({
   if (checkWatchParty) {
     await runTimedJourney(receipt, logger, 'playback-watchparty', async () => {
       await dismissBlockingOverlays(page, 'playback-watchparty', logger);
+      // Track where playback actually pulls bytes from: a blob:/MSE video hides its real
+      // source, so the request stream is the only reliable record.
+      const mediaHosts = new Set();
+      const recordMedia = (request) => {
+        try {
+          const u = new URL(request.url());
+          if (/\/(api\/proxy|api\/fetch)/.test(u.pathname)) {
+            const target = u.searchParams.get('url');
+            if (target) { const t = new URL(target); if (/\.(m3u8|mp4|m4s|ts|webm|mkv)(\?|$)/i.test(t.pathname)) mediaHosts.add(t.host); }
+            return;
+          }
+          if (/\.(m3u8|mp4|m4s|ts|webm|mkv)(\?|$)/i.test(u.pathname)) mediaHosts.add(u.host);
+        } catch { /* ignore malformed URLs */ }
+      };
+      page.on('request', recordMedia);
       const curUrl = new URL(page.url());
       await page.goto(`${curUrl.origin}${curUrl.pathname}#/title/movie/tt0133093`, { waitUntil: 'domcontentloaded' });
       await page.waitForSelector('.t-actions button, .play-fab', { timeout: 12000 }).catch(() => null);
@@ -796,6 +811,10 @@ export async function runPersonaJourneys({
           roles: [{ role: 'button', name: /^sources$/i }],
           timeoutMs: 4500
         });
+        // A fast fixture stream can win the race and open the player before we reach the
+        // Sources button, which then sits behind the video element. Treat an already-open
+        // player as the playback path instead of fighting the overlay.
+        const playerAlreadyOpen = await page.locator('.player, video').first().isVisible().catch(() => false);
         let pickedStream = false;
         const fixtureRowPattern = /AgentQA 1080p|AgentQA HLS|AgentQA MP4|Deterministic AgentQA/i;
         const openSourcesPicker = async () => {
@@ -833,7 +852,29 @@ export async function runPersonaJourneys({
         };
         let seenRows = [];
         let addonDiag = null;
-        if (await openSourcesPicker()) {
+        let raceProbe = null;
+        if (fixtureBaseUrl) {
+          // Ask the app's own race endpoint for this title with only the fixture addon: this
+          // says whether the server returns fixture streams at all, independent of the picker UI.
+          raceProbe = await page.evaluate(async (manifestUrl) => {
+            try {
+              const res = await fetch('/api/site/race', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ imdb: 'tt0133093', title: 'The Matrix', mediaType: 'movie', streamAddons: [manifestUrl], sites: [] })
+              });
+              const j = await res.json();
+              const urls = [];
+              if (j && j.winner && j.winner.url) urls.push(j.winner.url);
+              for (const k of ['backups', 'candidates']) if (Array.isArray(j && j[k])) for (const c of j[k]) if (c && c.url) urls.push(c.url);
+              return { status: res.status, n: urls.length, local: urls.filter((u) => /127\.0\.0\.1|localhost/.test(u)).length, sample: urls.slice(0, 2) };
+            } catch (err) {
+              return { error: String(err) };
+            }
+          }, `${fixtureBaseUrl}/direct/manifest.json`).catch(() => null);
+        }
+        if (playerAlreadyOpen) launchPath = 'auto-play';
+        if (!playerAlreadyOpen && (await openSourcesPicker())) {
           let attempt = await collectFixtureRow();
           seenRows = attempt.seen;
           if (!attempt.row && fixtureBaseUrl) {
@@ -891,13 +932,13 @@ export async function runPersonaJourneys({
               journeyId: 'playback-watchparty',
               route: page.url(),
               title: 'AgentQA fixture stream not offered by the Sources picker',
-              evidence: `addon=${addonDiag ? `import ${addonDiag.importStatus ?? '?'} settings=${JSON.stringify(addonDiag.settings?.streamAddons ?? null).slice(0, 80)}` : 'n/a'}; rows(${seenRows.length})=${JSON.stringify(seenRows.slice(0, 2)).slice(0, 55)}`,
+              evidence: `race=${JSON.stringify(raceProbe).slice(0, 70)}; addon=${addonDiag ? `import ${addonDiag.importStatus ?? '?'} settings=${JSON.stringify(addonDiag.settings?.streamAddons ?? null).slice(0, 45)}` : 'n/a'}; rows(${seenRows.length})=${JSON.stringify(seenRows.slice(0, 1)).slice(0, 30)}`,
               screenshot: ''
             });
             return { status: 'skipped', detail: 'AgentQA fixture stream not offered', screenshot: '' };
           }
         }
-        if (!pickedStream) {
+        if (!playerAlreadyOpen && !pickedStream) {
           const playBtn = await findByHumanSignals(page, {
             roles: [{ role: 'button', name: /^play$/i }],
             titles: [/^Play$/i],
@@ -925,6 +966,21 @@ export async function runPersonaJourneys({
         await page.waitForTimeout(600);
 
         if (playerVisible) {
+          page.off('request', recordMedia);
+          const selfHost = new URL(page.url()).host;
+          const externalHosts = [...mediaHosts].filter((h) => h && h !== selfHost && !/^127\.0\.0\.1(:\d+)?$/i.test(h) && !/^(localhost|\[::1\])(:\d+)?$/i.test(h) && !/^(media\.easyplay\.example|mjyoke1111\.github\.io)$/i.test(h));
+          if (externalHosts.length) {
+            addFinding(receipt, {
+              category: 'fixture_missing',
+              severity: 'high',
+              confidence: 'high',
+              journeyId: 'playback-watchparty',
+              route: page.url(),
+              title: 'Playback streamed from a non-fixture host',
+              evidence: `media hosts: ${externalHosts.slice(0, 3).join(', ')}`,
+              screenshot: ''
+            });
+          }
           // Playback must resolve to the local fixture, directly or through the harness
           // route interception. Anything else means the gate is watching a live third
           // party host whose outage would be reported as a product regression.
