@@ -810,6 +810,7 @@ export async function runPersonaJourneys({
           return { row: null, seen };
         };
         let seenRows = [];
+        let addonDiag = null;
         if (await openSourcesPicker()) {
           let attempt = await collectFixtureRow();
           seenRows = attempt.seen;
@@ -819,6 +820,30 @@ export async function runPersonaJourneys({
             await page.keyboard.press('Escape').catch(() => null);
             await page.waitForTimeout(250);
             await configureFixtureSources(page, baseUrl, fixtureBaseUrl);
+            // The in-app import dialog can no-op on surfaces that boot through their own server
+            // (Electron). Import through the app's API too and record what the app actually
+            // stored, so a miss is diagnosable instead of silent.
+            addonDiag = await page.evaluate(async (manifestUrl) => {
+              const out = { importStatus: null, importBody: '', settings: null };
+              try {
+                const res = await fetch('/api/sources/import', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ url: manifestUrl })
+                });
+                out.importStatus = res.status;
+                out.importBody = (await res.text()).slice(0, 240);
+              } catch (err) {
+                out.importError = String(err);
+              }
+              try {
+                const s = await fetch('/api/settings').then((r) => r.json());
+                out.settings = { streamAddons: s?.streamAddons ?? null, catalogAddons: s?.catalogAddons ?? null };
+              } catch (err) {
+                out.settingsError = String(err);
+              }
+              return out;
+            }, `${fixtureBaseUrl}/direct/manifest.json`).catch(() => null);
             await page.goto(`${curUrl.origin}${curUrl.pathname}#/title/movie/tt0133093`, { waitUntil: 'domcontentloaded' }).catch(() => null);
             await page.waitForSelector('.t-actions button, .play-fab', { timeout: 12000 }).catch(() => null);
             await page.waitForTimeout(800);
@@ -844,7 +869,7 @@ export async function runPersonaJourneys({
               journeyId: 'playback-watchparty',
               route: page.url(),
               title: 'AgentQA fixture stream not offered by the Sources picker',
-              evidence: `playback journey skipped instead of playing an external stream; rows seen: ${JSON.stringify(seenRows).slice(0, 900)}`,
+              evidence: `playback journey skipped instead of playing an external stream; rows seen: ${JSON.stringify(seenRows).slice(0, 700)}; addon: ${JSON.stringify(addonDiag).slice(0, 500)}`,
               screenshot: ''
             });
             return { status: 'skipped', detail: 'AgentQA fixture stream not offered', screenshot: '' };
