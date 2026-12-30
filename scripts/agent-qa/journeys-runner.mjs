@@ -836,7 +836,13 @@ export async function runPersonaJourneys({
         // player as the playback path instead of fighting the overlay.
         const playerAlreadyOpen = await page.locator('.player, .p-hud-open').first().isVisible().catch(() => false);
         let pickedStream = false;
-        const fixtureRowPattern = /AgentQA 1080p|AgentQA HLS|AgentQA MP4|Deterministic AgentQA/i;
+        // Rows show the stream label, and hide the host when it is loopback, so the fixture row
+        // is only reliably identifiable by its label, its fixture host:port, or (as a last
+        // resort) the picker's "Addon" provider tag.
+        const escapeRe = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const fixtureHostPort = fixtureBaseUrl ? new URL(fixtureBaseUrl).host : '';
+        const fixtureRowPattern = new RegExp(`AgentQA${fixtureHostPort ? `|${escapeRe(fixtureHostPort)}` : ''}`, 'i');
+        const fixtureRowWeakPattern = /\bAddon\b/i;
         const openSourcesPicker = async () => {
           const btn = await findByHumanSignals(page, {
             roles: [{ role: 'button', name: /^sources$/i }],
@@ -854,6 +860,7 @@ export async function runPersonaJourneys({
         const collectFixtureRow = async () => {
           const rows = page.locator('.stream-picker .stream-row');
           const seen = [];
+          let weak = null;
           const deadline = Date.now() + 15000;
           while (Date.now() < deadline) {
             const total = await rows.count().catch(() => 0);
@@ -863,12 +870,17 @@ export async function runPersonaJourneys({
               if (label && !seen.includes(label.slice(0, 60))) seen.push(label.slice(0, 60));
               if (fixtureRowPattern.test(label)) {
                 await row.scrollIntoViewIfNeeded().catch(() => null);
-                return { row, seen };
+                return { row, seen, matchMode: 'label' };
               }
+              if (!weak && fixtureRowWeakPattern.test(label)) weak = row;
             }
             await page.waitForTimeout(400);
           }
-          return { row: null, seen };
+          if (weak) {
+            await weak.scrollIntoViewIfNeeded().catch(() => null);
+            return { row: weak, seen, matchMode: 'addon-provider' };
+          }
+          return { row: null, seen, matchMode: 'none' };
         };
         let seenRows = [];
         let addonDiag = null;
@@ -938,7 +950,7 @@ export async function runPersonaJourneys({
           if (attempt.row) {
             await attempt.row.click();
             pickedStream = true;
-            launchPath = 'sources-agentqa';
+            launchPath = attempt.matchMode === 'addon-provider' ? 'sources-agentqa-addon-provider' : 'sources-agentqa';
           } else {
             // Only the deterministic AgentQA fixture stream is a valid target here. Falling back
             // to an arbitrary row would play a live third-party source and turn someone else's
