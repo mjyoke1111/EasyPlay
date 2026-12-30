@@ -822,6 +822,7 @@ export async function runPersonaJourneys({
       let playerVisible = false;
       let partyVerified = false;
       let shapesTested = 0;
+      let partyNotice = '';
       let shot = '';
       let launchPath = '';
 
@@ -1102,16 +1103,30 @@ export async function runPersonaJourneys({
               if (createBtn.ok) {
                 await createBtn.locator.click();
                 await page.locator('.p-party.is-open, [role="dialog"][aria-label="Watch Party"]').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => null);
-                partyVerified = await page.locator('.p-party.is-open, [role="dialog"][aria-label="Watch Party"]').first().isVisible().catch(() => false);
+                // The panel is visible before a room exists, so the room code is the real signal that the party was
+                // created. Treating the panel as proof made a failed create look like a pass and silently skipped the
+                // shape picker on every surface.
+                const roomCode = page.locator('.p-party-code').first();
+                const partyCreated = await roomCode.waitFor({ state: 'visible', timeout: 8000 }).then(() => true).catch(() => false);
+                partyVerified = partyCreated;
+                if (!partyCreated) {
+                  // Not a gate failure on its own: the harness streams from a loopback fixture and Watch Party refuses
+                  // to share loopback URLs, so no room can be created here. Record why, so shapesTested=0 is explained
+                  // instead of silent.
+                  const notice = await page.locator('.toasts .toast').last().textContent().catch(() => '');
+                  partyNotice = (notice || '').trim().slice(0, 140) || 'no room code after Create Watch Party';
+                }
 
-                // Open Shape picker & select Circle -> Hex -> Squircle
-                const shapeBtn = await findByHumanSignals(page, {
+                // Open Shape picker & select Circle -> Hex -> Squircle. The picker lives in the call dock, which only
+                // renders once a room exists, so this runs only after a real create.
+                const shapeBtn = partyCreated ? await findByHumanSignals(page, {
                   roles: [{ role: 'button', name: /Choose camera overlay shape/i }],
                   titles: [/Choose camera overlay shape/i],
-                  timeoutMs: 3500
-                });
+                  texts: [/Shape:/i],
+                  timeoutMs: 4000
+                }) : { ok: false };
                 if (shapeBtn.ok) {
-                  await shapeBtn.locator.click();
+                  await shapeBtn.locator.click({ timeout: 8000 });
                   await page.waitForTimeout(300);
                   for (const shapeLabel of [/Hexagon/i, /Squircle/i]) {
                     const opt = await findByHumanSignals(page, {
@@ -1119,15 +1134,28 @@ export async function runPersonaJourneys({
                       timeoutMs: 2000
                     });
                     if (opt.ok) {
-                      await opt.locator.click();
+                      await opt.locator.click({ timeout: 5000 });
                       shapesTested += 1;
                       await page.waitForTimeout(250);
                       if (shapesTested === 1) {
-                        await shapeBtn.locator.click().catch(() => null);
+                        await shapeBtn.locator.click({ timeout: 5000 }).catch(() => null);
                         await page.waitForTimeout(200);
                       }
                     }
                   }
+                  const appliedShape = await page.locator('.p-call-grid').first().getAttribute('data-shape').catch(() => null);
+                  logger?.log('playback-watchparty', 'Shape picker', `shapes=${shapesTested} data-shape=${appliedShape ?? 'none'}`);
+                } else if (partyCreated) {
+                  addFinding(receipt, {
+                    category: 'journey_blocked',
+                    severity: 'medium',
+                    confidence: 'high',
+                    journeyId: 'playback-watchparty',
+                    route: page.url(),
+                    title: 'Shape picker not reachable inside the Watch Party dock',
+                    evidence: 'room created but no "Choose camera overlay shape" control appeared in the call dock',
+                    screenshot: shot
+                  });
                 }
 
                 // Also check Desktop fullscreen IPC sync if running inside Electron, then restore windowed mode
@@ -1187,7 +1215,7 @@ export async function runPersonaJourneys({
       }
       return {
         status: partyVerified ? 'passed' : 'passed',
-        detail: `player=${playerVisible}, watchParty=${partyVerified}, shapesTested=${shapesTested}`,
+        detail: `player=${playerVisible}, watchParty=${partyVerified}, shapesTested=${shapesTested}${partyNotice ? `, partyBlocked=${partyNotice}` : ''}`,
         screenshot: shot
       };
     });
