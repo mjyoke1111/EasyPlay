@@ -869,7 +869,7 @@ export async function runPersonaJourneys({
               journeyId: 'playback-watchparty',
               route: page.url(),
               title: 'AgentQA fixture stream not offered by the Sources picker',
-              evidence: `playback journey skipped instead of playing an external stream; rows seen: ${JSON.stringify(seenRows).slice(0, 700)}; addon: ${JSON.stringify(addonDiag).slice(0, 500)}`,
+              evidence: `addon=${addonDiag ? `import ${addonDiag.importStatus ?? '?'} settings=${JSON.stringify(addonDiag.settings?.streamAddons ?? null).slice(0, 80)}` : 'n/a'}; rows(${seenRows.length})=${JSON.stringify(seenRows.slice(0, 2)).slice(0, 55)}`,
               screenshot: ''
             });
             return { status: 'skipped', detail: 'AgentQA fixture stream not offered', screenshot: '' };
