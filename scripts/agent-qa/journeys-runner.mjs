@@ -285,6 +285,10 @@ export async function runPersonaJourneys({
   const onlySet = Array.isArray(persona.onlyJourneys) ? new Set(persona.onlyJourneys) : null;
   const shouldRun = (id) => !onlySet || onlySet.has(id);
 
+  // Hosts we deliberately blocked. A blocked candidate is not evidence that playback used it, so the fixture_missing
+  // finding below must not count them (the played source is checked separately).
+  const pinnedHosts = new Set();
+
   // Intercept synthetic and GitHub Pages demo stream URLs so Watch Party server validation accepts public HTTPS URLs while streaming real fixture bytes
   if (fixtureBaseUrl) {
     // Pin playback to the fixture. The source race will happily settle on a live third-party host (a run on main
@@ -294,12 +298,29 @@ export async function runPersonaJourneys({
     const MEDIA_RE = /\.(?:mp4|m4s|m3u8|ts|mkv|webm|mov|mpd)(?:$|\?)/i;
     const OUR_HOSTS = new Set([fixtureHost, 'media.easyplay.example', 'mjyoke1111.github.io']);
     const isOurHost = (host) => OUR_HOSTS.has(host) || /^127\.0\.0\.1(?::\d+)?$/i.test(host) || /^(localhost|\[::1\])(?::\d+)?$/i.test(host);
+    // The desktop build proxies every stream through the app server, so the external host never appears in a plain
+    // media request - it sits inside `/api/proxy?url=...`. Check both shapes, otherwise the pin holds on web and leaks
+    // on Electron (a win32 run played media.punkflix.net straight through the proxy).
+    const pinnedTarget = (raw) => {
+      let u;
+      try { u = new URL(raw); } catch { return null; }
+      if (u.pathname === '/api/proxy') {
+        const target = u.searchParams.get('url') || '';
+        if (!target) return null;
+        let t;
+        try { t = new URL(target); } catch { return null; }
+        if (isOurHost(t.host) || !MEDIA_RE.test(t.pathname)) return null;
+        return t;
+      }
+      if (MEDIA_RE.test(u.pathname) && !isOurHost(u.host)) return u;
+      return null;
+    };
     await page.route('**/*', async (route) => {
-      const req = route.request();
-      let host = '';
-      try { host = new URL(req.url()).host; } catch { return route.continue(); }
-      if (!MEDIA_RE.test(new URL(req.url()).pathname) || isOurHost(host)) return route.continue();
-      logger?.log('fixture-pin', 'Blocked non-fixture media request', `${host}${new URL(req.url()).pathname}`);
+      const blocked = pinnedTarget(route.request().url());
+      if (!blocked) return route.continue();
+      pinnedHosts.add(blocked.host);
+      pinnedHosts.add(blocked.hostname);
+      logger?.log('fixture-pin', 'Blocked non-fixture media request', `${blocked.host}${blocked.pathname}`);
       return route.abort();
     });
 
@@ -1038,7 +1059,7 @@ export async function runPersonaJourneys({
         if (playerVisible) {
           page.off('request', recordMedia);
           const selfHost = new URL(page.url()).host;
-          const externalHosts = [...mediaHosts].filter((h) => h && h !== selfHost && !/^127\.0\.0\.1(:\d+)?$/i.test(h) && !/^(localhost|\[::1\])(:\d+)?$/i.test(h) && !/^(media\.easyplay\.example|mjyoke1111\.github\.io)$/i.test(h));
+          const externalHosts = [...mediaHosts].filter((h) => h && h !== selfHost && !pinnedHosts.has(h) && !pinnedHosts.has(h.split(':')[0]) && !/^127\.0\.0\.1(:\d+)?$/i.test(h) && !/^(localhost|\[::1\])(:\d+)?$/i.test(h) && !/^(media\.easyplay\.example|mjyoke1111\.github\.io)$/i.test(h));
           if (externalHosts.length) {
             addFinding(receipt, {
               category: 'fixture_missing',
