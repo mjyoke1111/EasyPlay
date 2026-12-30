@@ -775,33 +775,66 @@ export async function runPersonaJourneys({
           timeoutMs: 4500
         });
         let pickedStream = false;
-        if (sourcesBtn.ok) {
-          await sourcesBtn.locator.click();
+        const fixtureRowPattern = /AgentQA 1080p|AgentQA HLS|AgentQA MP4|Deterministic AgentQA/i;
+        const openSourcesPicker = async () => {
+          const btn = await findByHumanSignals(page, {
+            roles: [{ role: 'button', name: /^sources$/i }],
+            timeoutMs: 4500
+          });
+          if (!btn.ok) return false;
+          await btn.locator.click();
           await page.locator('.stream-picker .stream-row').first().waitFor({ state: 'visible', timeout: 12000 }).catch(() => null);
-          // Walk every rendered stream row and take the deterministic AgentQA fixture only.
-          // Text-search helpers can miss rows below the fold, and any other row is an
-          // external host whose outage would read as a product regression.
-          const agentqaRow = await (async () => {
-            const rows = page.locator('.stream-picker .stream-row');
+          return true;
+        };
+        // Walk every rendered stream row and take the deterministic AgentQA fixture only.
+        // Text-search helpers can miss rows below the fold, addon streams resolve at different
+        // speeds per surface, and any other row is an external host whose outage would read as
+        // a product regression.
+        const collectFixtureRow = async () => {
+          const rows = page.locator('.stream-picker .stream-row');
+          const seen = [];
+          const deadline = Date.now() + 15000;
+          while (Date.now() < deadline) {
             const total = await rows.count().catch(() => 0);
             for (let i = 0; i < total; i += 1) {
               const row = rows.nth(i);
-              const label = `${await row.innerText().catch(() => '')}`;
-              if (/AgentQA 1080p|AgentQA HLS|AgentQA MP4|Deterministic AgentQA/i.test(label)) {
+              const label = `${await row.innerText().catch(() => '')}`.trim();
+              if (label && !seen.includes(label.slice(0, 60))) seen.push(label.slice(0, 60));
+              if (fixtureRowPattern.test(label)) {
                 await row.scrollIntoViewIfNeeded().catch(() => null);
-                return row;
+                return { row, seen };
               }
             }
-            return null;
-          })();
-          if (agentqaRow) {
-            await agentqaRow.click();
+            await page.waitForTimeout(400);
+          }
+          return { row: null, seen };
+        };
+        let seenRows = [];
+        if (await openSourcesPicker()) {
+          let attempt = await collectFixtureRow();
+          seenRows = attempt.seen;
+          if (!attempt.row && fixtureBaseUrl) {
+            // Surfaces that boot through their own server (Electron) can miss the early fixture
+            // import. Close the picker, re-import with the app fully loaded, and retry once.
+            await page.keyboard.press('Escape').catch(() => null);
+            await page.waitForTimeout(250);
+            await configureFixtureSources(page, baseUrl, fixtureBaseUrl);
+            await page.goto(`${curUrl.origin}${curUrl.pathname}#/title/movie/tt0133093`, { waitUntil: 'domcontentloaded' }).catch(() => null);
+            await page.waitForSelector('.t-actions button, .play-fab', { timeout: 12000 }).catch(() => null);
+            await page.waitForTimeout(800);
+            if (await openSourcesPicker()) {
+              attempt = await collectFixtureRow();
+              if (attempt.seen.length) seenRows = attempt.seen;
+            }
+          }
+          if (attempt.row) {
+            await attempt.row.click();
             pickedStream = true;
             launchPath = 'sources-agentqa';
           } else {
-            // Only the deterministic AgentQA fixture stream is a valid target here.
-            // Falling back to an arbitrary row would play a live third-party source
-            // and turn someone else's 403/5xx into a false product finding.
+            // Only the deterministic AgentQA fixture stream is a valid target here. Falling back
+            // to an arbitrary row would play a live third-party source and turn someone else's
+            // 403/5xx into a false product finding.
             await page.keyboard.press('Escape').catch(() => null);
             await page.waitForTimeout(250);
             addFinding(receipt, {
@@ -811,7 +844,7 @@ export async function runPersonaJourneys({
               journeyId: 'playback-watchparty',
               route: page.url(),
               title: 'AgentQA fixture stream not offered by the Sources picker',
-              evidence: 'playback journey skipped instead of playing an external stream; check scripts/agent-qa/fixture-server.mjs wiring',
+              evidence: `playback journey skipped instead of playing an external stream; rows seen: ${JSON.stringify(seenRows).slice(0, 900)}`,
               screenshot: ''
             });
             return { status: 'skipped', detail: 'AgentQA fixture stream not offered', screenshot: '' };
