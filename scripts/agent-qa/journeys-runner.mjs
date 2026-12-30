@@ -191,10 +191,29 @@ async function goHomeViaUi(page, locale) {
 }
 
 /**
+ * Close a playing video if one is covering the UI. The player sits above every other
+ * surface, so any click that follows it is intercepted until it is dismissed.
+ */
+async function closePlayerIfOpen(page, journeyId, logger) {
+  const player = page.locator('.player, .p-hud-open').first();
+  if (!(await player.isVisible().catch(() => false))) return false;
+  await page.keyboard.press('Escape').catch(() => null);
+  await page.waitForTimeout(300);
+  if (await player.isVisible().catch(() => false)) {
+    await page.locator('.p-back, .p-corner button[title="Back"]').first().click({ timeout: 2000 }).catch(() => null);
+    await page.waitForTimeout(400);
+  }
+  const stillOpen = await player.isVisible().catch(() => false);
+  if (stillOpen) logger?.log(journeyId, 'Player still open after close attempts');
+  return !stillOpen;
+}
+
+/**
  * Dismiss any full-screen menu/command overlay left open by an earlier journey.
  * A lingering `.menu-scrim` swallows every later click, which reads as a journey timeout.
  */
 async function dismissBlockingOverlays(page, journeyId, logger) {
+  await closePlayerIfOpen(page, journeyId, logger);
   const overlay = page.locator('.menu-scrim, .cmd-scrim, .cmd-palette');
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (!(await overlay.first().isVisible().catch(() => false))) return true;
@@ -214,6 +233,7 @@ async function dismissBlockingOverlays(page, journeyId, logger) {
  * Import fixture addon/bundle cleanly from UI (`#/import?url=...` or Settings -> Sources).
  */
 async function configureFixtureSources(page, baseUrl, fixtureBaseUrl, opts = {}) {
+  await closePlayerIfOpen(page, 'configure-sources');
   const manifestUrl = `${fixtureBaseUrl}/direct/manifest.json`;
   const targetHash = opts.isStandalone ? '#/settings' : undefined;
   const curUrl = new URL(page.url());
@@ -814,7 +834,7 @@ export async function runPersonaJourneys({
         // A fast fixture stream can win the race and open the player before we reach the
         // Sources button, which then sits behind the video element. Treat an already-open
         // player as the playback path instead of fighting the overlay.
-        const playerAlreadyOpen = await page.locator('.player, video').first().isVisible().catch(() => false);
+        const playerAlreadyOpen = await page.locator('.player, .p-hud-open').first().isVisible().catch(() => false);
         let pickedStream = false;
         const fixtureRowPattern = /AgentQA 1080p|AgentQA HLS|AgentQA MP4|Deterministic AgentQA/i;
         const openSourcesPicker = async () => {
