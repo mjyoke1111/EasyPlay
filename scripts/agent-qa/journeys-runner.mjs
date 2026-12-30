@@ -778,25 +778,43 @@ export async function runPersonaJourneys({
         if (sourcesBtn.ok) {
           await sourcesBtn.locator.click();
           await page.locator('.stream-picker .stream-row').first().waitFor({ state: 'visible', timeout: 12000 }).catch(() => null);
-          const streamPick = await findByHumanSignals(page, {
-            texts: [/AgentQA 1080p|AgentQA HLS|AgentQA MP4|Deterministic AgentQA/i],
-            timeoutMs: 6000
-          });
-          if (streamPick.ok) {
-            await streamPick.locator.click();
+          // Walk every rendered stream row and take the deterministic AgentQA fixture only.
+          // Text-search helpers can miss rows below the fold, and any other row is an
+          // external host whose outage would read as a product regression.
+          const agentqaRow = await (async () => {
+            const rows = page.locator('.stream-picker .stream-row');
+            const total = await rows.count().catch(() => 0);
+            for (let i = 0; i < total; i += 1) {
+              const row = rows.nth(i);
+              const label = `${await row.innerText().catch(() => '')}`;
+              if (/AgentQA 1080p|AgentQA HLS|AgentQA MP4|Deterministic AgentQA/i.test(label)) {
+                await row.scrollIntoViewIfNeeded().catch(() => null);
+                return row;
+              }
+            }
+            return null;
+          })();
+          if (agentqaRow) {
+            await agentqaRow.click();
             pickedStream = true;
             launchPath = 'sources-agentqa';
           } else {
-            // Pick first visible stream row if external addons returned results first
-            const firstRow = page.locator('.stream-picker .stream-row').first();
-            if (await firstRow.isVisible().catch(() => false)) {
-              await firstRow.click();
-              pickedStream = true;
-              launchPath = 'sources-first-row';
-            } else {
-              await page.keyboard.press('Escape').catch(() => null);
-              await page.waitForTimeout(250);
-            }
+            // Only the deterministic AgentQA fixture stream is a valid target here.
+            // Falling back to an arbitrary row would play a live third-party source
+            // and turn someone else's 403/5xx into a false product finding.
+            await page.keyboard.press('Escape').catch(() => null);
+            await page.waitForTimeout(250);
+            addFinding(receipt, {
+              category: 'fixture_missing',
+              severity: 'medium',
+              confidence: 'high',
+              journeyId: 'playback-watchparty',
+              route: page.url(),
+              title: 'AgentQA fixture stream not offered by the Sources picker',
+              evidence: 'playback journey skipped instead of playing an external stream; check scripts/agent-qa/fixture-server.mjs wiring',
+              screenshot: ''
+            });
+            return { status: 'skipped', detail: 'AgentQA fixture stream not offered', screenshot: '' };
           }
         }
         if (!pickedStream) {
@@ -827,6 +845,33 @@ export async function runPersonaJourneys({
         await page.waitForTimeout(600);
 
         if (playerVisible) {
+          // Playback must resolve to the local fixture, directly or through the harness
+          // route interception. Anything else means the gate is watching a live third
+          // party host whose outage would be reported as a product regression.
+          const playedSrc = await page.evaluate(() => {
+            const v = document.querySelector('video');
+            return v ? (v.currentSrc || v.src || '') : '';
+          }).catch(() => '');
+          const fixtureHost = fixtureBaseUrl ? new URL(fixtureBaseUrl).host : '';
+          const isFixtureSrc = !playedSrc
+            || !/^https?:/i.test(playedSrc)
+            || (fixtureHost && playedSrc.includes(fixtureHost))
+            || /^https:\/\/media\.easyplay\.example\//i.test(playedSrc)
+            || /^https:\/\/mjyoke1111\.github\.io\/EasyPlay\/assets\/demos\//i.test(playedSrc);
+          if (!isFixtureSrc) {
+            shot = await saveShot(page, outDir, '08-play-external-source.png');
+            addFinding(receipt, {
+              category: 'fixture_missing',
+              severity: 'medium',
+              confidence: 'high',
+              journeyId: 'playback-watchparty',
+              route: page.url(),
+              title: 'Playback resolved to a non-fixture stream host',
+              evidence: `video source: ${playedSrc}`,
+              screenshot: shot
+            });
+            return { status: 'skipped', detail: 'playback used a non-fixture stream source', screenshot: shot };
+          }
           // Open Player Settings -> Watch Party
           const pSettings = page.locator('.p-corner button[title="Settings"]').first();
           if (await pSettings.isVisible().catch(() => false)) {
