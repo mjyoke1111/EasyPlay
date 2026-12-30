@@ -1068,18 +1068,31 @@ export async function runPersonaJourneys({
             });
             return { status: 'skipped', detail: 'playback used a non-fixture stream source', screenshot: shot };
           }
-          // Open Player Settings -> Watch Party
-          const pSettings = page.locator('.p-corner button[title="Settings"]').first();
-          if (await pSettings.isVisible().catch(() => false)) {
-            await pSettings.click();
-            await page.waitForTimeout(400);
-            const wpItem = await findByHumanSignals(page, {
-              roles: [{ role: 'button', name: /Watch Party/i }, { role: 'menuitem', name: /Watch Party/i }],
-              texts: [/Watch Party/i],
-              timeoutMs: 3000
-            });
-            if (wpItem.ok) {
-              await wpItem.locator.click();
+          // Open Player Settings -> Watch Party.
+          // The player bar auto-hides and the extended menu closes itself after a few seconds without input, and the
+          // Settings control is a toggle: when Playwright has to retry the click because the bar settled differently
+          // (Windows lays the controls out differently from Linux), the two clicks open and close the menu in one go.
+          // So reveal the bar, click, and verify the menu actually opened before going further - retrying once -
+          // instead of trusting a fixed delay.
+          const openPlayerMenu = async () => {
+            for (let attempt = 0; attempt < 2; attempt++) {
+              const vp = page.viewportSize() || { width: 1280, height: 720 };
+              await page.mouse.move(vp.width / 2, vp.height - 60).catch(() => null);
+              await page.waitForTimeout(200);
+              const settingsBtn = page.locator('.p-corner button[title="Settings"]').first();
+              if (!(await settingsBtn.isVisible().catch(() => false))) continue;
+              await settingsBtn.click({ timeout: 5000 }).catch(() => null);
+              const menu = page.locator('.p-menu').first();
+              if (await menu.waitFor({ state: 'visible', timeout: 4000 }).then(() => true).catch(() => false)) return menu;
+            }
+            return null;
+          };
+          const playerMenu = await openPlayerMenu();
+          if (playerMenu) {
+            const wpRow = playerMenu.locator('button', { hasText: /Watch Party/i }).first();
+            const wpRowReady = await wpRow.waitFor({ state: 'visible', timeout: 5000 }).then(() => true).catch(() => false);
+            if (wpRowReady) {
+              await wpRow.click({ timeout: 10000 });
               await page.waitForTimeout(600);
               const createBtn = await findByHumanSignals(page, {
                 roles: [{ role: 'button', name: /Create Watch Party/i }],
