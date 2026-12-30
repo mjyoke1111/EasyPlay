@@ -87,7 +87,11 @@ const manifests = [
   },
   {
     where: 'README.md (Release badge)',
-    read: () => /Release-v([0-9]+\.[0-9]+\.[0-9]+)/.exec(read('README.md'))?.[1]
+    // The README now embeds a self-hosted badge image, so fall back to the
+    // version rendered inside that SVG when the inline text is gone.
+    read: () =>
+        /Release-v([0-9]+\.[0-9]+\.[0-9]+)/.exec(read('README.md'))?.[1] ??
+        /Release: v([0-9]+\.[0-9]+\.[0-9]+)/.exec(read('docs/badge-release.svg'))?.[1]
   },
   {
     where: 'README.md (Direct Downloads heading)',
