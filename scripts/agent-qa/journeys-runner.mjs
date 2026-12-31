@@ -1125,12 +1125,35 @@ export async function runPersonaJourneys({
             }
             return null;
           };
-          const playerMenu = await openPlayerMenu();
-          if (playerMenu) {
-            const wpRow = playerMenu.locator('button', { hasText: /Watch Party/i }).first();
-            const wpRowReady = await wpRow.waitFor({ state: 'visible', timeout: 5000 }).then(() => true).catch(() => false);
-            if (wpRowReady) {
-              await wpRow.click({ timeout: 10000 });
+          // Clicking the row races the menu's own auto-close: the click can resolve, find the row stable, and then have
+          // it detach mid-action when the menu re-renders or hides, which Playwright reports as a 10s timeout. Treat
+          // that as retryable: reopen the menu, keep the pointer moving so the auto-hide timer resets, and click again.
+          const clickWatchPartyRow = async () => {
+            for (let attempt = 0; attempt < 3; attempt++) {
+              const menu = await openPlayerMenu();
+              if (!menu) continue;
+              const row = menu.locator('button', { hasText: /Watch Party/i }).first();
+              if (!(await row.waitFor({ state: 'visible', timeout: 4000 }).then(() => true).catch(() => false))) continue;
+              await row.hover({ timeout: 2000 }).catch(() => null);
+              if (await row.click({ timeout: 4000 }).then(() => true).catch(() => false)) return true;
+            }
+            return false;
+          };
+          const wpClicked = await clickWatchPartyRow();
+          if (!wpClicked) {
+            addFinding(receipt, {
+              category: 'journey_blocked',
+              severity: 'high',
+              confidence: 'high',
+              journeyId: 'playback-watchparty',
+              route: page.url(),
+              title: 'Watch Party menu row could not be clicked',
+              evidence: 'the settings menu opened but the Watch Party row kept detaching before the click landed (3 attempts)',
+              screenshot: shot
+            });
+          }
+          if (wpClicked) {
+            {
               await page.waitForTimeout(600);
               const createBtn = await findByHumanSignals(page, {
                 roles: [{ role: 'button', name: /Create Watch Party/i }],
