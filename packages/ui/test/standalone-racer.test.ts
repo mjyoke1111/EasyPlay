@@ -232,6 +232,25 @@ test('standalone race prioritizes 4K-first sites/addons over fast 1080p and sett
         init?.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(makeRes(404, '')); }, { once: true });
       });
     }
+    if (url.includes('slow-1080.example/e')) {
+      return await new Promise<Response>((resolve) => {
+        const t = setTimeout(() => resolve(makeRes(200, '<html><video src="https://cdn.slow-1080.example/master.m3u8"></video></html>')), 500);
+        (t as { unref?: () => void }).unref?.();
+        timers.push(t);
+        init?.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(makeRes(404, '')); }, { once: true });
+      });
+    }
+    if (url === 'https://cdn.slow-1080.example/master.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n1080.m3u8\n');
+    }
+    if (url === 'https://cdn.slow-1080.example/1080.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:1800.0,\nseg0.ts\n#EXT-X-ENDLIST\n');
+    }
+    if (url.includes('addon-sd.example/stream/')) {
+      return makeRes(200, JSON.stringify({
+        streams: [{ name: 'Addon SD', title: '480p WEB-DL', url: 'https://cdn.addon-sd.example/480.m3u8' }]
+      }));
+    }
     if (url.includes('fast-720.example/e')) {
       return makeRes(200, '<html><video src="https://cdn.fast-720.example/master.m3u8"></video></html>');
     }
@@ -309,6 +328,23 @@ test('standalone race prioritizes 4K-first sites/addons over fast 1080p and sett
     assert.equal(res4kAddon.ok, true);
     assert.equal(res4kAddon.winner?.via, 'addon');
     assert.equal(res4kAddon.winner?.qualityHeight, 2160);
+
+    // 4b. Fast 480p addon must NOT end the race while a 1080p site is still probing.
+    const resSlowHd = (await handleRaceRoutes('/api/site/race', 'POST', {
+      cacheKey: 'sa-addon-sd-vs-slow-1080',
+      forceFresh: true,
+      imdb: 'tt1234567',
+      mediaType: 'series',
+      season: 1,
+      episode: 1,
+      streamAddons: ['https://addon-sd.example'],
+      sites: [
+        { url: 'https://slow-1080.example/e', host: 'slow-1080.example' }
+      ]
+    })) as { ok: boolean; winner?: { via?: string; qualityHeight: number } };
+    assert.equal(resSlowHd.ok, true);
+    assert.equal(resSlowHd.winner?.qualityHeight, 1080, 'slow 1080p site must beat a fast 480p addon');
+    assert.equal(resSlowHd.winner?.via, 'http');
 
     // 5. Failing has4k: true peer allows 1080p to settle immediately upon failure (<400ms)
     const tFail = Date.now();

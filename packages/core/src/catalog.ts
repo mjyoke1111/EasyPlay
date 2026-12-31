@@ -182,7 +182,7 @@ const PLATFORM_SERVICES: Array<[string, string, string, string]> = [
   ['nfx', 'Netflix', '#E50914', ''], ['amp', 'Prime Video', '#1A98FF', ''], ['dnp', 'Disney+', '#4E8DFF', '!IN'],
   ['jhs', 'Hotstar+', '#E6399B', 'IN'], ['hbm', 'HBO Max', '#9B6BFF', ''], ['atp', 'Apple TV+', '#FFFFFF', ''],
   ['zee', 'Zee5', '#B36BFF', 'IN'], ['hlu', 'Hulu', '#1CE783', 'US'], ['pcp', 'Peacock', '#FFD21F', 'US'],
-  ['pmp', 'Paramount+', '#3D8BFF', ''], ['cru', 'Crunchyroll', '#F47521', '']
+  ['pmp', 'Paramount+', '#3D8BFF', ''], ['cru', 'Crunchyroll', '#F47521', ''], ['mbi', 'MUBI', '#6F9BFF', '']
 ];
 
 export function platformsForCountry(country: string): PlatformService[] {

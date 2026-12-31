@@ -149,6 +149,18 @@ before(async () => {
       res.end(`<!doctype html><html><body><script>var stream = "${base}/hls/1080.m3u8";</script></body></html>`);
       return;
     }
+    if (u === '/site-http-sd') {
+      res.setHeader('content-type', 'text/html');
+      res.end(`<!doctype html><html><body><video src="${base}/hls/480.m3u8"></video></body></html>`);
+      return;
+    }
+    if (u === '/site-http-hd-slow') {
+      setTimeout(() => {
+        res.setHeader('content-type', 'text/html');
+        res.end(`<!doctype html><html><body><video src="${base}/hls/1080.m3u8"></video></body></html>`);
+      }, 1500);
+      return;
+    }
     if (u === '/sw-test.js') {
       res.setHeader('content-type', 'application/javascript');
       res.end(`self.addEventListener('install', function (e) { self.skipWaiting(); fetch('/sw-beacon.js').catch(function () {}); }); self.addEventListener('activate', function (e) { e.waitUntil(self.clients.claim()); });`);
@@ -318,6 +330,21 @@ test('StreamRacer Tier-1 HTTP extraction finds stream without launching Chromium
   assert.equal(res.winner?.via, 'http');
   assert.equal(res.winner?.qualityHeight, 1080);
   assert.equal(res.winner?.qualityLabel, '1080p');
+});
+
+test('StreamRacer default grace does not settle for fast 480p while a 1080p site is still responding', async () => {
+  assert.ok(handle.ctx.racer);
+  const res = await handle.ctx.racer.race({
+    sites: [
+      { url: `${base}/site-http-sd`, host: 'fast-sd-http.example' },
+      { url: `${base}/site-http-hd-slow`, host: 'slow-hd-http.example' }
+    ],
+    cacheKey: 'test-fast-480-vs-slow-1080',
+    allowLoopback: true
+  });
+  assert.equal(res.ok, true, res.error ?? 'race failed');
+  assert.equal(res.winner?.qualityHeight, 1080, 'must wait for the 1080p candidate instead of settling on 480p');
+  assert.equal(res.winner?.host, 'slow-hd-http.example');
 });
 
 test('StreamRacer races multiple Chromium sites, picks highest quality, cleans up losers, caches, and honors sticky source', async (t) => {

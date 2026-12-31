@@ -736,6 +736,31 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
     if (st && st.probeOk === false && st.probeAt > 0 && nowPre - st.probeAt < HOST_PROBE_NEG_TTL_MS) return false;
     return true;
   });
+  /**
+   * Could an unprobed/low-quality site still beat `height`? Unknown hosts are
+   * treated as contenders so a fast 480p addon never ends the race before a
+   * 720p/1080p site has had its turn. Once stats prove a host is capped below
+   * the current height, it is no longer a reason to wait.
+   */
+  const siteCouldBeatHeight = (height: number): boolean => {
+    if (height >= 2160 || (maxQuality > 0 && height >= maxQuality)) return false;
+    if (height >= 1080) return has4kSiteContender;
+    for (const s of ordered) {
+      const cap = typeof s.maxHeight === 'number' && s.maxHeight > 0 ? s.maxHeight : 0;
+      if (cap > 0 && cap <= height) continue;
+      const c = cleanHost(s.host || s.url);
+      const st = c ? stats[c] : undefined;
+      if (st && st.challengedUntil > nowPre) continue;
+      if (st && st.probeOk === false && st.probeAt > 0 && nowPre - st.probeAt < HOST_PROBE_NEG_TTL_MS) continue;
+      if (st) {
+        const peak = Math.max(st.avgHeight || 0, st.maxSeenHeight || 0);
+        if (peak > height) return true;
+        if (st.wins >= 2 && peak > 0) continue;
+      }
+      return true;
+    }
+    return false;
+  };
   if (!enumerate && cacheKey && !payload.forceFresh) {
     const hit = raceCache.get(cacheKey);
     const canUpgrade4k = Boolean(hit && !hit.had4kSites && has4kSiteContender && winnerHeightOf(hit.result) < 2160);
@@ -764,16 +789,20 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
   );
   // Yield one microtask so empty/cached addon queries short-circuit before spawning WebViews
   await Promise.race([trackedAddonP, Promise.resolve()]);
-  if (addonCands.length > 0 && (!sites.length || (!enumerate && ((addonCands[0].qualityHeight >= 2160 || (maxQuality > 0 && addonCands[0].qualityHeight >= maxQuality)) || !has4kSiteContender)))) {
+  if (addonCands.length > 0) {
     const [winner, ...rest] = addonCands;
-    const out = { ok: true, raceId, winner, backups: rest.slice(0, enumerate ? maxResults : 8), tried: addonCands.length, elapsedMs: Date.now() - t0 };
-    if (!enumerate && cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out, had4kSites: has4kSiteContender });
-    if (!IS_TV_CLASSIC && winner.url) {
-      nativeAndroidBridge()?.proxyPrewarm?.(winner.url, JSON.stringify(winner.headers ?? {}));
-      iosNativeBridge()?.avPrewarm?.(JSON.stringify({ url: winner.url, headers: winner.headers ?? {} }));
+    const addonHeight = Number(winner.qualityHeight ?? 0) || 0;
+    const siteCanImprove = siteCouldBeatHeight(addonHeight);
+    if (!sites.length || (!enumerate && !siteCanImprove)) {
+      const out = { ok: true, raceId, winner, backups: rest.slice(0, enumerate ? maxResults : 8), tried: addonCands.length, elapsedMs: Date.now() - t0 };
+      if (!enumerate && cacheKey) raceCache.set(cacheKey, { at: Date.now(), result: out, had4kSites: has4kSiteContender });
+      if (!IS_TV_CLASSIC && winner.url) {
+        nativeAndroidBridge()?.proxyPrewarm?.(winner.url, JSON.stringify(winner.headers ?? {}));
+        iosNativeBridge()?.avPrewarm?.(JSON.stringify({ url: winner.url, headers: winner.headers ?? {} }));
+      }
+      currentProgress = { active: false };
+      return out;
     }
-    currentProgress = { active: false };
-    return out;
   }
   if (!sites.length) {
     await trackedAddonP;
@@ -1117,9 +1146,8 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
     ]);
     if (early.kind === 'addon') {
       const topAddonH = early.list[0]?.qualityHeight ?? 0;
-      const addonMeetsPeak = topAddonH >= 2160 || (maxQuality > 0 && topAddonH >= maxQuality);
-      if (!addonMeetsPeak && has4kSiteContender) {
-        const waitMs = Math.min(3200, Math.max(1000, 7200 - (Date.now() - t0)));
+      if (siteCouldBeatHeight(topAddonH)) {
+        const waitMs = Math.min(3600, Math.max(1200, 7200 - (Date.now() - t0)));
         if (waitMs > 0) {
           let graceTmr: ReturnType<typeof setTimeout> | undefined;
           const settledSite = await Promise.race([
@@ -1159,7 +1187,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
         let waitTmr: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
           trackedAddonP,
-          new Promise<void>((r) => { waitTmr = setTimeout(() => r(), 2500); })
+          new Promise<void>((r) => { waitTmr = setTimeout(() => r(), 3200); })
         ]);
         clearTimeout(waitTmr);
       } else {

@@ -145,6 +145,7 @@ test('cinemetaExtra, languagesForCountry, and platformsForCountry handle regions
   const usIds = platformsForCountry('US').map((p) => p.id);
   assert.ok(inIds.includes('jhs') && !inIds.includes('dnp') && inIds.includes('kids') && inIds.includes('studios'));
   assert.ok(usIds.includes('dnp') && usIds.includes('hlu') && !usIds.includes('jhs'));
+  assert.ok(inIds.includes('mbi') && usIds.includes('mbi'));
 });
 
 test('catalog metadata, TMDB, brand, intro and skip parsers handle valid and malformed inputs', () => {

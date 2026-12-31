@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { memo, useEffect, useRef, useState, type Dispatch, type MouseEvent as ReactMouseEvent, type SetStateAction, type TouchEvent as ReactTouchEvent } from 'react';
 import {
   api, copyText, desktopBridge, isDesktop, nativeAndroidBridge, peekCache, prefetchTitle,
   promptInstallPwa, serverBase, type HealthInfo, type UpdateCheckResult
@@ -170,6 +170,8 @@ export const HeroCarousel = memo(function HeroCarousel({
   const [heroIdx, setHeroIdx] = useState(0);
   const [paused, setPaused] = useState(false);
   const lowMem = isLowMemoryTv();
+  const touchRef = useRef<{ x: number; y: number } | null>(null);
+  const swipedRef = useRef(false);
 
   useEffect(() => { if (heroIdx >= hero.length && hero.length > 0) setHeroIdx(0); }, [hero.length, heroIdx]);
   useEffect(() => {
@@ -191,10 +193,37 @@ export const HeroCarousel = memo(function HeroCarousel({
   const genres = featured.genres.split(' · ').filter(Boolean).slice(0, 3);
   const openFeatured = (): void => navigate(`/title/${featured.type}/${featured.id}`);
   const watchFeaturedNow = (): void => navigate(`/title/${featured.type}/${featured.id}?autoplay=1`);
+  const onHeroTouchStart = (e: ReactTouchEvent<HTMLDivElement>): void => {
+    if (hero.length < 2 || e.touches.length !== 1) { touchRef.current = null; return; }
+    touchRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+    swipedRef.current = false;
+  };
+  const onHeroTouchEnd = (e: ReactTouchEvent<HTMLDivElement>): void => {
+    const start = touchRef.current;
+    touchRef.current = null;
+    if (!start || hero.length < 2) return;
+    const t = e.changedTouches[0];
+    if (!t) return;
+    const dx = t.clientX - start.x;
+    const dy = t.clientY - start.y;
+    if (Math.abs(dx) < 56 || Math.abs(dx) <= Math.abs(dy) * 1.4) return;
+    swipedRef.current = true;
+    setHeroIdx((i) => (i + (dx < 0 ? 1 : -1) + hero.length) % hero.length);
+    window.setTimeout(() => { swipedRef.current = false; }, 350);
+  };
+  const suppressHeroClick = (e: ReactMouseEvent<HTMLDivElement>): void => {
+    if (!swipedRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+  };
 
   return (
     <div
       className="hero"
+      onTouchStart={onHeroTouchStart}
+      onTouchEnd={onHeroTouchEnd}
+      onTouchCancel={() => { touchRef.current = null; }}
+      onClickCapture={suppressHeroClick}
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
       onFocus={() => setPaused(true)}

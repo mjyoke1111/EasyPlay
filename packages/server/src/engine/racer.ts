@@ -2166,7 +2166,7 @@ export class StreamRacer {
                 : hasPending4kOrHd(2160)
                   ? Math.min(2000, Math.max(800, 5500 - elapsed))
                   : hasPending4kOrHd(1080)
-                    ? Math.min(1200, Math.max(400, 3800 - elapsed))
+                    ? Math.min(2800, Math.max(1000, 6500 - elapsed))
                     : (Date.now() - raceT0 > 2500 ? Math.min(graceMs, 400) : graceMs);
             graceTimer = setTimeout(finishRace, dynGrace);
             graceTimer.unref?.();

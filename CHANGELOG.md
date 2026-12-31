@@ -4,6 +4,8 @@ All notable changes to **easyPLAY** are documented in this file. See [docs/STATU
 
 ## Unreleased
 
+- **Quality-first source racing:** Standalone/mobile/web races no longer let a fast 480p addon short-circuit a pending 1080p site; the server StreamRacer waits longer for pending HD candidates before settling on SD; the Android native race keeps the same quality-first waiting window. 4K remains first priority and 1080p is accepted as the fastest HD fallback.
+- **More AnantPlay parity:** added the **MUBI** platform, phone swipe navigation for the Home hero, per-title audio-language memory (including series across episodes), and series-wide subtitle preference persistence (language/track/off).
 - **Automatic Multi-Store Publishing (hard release rule):** every `v*` tag push now runs `release.yml` → `publish-stores` (`.github/workflows/publish-stores.yml` + `scripts/publish-stores.mjs`) after publishing GitHub Releases. It auto-updates **Scoop** (`mjyoke1111/scoop-bucket`), **Homebrew tap** (`mjyoke1111/homebrew-easyplay`), **Komi Store** topics + refresh, **Obtainium** badge/deep-link, and opens **WinGet** + **AppImageHub** PRs; optional credential-gated targets (**Docker Hub**, **AUR**, **Chocolatey**, **Google Play**) activate automatically when their secrets exist. Added Obtainium/Komi/WinGet/Homebrew/Scoop badges, package-manager install table, and full store matrix in [docs/PACKAGING.md](docs/PACKAGING.md).
 
 ## v3.10.0

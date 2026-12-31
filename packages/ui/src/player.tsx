@@ -91,6 +91,8 @@ export function findCueBinary(list: Cue[], want: number): string {
 
 const SUB_TIMING_KEY = 'easyplay.subTiming';
 const RESUME_LOCAL_KEY = 'easyplay.resumeLocal';
+const TITLE_AUDIO_KEY = 'easyplay.audioLangByTitle';
+const TITLE_SUB_KEY = 'easyplay.subPrefByTitle';
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const SLEEP_PRESETS = [15, 30, 45, 60, 90];
 let persistedSleep: { mode: 'off' | 'timer' | 'end'; targetMs: number; presetMin: number } = { mode: 'off', targetMs: 0, presetMin: 0 };
@@ -158,6 +160,55 @@ function subVideoKeys(req: PlayerRequest): string[] {
   const title = (req.name || req.title || '').trim().toLowerCase();
   if (title) keys.push(`title:${title}:s${req.season ?? 0}e${req.episode ?? 0}`);
   return keys;
+}
+
+function titleMemoryKey(req: PlayerRequest): string {
+  if (req.imdb) return req.imdb;
+  if (req.tmdb) return `tmdb:${req.tmdb}`;
+  if (req.seriesKey) return req.seriesKey.replace(/-s\d+$/, '');
+  const name = (req.name || req.title || '').trim().toLowerCase();
+  return name ? `name:${name}` : '';
+}
+
+function loadTitleAudioLang(req: PlayerRequest): string {
+  const key = titleMemoryKey(req);
+  if (!key) return '';
+  const map = lsJson<Record<string, string>>(TITLE_AUDIO_KEY, {});
+  const hit = map[key];
+  return typeof hit === 'string' ? hit : '';
+}
+
+function saveTitleAudioLang(req: PlayerRequest, lang: string): void {
+  const key = titleMemoryKey(req);
+  const value = String(lang || '').trim();
+  if (!key || !value) return;
+  const map = lsJson<Record<string, string>>(TITLE_AUDIO_KEY, {});
+  delete map[key];
+  map[key] = value;
+  const keys = Object.keys(map);
+  while (keys.length > 300) { const old = keys.shift(); if (old) delete map[old]; }
+  lsSet(TITLE_AUDIO_KEY, JSON.stringify(map));
+}
+
+type SavedSubPref = { lang?: string; label?: string; off?: boolean };
+
+function loadSavedSubPref(req: PlayerRequest): SavedSubPref | null {
+  const key = titleMemoryKey(req);
+  if (!key) return null;
+  const map = lsJson<Record<string, SavedSubPref>>(TITLE_SUB_KEY, {});
+  const hit = map[key];
+  return hit && typeof hit === 'object' ? hit : null;
+}
+
+function saveSavedSubPref(req: PlayerRequest, pref: SavedSubPref): void {
+  const key = titleMemoryKey(req);
+  if (!key) return;
+  const map = lsJson<Record<string, SavedSubPref>>(TITLE_SUB_KEY, {});
+  delete map[key];
+  map[key] = pref;
+  const keys = Object.keys(map);
+  while (keys.length > 300) { const old = keys.shift(); if (old) delete map[old]; }
+  lsSet(TITLE_SUB_KEY, JSON.stringify(map));
 }
 
 function loadRememberedSubTiming(keys: string[], subKey: string): number | null {
@@ -650,7 +701,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const netBytesRef = useRef(0);
   const swipeEnabledRef = useRef(lsGet('easyplay.swipeControls') !== '0');
   const autoPipRef = useRef(lsGet('easyplay.autoPip') !== '0');
-  const prefAudioLangRef = useRef('');
+  const prefAudioLangRef = useRef(loadTitleAudioLang(req) || lsGet('easyplay.audioLang') || '');
   const manualAudioSelectedRef = useRef(false);
   const dspWarnedNoProxyRef = useRef(false);
   const nativeScreenBrightRef = useRef(100);
@@ -1520,8 +1571,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       if (s.autoPlayProfile && typeof s.autoPlayProfile === 'object') {
         nativeAndroidBridge()?.setAvoidDolbyVision?.(Boolean(s.autoPlayProfile.avoidDolbyVision));
       }
+      const titleAudioLang = loadTitleAudioLang(req);
       const savedAudioLang = lsGet('easyplay.audioLang') || '';
-      const prefLang = savedAudioLang || String(s.audioLanguage ?? '').trim();
+      const prefLang = titleAudioLang || savedAudioLang || String(s.audioLanguage ?? '').trim();
       prefAudioLangRef.current = prefLang;
       if (!manualAudioSelectedRef.current && prefLang && hlsRef.current && Array.isArray(hlsRef.current.audioTracks) && hlsRef.current.audioTracks.length > 1) {
         const idx = hlsRef.current.audioTracks.findIndex((tr) => matchesAudioPref(prefLang, tr.lang, tr.name));
@@ -2651,10 +2703,24 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     let cancelled = false;
     void api.settings.get().then(async (s) => {
       if (cancelled || autoSubsDoneRef.current) return;
-      const want = String(s.autoSubsLang || (s.autoSubs ? (s.preferredLanguage || 'en') : '')).split(',')[0].trim().toLowerCase();
+      const saved = loadSavedSubPref(req);
+      if (saved?.off) {
+        autoSubsDoneRef.current = true;
+        const v = videoRef.current;
+        if (v) for (let i = 0; i < v.textTracks.length; i++) v.textTracks[i].mode = 'disabled';
+        if (!isTvClassic && exoActiveRef.current) nativeAndroidBridge()?.exoSetSubtitleTrack?.(-1);
+        if (!isTvClassic && iosAvActiveRef.current) iosNativeBridge()?.avSetSubtitleTrack?.(-1);
+        setNativeSubIdx(-1); setSelectedSiteTrackIdx(-1); setActiveSubKey('');
+        setCues([]); setCueSource(''); setSubText('');
+        return;
+      }
+      const savedLang = String(saved?.lang ?? '').split(',')[0].trim().toLowerCase();
+      const savedLabel = String(saved?.label ?? '').trim().toLowerCase();
+      const want = savedLang || String(s.autoSubsLang || (s.autoSubs ? (s.preferredLanguage || 'en') : '')).split(',')[0].trim().toLowerCase();
       if (!want) { autoSubsDoneRef.current = true; return; }
       const matchesLang = (lang?: string, label?: string): boolean => subLangMatches(want, lang, label);
-      const sitePick = pageSubtitles.find((sub) => matchesLang(sub.lang, sub.label));
+      const matchesLabel = (label?: string): boolean => Boolean(savedLabel && label && label.trim().toLowerCase() === savedLabel);
+      const sitePick = pageSubtitles.find((sub) => matchesLabel(sub.label)) || pageSubtitles.find((sub) => matchesLang(sub.lang, sub.label));
       if (sitePick) {
         const vtt = await api.subs.proxyVtt(sitePick.url, req.headers).catch(() => '');
         if (!cancelled && !autoSubsDoneRef.current && vtt) {
@@ -2664,7 +2730,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         }
       }
       if (nativeSubTracks.length > 0 && (exoActiveRef.current || iosAvActiveRef.current)) {
-        const ntIdx = nativeSubTracks.findIndex((tr) => matchesLang(tr.lang, tr.name));
+        let ntIdx = nativeSubTracks.findIndex((tr) => matchesLabel(tr.name));
+        if (ntIdx < 0) ntIdx = nativeSubTracks.findIndex((tr) => matchesLang(tr.lang, tr.name));
         if (ntIdx >= 0) {
           const nt = nativeSubTracks[ntIdx];
           autoSubsDoneRef.current = true;
@@ -2677,6 +2744,15 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       }
       const v = videoRef.current;
       if (v) {
+        for (let i = 0; i < v.textTracks.length; i++) {
+          const tr = v.textTracks[i];
+          if ((tr.kind === 'subtitles' || tr.kind === 'captions') && matchesLabel(tr.label)) {
+            autoSubsDoneRef.current = true;
+            pickTrack(i);
+            toast(`${t('pl.subs')}: ${tr.label || tr.language || want}`, 'info');
+            return;
+          }
+        }
         for (let i = 0; i < v.textTracks.length; i++) {
           const tr = v.textTracks[i];
           if ((tr.kind === 'subtitles' || tr.kind === 'captions') && matchesLang(tr.language, tr.label)) {
@@ -2908,19 +2984,23 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     if (!v) return;
     for (let i = 0; i < v.textTracks.length; i++) v.textTracks[i].mode = i === index ? 'hidden' : 'disabled';
     setCues([]); setActiveSubKey(''); setSelectedSiteTrackIdx(index);
-    setCueSource(index >= 0 ? v.textTracks[index]?.label || v.textTracks[index]?.language || `Track ${index + 1}` : '');
+    const tr = index >= 0 ? v.textTracks[index] : undefined;
+    setCueSource(tr?.label || tr?.language || (index >= 0 ? `Track ${index + 1}` : ''));
+    if (tr) saveSavedSubPref(req, { ...(tr.language ? { lang: tr.language } : {}), ...(tr.label ? { label: tr.label } : {}) });
     setMenu('none');
   };
 
   const loadSiteSubtitle = async (sub: SiteSubtitle, slot: 'primary' | 'secondary' = 'primary'): Promise<void> => {
     try {
       applyVttCues(await api.subs.proxyVtt(sub.url, req.headers), `site:${sub.url}`, `${sub.label} (site)`, sub.label, 'ok', slot === 'primary', slot);
+      if (slot === 'primary') saveSavedSubPref(req, { ...(sub.lang ? { lang: sub.lang } : {}), ...(sub.label ? { label: sub.label } : {}) });
     } catch (err) { toast((err as Error).message, 'error'); }
   };
 
   const loadExternal = async (id: string, title: string, slot: 'primary' | 'secondary' = 'primary', lang?: string): Promise<void> => {
     try {
       applyVttCues(await api.subs.vtt(id, { season: req.season, episode: req.episode, lang }), `ext:${id}`, title, title, 'ok', slot === 'primary', slot);
+      if (slot === 'primary') saveSavedSubPref(req, { ...(lang ? { lang } : {}), ...(title ? { label: title } : {}) });
     } catch (err) { toast((err as Error).message, 'error'); }
   };
 
@@ -3573,6 +3653,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     prefAudioLangRef.current = pref;
     setAudioIdx(tr.id);
     lsSet('easyplay.audioLang', pref);
+    saveTitleAudioLang(req, pref);
     setMenu('none');
   };
 
@@ -4082,11 +4163,13 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           if (!isTvClassic && exoActive) nativeAndroidBridge()?.exoSetSubtitleTrack?.(-1);
           if (!isTvClassic && iosAvActive) iosNativeBridge()?.avSetSubtitleTrack?.(-1);
           setNativeSubIdx(-1); setSelectedSiteTrackIdx(-1); setActiveSubKey(''); setCues([]); setCueSource(''); setSubText(''); setMenu('none');
+          saveSavedSubPref(req, { off: true });
         }}
         onPickNativeSub={(tr) => {
           setCues([]); setSubText(''); setActiveSubKey(''); setSelectedSiteTrackIdx(-1); setNativeSubIdx(tr.id); setCueSource(tr.name);
           if (!isTvClassic && exoActive) nativeAndroidBridge()?.exoSetSubtitleTrack?.(tr.id);
           else if (!isTvClassic && iosAvActive) iosNativeBridge()?.avSetSubtitleTrack?.(tr.id);
+          saveSavedSubPref(req, { ...(tr.lang ? { lang: tr.lang } : {}), ...(tr.name ? { label: tr.name } : {}) });
           setMenu('none');
         }}
         onUploadSubtitle={onUploadSubtitle}

@@ -1771,7 +1771,9 @@ public final class NativeSiteEngine {
     }
     if (!hasPendingHigher) return 0L;
     long remaining = Math.max(0L, 5_200L - elapsedMs);
-    return Math.min(Math.max(graceMs, 1_800L), remaining);
+    // Never settle for SD while a potentially better site is still probing:
+    // a 1.8s window let a fast 480p result win before a 1080p site answered.
+    return Math.min(Math.max(graceMs, 2_600L), remaining);
   }
 
   static long scoreCandidateMetrics(String type, String via, int qualityHeight, long ttfbMs, int maxQuality) {
