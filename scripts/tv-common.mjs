@@ -191,17 +191,21 @@ export async function stageTvVendors(destDir, { target = 'chrome63', isByo = fal
               namespace: 'tv-byo-feeds'
             }));
             build.onLoad({ filter: /.*/, namespace: 'tv-byo-feeds' }, () => ({
+              // Must declare every export of packages/core/src/fallback-feeds.ts, or the BYO bundle fails on
+              // a missing name (v3.12.0 broke it this way). Keep in step with the stub in packages/ui/vite.config.ts.
               contents: [
                 'export var EASYPLAY_INDEX_URL = "";',
                 'export var EASYPLAY_SITES_URL = "";',
                 'export var EASYPLAY_EVENTS_URL = "";',
                 'export var EASYPLAY_DEEPLINKS_URL = "";',
                 'export var EASYPLAY_COLLECTIONS_URL = "";',
+                'export var EASYPLAY_FILM_SERIES_URL = "";',
                 'export var EASYPLAY_LANGUAGES_BASE = "";',
                 'export var EASYPLAY_BRANDS_BASE = "";',
                 'export var INDEX_MIRRORS = [];',
                 'export var DEEPLINK_MIRRORS = [];',
                 'export var COLLECTION_MIRRORS = [];',
+                'export var FILM_SERIES_MIRRORS = [];',
                 'export var LANGUAGE_BASE_MIRRORS = [];',
                 'export var BRAND_BASE_MIRRORS = [];',
                 'export var BUNDLED_FALLBACK_INDEX = { name: "", sources: [] };',
