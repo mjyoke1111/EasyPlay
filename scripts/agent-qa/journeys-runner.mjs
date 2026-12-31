@@ -320,8 +320,12 @@ export async function runPersonaJourneys({
       if (!blocked) return route.continue();
       pinnedHosts.add(blocked.host);
       pinnedHosts.add(blocked.hostname);
+      // Tell the error watchers this host is ours to refuse, so our own abort is not reported as a product finding.
+      watchers?.harnessBlockedHosts?.add(blocked.host);
       logger?.log('fixture-pin', 'Blocked non-fixture media request', `${blocked.host}${blocked.pathname}`);
-      return route.abort();
+      // Abort as an explicit abort: Chromium reports a bare route.abort() as net::ERR_FAILED, which reads like a dead
+      // resource in the console, and the harness would file it as a high-severity crash_or_console_error.
+      return route.abort('aborted');
     });
 
     await page.route('https://media.easyplay.example/**', async (route) => {
