@@ -143,17 +143,22 @@ function tvLazyI18nPlugin(): Plugin {
         ].join('\n');
       }
       if (id === V_BYO_FEEDS) {
+        // BYO builds get an empty feed module instead of the bundled mirrors. Every export of
+        // packages/core/src/fallback-feeds.ts has to be listed here: rollup fails the whole build when an
+        // importer asks for a name the stub does not provide, which is how v3.12.0 broke the BYO TV bundle.
         return [
           'export var EASYPLAY_INDEX_URL = "";',
           'export var EASYPLAY_SITES_URL = "";',
           'export var EASYPLAY_EVENTS_URL = "";',
           'export var EASYPLAY_DEEPLINKS_URL = "";',
           'export var EASYPLAY_COLLECTIONS_URL = "";',
+          'export var EASYPLAY_FILM_SERIES_URL = "";',
           'export var EASYPLAY_LANGUAGES_BASE = "";',
           'export var EASYPLAY_BRANDS_BASE = "";',
           'export var INDEX_MIRRORS = [];',
           'export var DEEPLINK_MIRRORS = [];',
           'export var COLLECTION_MIRRORS = [];',
+          'export var FILM_SERIES_MIRRORS = [];',
           'export var LANGUAGE_BASE_MIRRORS = [];',
           'export var BRAND_BASE_MIRRORS = [];',
           'export var BUNDLED_FALLBACK_INDEX = { name: "", sources: [] };',
