@@ -76,6 +76,10 @@ export function attachErrorWatchers(page, { ownOriginPrefix = '' } = {}) {
   const pageErrors = [];
   const consoleErrors = [];
   const http5xx = [];
+  // Hosts the harness itself refused to serve (see the fixture pin in journeys-runner). A request we aborted is not a
+  // product defect, but Electron reports our abort as net::ERR_FAILED rather than net::ERR_ABORTED, so the text filter
+  // below cannot catch it on its own. Callers add hosts here as they block them.
+  const harnessBlockedHosts = new Set();
 
   page.on('pageerror', (err) => {
     if (expectErrors) return;
@@ -89,7 +93,13 @@ export function attachErrorWatchers(page, { ownOriginPrefix = '' } = {}) {
     // Filter expected browser noise when probing intentionally offline external endpoints
     if (/Failed to load resource: the server responded with a status of (404|403)/i.test(text)) return;
     if (/net::ERR_ABORTED|net::ERR_BLOCKED_BY_CLIENT/i.test(text)) return;
-    consoleErrors.push(text.slice(0, 400));
+    // A resource-load failure only says net::ERR_FAILED; name the resource so a finding is actionable.
+    let source = '';
+    try { source = msg.location?.()?.url || ''; } catch { /* no location */ }
+    if (harnessBlockedHosts.size && /net::ERR_FAILED/i.test(text) && source) {
+      try { if (harnessBlockedHosts.has(new URL(source).host)) return; } catch { /* keep it */ }
+    }
+    consoleErrors.push((source ? `${text} <- ${source}` : text).slice(0, 400));
   });
 
   page.on('response', (res) => {
@@ -102,6 +112,7 @@ export function attachErrorWatchers(page, { ownOriginPrefix = '' } = {}) {
   });
 
   return {
+    harnessBlockedHosts,
     setExpectErrors(v) {
       expectErrors = Boolean(v);
     },
