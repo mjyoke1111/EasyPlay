@@ -763,10 +763,12 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
   };
   if (!enumerate && cacheKey && !payload.forceFresh) {
     const hit = raceCache.get(cacheKey);
+    const cachedH = hit ? winnerHeightOf(hit.result) : 0;
     const canUpgrade4k = Boolean(hit && !hit.had4kSites && has4kSiteContender && winnerHeightOf(hit.result) < 2160);
-    if (hit && Date.now() - hit.at < 300_000 && !canUpgrade4k) return { ...hit.result, fromCache: true };
+    const canUpgradeQuality = Boolean(hit && cachedH < 1080 && siteCouldBeatHeight(cachedH));
+    if (hit && Date.now() - hit.at < 300_000 && !canUpgrade4k && !canUpgradeQuality) return { ...hit.result, fromCache: true };
     const inflight = warmPromises.get(cacheKey);
-    if (inflight && !canUpgrade4k) return (await inflight) as Record<string, unknown>;
+    if (inflight && !canUpgrade4k && !canUpgradeQuality) return (await inflight) as Record<string, unknown>;
     if (warmRaceId) {
       cancelPendingNativeRace(warmRaceId);
       warmRaceId = '';
