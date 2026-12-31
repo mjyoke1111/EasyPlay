@@ -41,14 +41,13 @@
 
 easyPLAY is a free, MIT-licensed media player for desktop, mobile, Smart TV, and the web. It works with sources you configure yourself: Stremio and Nuvio addons, Debrid accounts, IPTV playlists, and local folders. No accounts, no telemetry, no bundled content.
 
-- **Playback:** HLS, DASH, MP4, and MPEG-TS with quality selection, subtitles, audio tracks, Dolby Vision fallback, PiP, Chromecast, DLNA, and AirPlay.
-- **Sources:** Stremio and Nuvio addons, sandboxed Nuvio JS plugins, Real-Debrid, TorBox, AllDebrid, Premiumize, M3U, Xtream, Stalker IPTV, XMLTV EPG, and local media.
-- **Library and profiles:** 8 household profiles, Kids Mode, a Kids & Family hub with rating filtering, watchlists, resume history, and Trakt/Simkl sync.
-- **TV and mobile:** Native Android and iOS playback, D-pad and remote navigation, Smart TV builds, and installable PWA support.
-- **End-of-episode flow:** Up next card with episode details, Play next episode / Not now actions, and an optional autoplay-next setting.
+- **Playback:** Watch movies, shows, and live TV with subtitles, audio options, quality controls, casting, picture-in-picture, and a sleep timer.
+- **Sources:** Stremio and Nuvio addons, Debrid accounts, IPTV playlists, and local media folders.
+- **Profiles and library:** 8 household profiles, Kids Mode, a rating-filtered Kids & Family hub, watchlists, resume history, and Trakt/Simkl sync.
+- **Every screen:** Native apps for Windows, macOS, Linux, Android, Android TV, Fire TV, iOS, iPadOS, Samsung Tizen, LG webOS, and the web.
+- **Next episode:** An Up next card with episode details, Play next episode / Not now actions, and optional automatic playback.
 - **Watch Party:** Shared queue, polls, chat, reactions, and invite flow across platforms.
-- **Self-hosting:** Standalone server, Docker images, LAN pairing with a PIN, account-free QR/LAN sync, and a `/stremio/*` addon host.
-- **Performance:** Optional Rust N-API acceleration for large IPTV/EPG catalogs, search, ad-blocking, parsing, and stream handling, with a pure-JavaScript fallback.
+- **Self-hosting:** Standalone server, Docker images, LAN pairing with a PIN, account-free QR/LAN sync, and an optional Stremio/Nuvio addon host.
 
 ## Architecture
 
