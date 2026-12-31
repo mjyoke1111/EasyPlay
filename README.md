@@ -1,10 +1,10 @@
-![easyPLAY — One cinema-grade player for every screen](docs/assets/brand/banner.png?v=3.10.0-2)
+![easyPLAY — One cinema-grade player for every screen](docs/assets/brand/banner.png?v=3.11.0-2)
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/logo-lockup-dark.svg?v=3.10.0-2">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/logo-lockup-light.svg?v=3.10.0-2">
-    <img src="docs/assets/brand/logo-lockup-dark.svg?v=3.10.0-2" alt="easyPLAY" width="260" height="47">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/logo-lockup-dark.svg?v=3.11.0-2">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/logo-lockup-light.svg?v=3.11.0-2">
+    <img src="docs/assets/brand/logo-lockup-dark.svg?v=3.11.0-2" alt="easyPLAY" width="260" height="47">
   </picture>
 </p>
 
@@ -22,7 +22,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mjyoke1111/EasyPlay/releases/latest"><img src="docs/badge-release.svg" alt="Release v3.10.0"></a>
+  <a href="https://github.com/mjyoke1111/EasyPlay/releases/latest"><img src="docs/badge-release.svg" alt="Release v3.11.0"></a>
   <a href="LICENSE"><img src="docs/badge-license.svg" alt="License: MIT"></a>
 </p>
 
@@ -52,14 +52,14 @@ easyPLAY is a free, MIT-licensed media player for desktop, mobile, Smart TV, and
 ## Architecture
 
 <p align="center">
-  <a href="docs/ARCHITECTURE.md"><img src="docs/assets/brand/poster.png?v=3.10.0-2" alt="easyPLAY v3.10.0 architecture overview" width="100%"></a>
+  <a href="docs/ARCHITECTURE.md"><img src="docs/assets/brand/poster.png?v=3.11.0-2" alt="easyPLAY v3.11.0 architecture overview" width="100%"></a>
 </p>
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the monorepo layout, platform packages, and native modules.
 
-## Direct Downloads (`v3.10.0`)
+## Direct Downloads (`v3.11.0`)
 
-All installers, mobile and TV packages, self-hosted server images, and checksums are attached to the [v3.10.0 release](https://github.com/mjyoke1111/EasyPlay/releases/tag/v3.10.0). The [latest release](https://github.com/mjyoke1111/EasyPlay/releases/latest) is the canonical download page.
+All installers, mobile and TV packages, self-hosted server images, and checksums are attached to the [v3.11.0 release](https://github.com/mjyoke1111/EasyPlay/releases/tag/v3.11.0). The [latest release](https://github.com/mjyoke1111/EasyPlay/releases/latest) is the canonical download page.
 
 ## Quick Start
 
