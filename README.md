@@ -1,10 +1,10 @@
-![easyPLAY — One cinema-grade player for every screen](docs/assets/brand/banner.png)
+![easyPLAY — One cinema-grade player for every screen](docs/assets/brand/banner.png?v=3.10.0-2)
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/logo-lockup-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/logo-lockup-light.svg">
-    <img src="docs/assets/brand/logo-lockup-dark.svg" alt="easyPLAY" width="260" height="47">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/logo-lockup-dark.svg?v=3.10.0-2">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/logo-lockup-light.svg?v=3.10.0-2">
+    <img src="docs/assets/brand/logo-lockup-dark.svg?v=3.10.0-2" alt="easyPLAY" width="260" height="47">
   </picture>
 </p>
 
@@ -53,7 +53,7 @@ easyPLAY is a free, MIT-licensed media player for desktop, mobile, Smart TV, and
 ## Architecture
 
 <p align="center">
-  <a href="docs/ARCHITECTURE.md"><img src="docs/assets/brand/poster.png" alt="easyPLAY v3.10.0 architecture overview" width="100%"></a>
+  <a href="docs/ARCHITECTURE.md"><img src="docs/assets/brand/poster.png?v=3.10.0-2" alt="easyPLAY v3.10.0 architecture overview" width="100%"></a>
 </p>
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the monorepo layout, platform packages, and native modules.
