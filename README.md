@@ -22,9 +22,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mjyoke1111/EasyPlay/actions/workflows/ci.yml"><img src="docs/badge-ci-4-4.svg" alt="CI 4/4"></a>
-  <a href="https://github.com/mjyoke1111/EasyPlay/actions/workflows/emulator-e2e.yml"><img src="docs/badge-real-os-emulators-7-7.svg" alt="Real OS Emulators 7/7"></a>
-  <a href="https://github.com/mjyoke1111/EasyPlay/actions/workflows/end-user-agent-qa.yml"><img src="docs/badge-end-user-qa-13-surfaces.svg" alt="End-User QA 13 Surfaces"></a>
   <a href="https://github.com/mjyoke1111/EasyPlay/releases/latest"><img src="docs/badge-release.svg" alt="Release v3.10.0"></a>
   <a href="LICENSE"><img src="docs/badge-license.svg" alt="License: MIT"></a>
 </p>
