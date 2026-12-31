@@ -17,7 +17,7 @@
 - [Komi Store](https://github-store.org/app/?repo=mjyoke1111%2FEasyPlay): Live and indexed (`v3.10.0`, Android, Windows, macOS & Linux installers).
 - [AppImageHub](https://appimage.github.io/easyplay/): Live Linux AppImage catalog listing (merged via [PR #14569](https://github.com/AppImage/appimage.github.io/pull/14569)).
 - [Homebrew Tap](https://github.com/mjyoke1111/homebrew-easyplay) · [Scoop Bucket](https://github.com/mjyoke1111/scoop-bucket): Live and auto-updated on every release (`livecheck`+`zap` / `checkver`+`autoupdate`).
-- [WinGet PR #518452](https://github.com/microsoft/winget-pkgs/pull/518452) · [AM / AppMan PR #3263](https://github.com/ivan-hc/AM/pull/3263) · [FlatPark #2559](https://github.com/flatpark/flatpark/issues/2559): Under upstream review (WinGet CLA signed & Azure Validation Passed).
+- [WinGet PR #523513](https://github.com/microsoft/winget-pkgs/pull/523513): v3.10.0 manifest under upstream review (CLA signed & Azure validation). [AM / AppMan PR #3263](https://github.com/ivan-hc/AM/pull/3263) merged live (`am -i easyplay`). [FlatPark #2559](https://github.com/flatpark/flatpark/issues/2559) remains under review.
 
 ## What's New in `v3.10.0`
 
@@ -43,7 +43,7 @@
 
 ## Automatic Multi-Store Publishing
 
-Every `v*` tag push runs `.github/workflows/release.yml` → `publish-stores` (`.github/workflows/publish-stores.yml` + `scripts/publish-stores.mjs`) after GitHub Releases publish. Live channels: **Obtainium** (`EasyPlay.apk`), **Komi Store** (`v3.10.0`, all 4 OS), **AppImageHub** (`appimage.github.io/easyplay/`), **Scoop bucket** (`mjyoke1111/scoop-bucket`), **Homebrew tap** (`mjyoke1111/homebrew-easyplay`), **Apps2Samsung** (`EasyPlay-Tizen.wgt`), and **GHCR Docker**. Under upstream review: **WinGet** (`#518452`, CLA signed & Azure Validation Passed), **AM / AppMan** (`#3263`, Linux `x86_64` + `aarch64`), and **FlatPark** (`#2559`). Optional credential-gated targets activate automatically when their secrets exist: **Docker Hub** (`DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN`), **AUR** (`AUR_SSH_PRIVATE_KEY`), **Chocolatey** (`CHOCOLATEY_API_KEY`), **Google Play** (`GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`). **Morphe** is an APK patcher, not an app store.
+Every `v*` tag push runs `.github/workflows/release.yml` → `publish-stores` (`.github/workflows/publish-stores.yml` + `scripts/publish-stores.mjs`) after GitHub Releases publish. Live channels: **Obtainium** (`EasyPlay.apk`), **Komi Store** (`v3.10.0`, all 4 OS), **AppImageHub** (`appimage.github.io/easyplay/`), **Scoop bucket** (`mjyoke1111/scoop-bucket`), **Homebrew tap** (`mjyoke1111/homebrew-easyplay`), **Apps2Samsung** (`EasyPlay-Tizen.wgt`), **AM / AppMan** (`am -i easyplay`, Linux `x86_64` + `aarch64`), and **GHCR Docker**. Under upstream review: **WinGet** (`#523513`, v3.10.0 manifest) and **FlatPark** (`#2559`). Optional credential-gated targets activate automatically when their secrets exist: **Docker Hub** (`DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN`), **AUR** (`AUR_SSH_PRIVATE_KEY`), **Chocolatey** (`CHOCOLATEY_API_KEY`), **Google Play** (`GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`). **Morphe** is an APK patcher, not an app store.
 
 ## Documentation
 
