@@ -20,7 +20,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "build": "npm run build --workspaces --if-present",
+    "build": "npm run build -w @easyplay/core && npm run build --workspaces --if-present",
     "build:native": "node scripts/build-native.mjs",
     "test": "npm run test --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
