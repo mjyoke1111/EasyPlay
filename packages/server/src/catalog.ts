@@ -3,10 +3,10 @@ import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import type { CatalogTitle, SkipPart, DeeplinkSite, Brand } from '@easyplay/core';
 import {
-  siteStem, cleanHost, MOVIE_GENRES, TV_GENRES, cinemetaExtra,
+  siteStem, cleanHost, MOVIE_GENRES, TV_GENRES, ANIME_GENRES, cinemetaExtra,
   languagesForCountry, platformsForCountry, parseCinemetaMeta, parseCinemetaList,
   parseTmdbAddonList, parseBrandTitle, parseIntroDb, parseAniSkip, rankDeeplinks, rankPersonFallbackTitles,
-  BUNDLED_FALLBACK_DEEPLINKS, DEEPLINK_MIRRORS, COLLECTION_MIRRORS,
+  BUNDLED_FALLBACK_DEEPLINKS, DEEPLINK_MIRRORS, COLLECTION_MIRRORS, FILM_SERIES_MIRRORS,
   LANGUAGE_BASE_MIRRORS, BRAND_BASE_MIRRORS, isSiteVerified4k
 } from '@easyplay/core';
 import { ByteLruCache } from './cache';
@@ -1039,7 +1039,7 @@ export class CatalogService {
 
   private async kitsu(catalog: string, skips: number[], fromYear = 0): Promise<CatalogTitle[]> {
     const pages = await Promise.allSettled(
-      skips.map((skip) => this.get(`${KITSU}/catalog/anime/${catalog}${skip ? '/skip=' + skip : ''}.json`))
+      skips.map((skip) => this.get(`${KITSU}/catalog/anime/${catalog}${skip ? (catalog.includes('/') ? '&skip=' : '/skip=') + skip : ''}.json`))
     );
     const out = new Map<string, CatalogTitle>();
     for (const r of pages) {
@@ -1058,6 +1058,17 @@ export class CatalogService {
       } catch { /* bad page */ }
     }
     return [...out.values()];
+  }
+
+  animeGenre(genre: string, sort = 'popular', extra = ''): Promise<CatalogTitle[]> {
+    const clean = ANIME_GENRES.find((g) => g.toLowerCase() === genre.trim().toLowerCase());
+    if (!clean) return Promise.resolve([]);
+    const g = clean.replace(/ /g, '-');
+    const offsets = animeOffsets(extra);
+    if (sort === 'new') return this.kitsu(`kitsu-anime-airing/genre=${g}`, offsets, new Date().getFullYear() - 1);
+    if (sort === 'rated') return this.kitsu(`kitsu-anime-rating/genre=${g}`, offsets);
+    if (sort === 'classics') return this.kitsu(`kitsu-anime-popular/genre=${g}`, [0, 40, 60, 80, 100]).then((all) => filterClassics(all, 2005));
+    return this.kitsu(`kitsu-anime-popular/genre=${g}`, offsets);
   }
 
   animeTrending(extra = ''): Promise<CatalogTitle[]> { return this.kitsu('kitsu-anime-trending', animeOffsets(extra)); }
@@ -1281,7 +1292,8 @@ export class CatalogService {
     const pKey = `brands:${id}`;
     const cached = this.getParsed<Brand[]>(pKey);
     if (cached) return cached;
-    const text = await this.getMirror(COLLECTION_MIRRORS, true);
+    const seriesList = id === 'filmseries' || id === 'kidseries' || id === 'matureseries' || id === 'mature' || id === 'genres';
+    const text = await this.getMirror(seriesList ? FILM_SERIES_MIRRORS : COLLECTION_MIRRORS, true);
     if (!text) return [];
     const out: Brand[] = [];
     try {
@@ -1293,7 +1305,11 @@ export class CatalogService {
         const titles = ((o.titles ?? []) as Array<Record<string, unknown>>)
           .map(parseBrandTitle)
           .filter((t): t is CatalogTitle => t !== null);
-        const brand: Brand = { id: String(o.id ?? ''), name: String(o.name ?? ''), color: String(o.color ?? '#FFFFFF'), groups, titles };
+        const brand: Brand = {
+          id: String(o.id ?? ''), name: String(o.name ?? ''), color: String(o.color ?? '#FFFFFF'),
+          ...(o.genre ? { genre: String(o.genre) } : {}), ...(o.image ? { image: String(o.image) } : {}),
+          groups, titles
+        };
         if (brand.id && brand.name && brand.titles.length) out.push(brand);
       }
       this.putParsed(pKey, out);

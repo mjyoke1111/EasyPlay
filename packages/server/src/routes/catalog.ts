@@ -50,6 +50,14 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
       if (hit) { sendPrecompressed(req, res, hit, 'public, max-age=180, stale-while-revalidate=900'); return; }
     }
     if (req.params.type === 'anime') {
+      if (extra.startsWith('animegenre=')) {
+        const [rawGenre, ...rest] = extra.slice('animegenre='.length).split('&');
+        const sort = rest.find((x) => x.startsWith('sort='))?.slice(5) ?? 'popular';
+        const rows = await ctx.catalog.animeGenre(decodeURIComponent(rawGenre), sort, rawSkip ? `skip=${rawSkip}` : '');
+        const out = compact ? rows.map(compactCard) : rows;
+        sendPrecompressed(req, res, catalogResponseCache.set(catKey, out, { rev: catRev }), 'public, max-age=180, stale-while-revalidate=900');
+        return;
+      }
       const key = extra === 'new' ? 'animeNew'
         : extra === 'popular' ? 'animePopular'
         : extra === 'rated' ? 'animeRated'

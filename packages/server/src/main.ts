@@ -271,7 +271,10 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
         s.siteRules = { ...(s.siteRules ?? {}), [h]: { ...(s.siteRules?.[h] ?? {}), challenged: true } };
       });
     },
-    (h) => settings.get().siteRules?.[h]?.nativePlayer === false,
+    (h) => {
+      const cur = settings.get();
+      return cur.sitePlayerMode === 'manual' || cur.sitePlayerMode === 'off' || cur.siteRules?.[h]?.nativePlayer === false;
+    },
     () => catalog.lateHosts().catch(() => [])
   );
   const racer = new StreamRacer(

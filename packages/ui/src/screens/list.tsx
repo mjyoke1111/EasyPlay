@@ -3,7 +3,7 @@ import { api, catalogListCachePath, getPlatformInfo, hydrateCache, peekCache, pe
 import { navigate, toast, useRoute } from '../store';
 import { PosterCard } from './catalog-cards';
 import { BackHeader, FilterSortBar, ScrollTopButton, filterSortItems, useInfiniteSentinel, useScrollTop, type SortKey } from './shared';
-import type { CatalogTitle } from '@easyplay/core';
+import { isKidSafeTitle, type CatalogTitle } from '@easyplay/core';
 
 const MAX_ITEMS = 1000;
 const peekListInitial = (t: string, ex: string): CatalogTitle[] | undefined =>
@@ -16,6 +16,7 @@ export function ListGrid(): JSX.Element {
   const type = params.get('type') ?? 'movie';
   const extra = params.get('extra') ?? '';
   const label = params.get('label') ?? 'All';
+  const kidsOnly = params.get('kids') === '1';
   const isPerson = extra.startsWith('person=');
   const personName = useMemo(() => {
     if (!isPerson) return '';
@@ -43,7 +44,10 @@ export function ListGrid(): JSX.Element {
 
   const isPendingScope = loadedScope !== scopeKey;
   const scopedItems = isPendingScope ? [] : items;
-  const displayedItems = useMemo(() => filterSortItems(scopedItems, deferredFilter, deferredSort), [scopedItems, deferredFilter, deferredSort]);
+  const displayedItems = useMemo(() => {
+    const base = kidsOnly ? scopedItems.filter((t) => isKidSafeTitle(t)) : scopedItems;
+    return filterSortItems(base, deferredFilter, deferredSort);
+  }, [scopedItems, deferredFilter, deferredSort, kidsOnly]);
   const showSkeleton = (loading || isPendingScope) && !scopedItems.length;
 
   useEffect(() => {

@@ -8,9 +8,10 @@ import {
   AddIndexCard, BackHeader, FilterSortBar, IS_BYO_SOURCES, ScrollTopButton,
   channelToPlayerReq, filterSortItems, lsGet, openSite, useInfiniteSentinel, useScrollTop, type SortKey
 } from './shared';
-import type { CatalogTitle, Brand, SportEvent, IptvChannel } from '@easyplay/core';
+import { ANIME_GENRES, type CatalogTitle, type Brand, type SportEvent, type IptvChannel } from '@easyplay/core';
 import { PosterCard, formatEventTime, openSportLink, SportEventCard, SportLinkModal } from './catalog-cards';
 import { BrandLogo, brandHubStyle } from '../brand-logos';
+import { SeriesRail } from './series-rail';
 export { PosterCard, formatEventTime, openSportLink, SportEventCard, SportLinkModal };
 
 const TABS = [
@@ -32,6 +33,8 @@ export function Catalog({ type }: { type: string }): JSX.Element {
     : null;
   const [sites, setSites] = useState<SiteEntry[]>(() => (peekCache<{ rows?: Record<string, SiteEntry[]> }>('/api/sources/sites', true)?.rows?.[tab.row] ?? []));
   const [rows, setRows] = useState<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(initRows);
+  const [showAdult, setShowAdult] = useState(false);
+  const [animeGenre, setAnimeGenre] = useState('');
   const [row, setRow] = useState('');
   const [items, setItems] = useState<CatalogTitle[] | null>(initFirstItems);
   const [loading, setLoading] = useState(false);
@@ -47,6 +50,15 @@ export function Catalog({ type }: { type: string }): JSX.Element {
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const genRef = useRef(0);
   const desktop = useMemo(() => (isDesktop() ? desktopBridge() : null), []);
+
+  useEffect(() => {
+    let alive = true;
+    if (type !== 'movie') return () => { alive = false; };
+    void api.settings.get()
+      .then((s) => { if (alive) setShowAdult(Boolean((s as { showAdult?: boolean }).showAdult)); })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [type]);
 
   useEffect(() => {
     let alive = true;
@@ -164,6 +176,33 @@ export function Catalog({ type }: { type: string }): JSX.Element {
   return (
     <div className="screen">
       <h1>{tab.label}</h1>
+      {type === 'anime' && (
+        <>
+          <div className="chip-row" style={{ marginBottom: 10 }}>
+            <button type="button" data-nav className={animeGenre === '' ? 'chipbtn on' : 'chipbtn'} onClick={() => setAnimeGenre('')}>All genres</button>
+            {ANIME_GENRES.map((g) => (
+              <button key={g} type="button" data-nav className={animeGenre === g ? 'chipbtn on' : 'chipbtn'} onClick={() => setAnimeGenre(animeGenre === g ? '' : g)}>{g}</button>
+            ))}
+          </div>
+          {animeGenre && (
+            <div className="anime-genre-rails">
+              <Rail title={`${animeGenre} · New`} type="anime" extra={`animegenre=${encodeURIComponent(animeGenre)}&sort=new`} />
+              <Rail title={`${animeGenre} · Top rated`} type="anime" extra={`animegenre=${encodeURIComponent(animeGenre)}&sort=rated`} />
+              <Rail title={`${animeGenre} · Classics`} type="anime" extra={`animegenre=${encodeURIComponent(animeGenre)}&sort=classics`} />
+              <Rail title={`${animeGenre} · Popular`} type="anime" extra={`animegenre=${encodeURIComponent(animeGenre)}&sort=popular`} />
+            </div>
+          )}
+        </>
+      )}
+
+      {type === 'movie' && (
+        <div className="film-series-rails">
+          <SeriesRail platform="filmseries" title="Film series" />
+          <SeriesRail platform="filmseries" title="Dark & Twisted" genre="Dark & Twisted" limit={12} />
+          {showAdult && <SeriesRail platform="matureseries" title="18+ Film series" limit={12} />}
+        </div>
+      )}
+
       <div className="chip-row cat-pills">
         {rows.map((r) => (
           <button
@@ -272,16 +311,27 @@ export function Platform({ id }: { id: string }): JSX.Element {
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const genRef = useRef(0);
 
+  const isSeriesList = id === 'filmseries' || id === 'kidseries' || id === 'matureseries';
+  const seriesListTitle = id === 'filmseries' ? 'Film series' : id === 'kidseries' ? 'Kids film series' : '18+ Film series';
+
   useEffect(() => {
     const gen = ++genRef.current;
-    void api.catalog.platforms(lsGet('easyplay.country'))
-      .then((list) => { if (gen === genRef.current) setName(list.find((p) => p.id === id)?.name ?? id); })
-      .catch(() => undefined);
     setLoading(true);
     setSkip(0);
     setDone(false);
     setBrand('');
     setGroup('');
+    if (isSeriesList) {
+      setName(seriesListTitle);
+      void api.catalog.brands(id)
+        .then((list) => { if (gen === genRef.current) { setBrands(list); setMovies([]); setSeries([]); setDone(true); } })
+        .catch(() => { if (gen === genRef.current) { setBrands([]); setDone(true); } })
+        .finally(() => { if (gen === genRef.current) setLoading(false); });
+      return;
+    }
+    void api.catalog.platforms(lsGet('easyplay.country'))
+      .then((list) => { if (gen === genRef.current) setName(list.find((p) => p.id === id)?.name ?? id); })
+      .catch(() => undefined);
     void Promise.all([
       api.catalog.platformList(id, 'movie', 0),
       api.catalog.platformList(id, 'series', 0),
@@ -346,6 +396,37 @@ export function Platform({ id }: { id: string }): JSX.Element {
   }, [brand, loading, loadingMore, done, all.length, id, skip, movies, series]);
 
   useInfiniteSentinel(sentinelRef, !brand && !done && all.length > 0 && all.length < 1000, loadMore);
+
+  if (isSeriesList) {
+    return (
+      <div className="screen">
+        <BackHeader title={seriesListTitle} count={brands.length} />
+        {loading && <div className="muted">Loading…</div>}
+        {!loading && brands.length === 0 && <div className="empty-state"><p>No film series available right now.</p></div>}
+        {!loading && brands.length > 0 && (
+          <div className="film-series-grid">
+            {brands.map((b) => (
+              <button
+                key={b.id}
+                type="button"
+                className="brand-hub-card film-series-card"
+                style={brandHubStyle(b.id, b.color)}
+                aria-label={b.name}
+                title={b.name}
+                data-nav
+                onClick={() => navigate(`/brand/${id}/${encodeURIComponent(b.id)}`)}
+              >
+                {b.image
+                  ? <img src={b.image} alt="" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
+                  : <span className="film-series-fallback">{b.name.slice(0, 1).toUpperCase()}</span>}
+                <span className="film-series-name">{b.name}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="screen">

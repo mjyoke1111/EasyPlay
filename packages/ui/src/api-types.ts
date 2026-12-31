@@ -46,6 +46,7 @@ export interface NativeAndroidBridge {
   exoSetSpeed?: (speed: number) => void;
   exoSetVolume?: (vol: number, boostPct: number) => void;
   exoSetZoom?: (mode: string) => void;
+  exoSetPinch?: (scale: number, panX: number, panY: number) => void;
   exoSetViewportInsets?: (top: number, right: number, bottom: number, left: number) => void;
   exoSetQuality?: (maxHeight: number, trackIdx: number) => void;
   exoSetAudioTrack?: (trackIdx: number) => void;

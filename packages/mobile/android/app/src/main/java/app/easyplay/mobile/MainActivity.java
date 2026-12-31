@@ -681,9 +681,9 @@ public class MainActivity extends BridgeActivity {
           ? pm.getPackageInfo(getPackageName(), PackageManager.PackageInfoFlags.of(0L))
           : pm.getPackageInfo(getPackageName(), 0);
       String v = pi != null ? pi.versionName : null;
-      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.11.0";
+      return (v != null && !v.trim().isEmpty()) ? v.trim() : "3.12.0";
     } catch (Exception e) {
-      return "3.11.0";
+      return "3.12.0";
     }
   }
 
@@ -1348,6 +1348,7 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface public void exoSetSpeed(double speed) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setSpeed(speed); }
     @JavascriptInterface public void exoSetVolume(double vol, int boostPct) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setVolume(vol, boostPct); }
     @JavascriptInterface public void exoSetZoom(String mode) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setZoom(mode); }
+    @JavascriptInterface public void exoSetPinch(float scale, float panX, float panY) { NativeExoPlayer ep = exoPlayer; if (ep != null) ep.setPinch(scale, panX, panY); }
     @JavascriptInterface public void exoSetViewportInsets(int top, int right, int bottom, int left) {
       NativeExoPlayer ep = exoPlayer;
       if (ep != null) ep.setViewportInsets(top, right, bottom, left);

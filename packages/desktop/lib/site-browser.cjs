@@ -210,7 +210,7 @@ function createSiteBrowser(deps) {
     if (tab.racing || !win || win.isDestroyed()) return;
     deps.sendWin('easyplay:captured-streams', serializeCaptured());
     const host = tab.ownerHost !== undefined ? tab.ownerHost : safeHost(tab.pageUrl);
-    if (!tab.autoPlay || (host && tab.siteRules?.[host]?.nativePlayer === false) || hit.url === tab.autoHanded) return;
+    if (!tab.autoPlay || tab.playerMode === 'manual' || tab.playerMode === 'off' || (host && tab.siteRules?.[host]?.nativePlayer === false) || hit.url === tab.autoHanded) return;
     tab.autoHanded = hit.url;
     if (tab.chain?.active) armChainTimer(tab, 15000);
     if (tab.win && !tab.win.isDestroyed()) tab.win.hide();
@@ -300,9 +300,9 @@ function createSiteBrowser(deps) {
     try { tab.wc.loadURL(site.url); armChainTimer(tab, 30000); } catch { chainNext(tab); }
   }
 
-  function startSiteChain(list, title, year, blocklist, siteRules, meta) {
+  function startSiteChain(list, title, year, blocklist, siteRules, meta, playerMode) {
     if (chainTab) { stopChain(chainTab); destroyWin(chainTab.win); }
-    const siteWin = openSiteWindow(list[0].url, { blocklist, siteRules: siteRules ?? {}, autoPlay: true, title: `${title} · ${list[0].host}`, meta: meta ?? null });
+    const siteWin = openSiteWindow(list[0].url, { blocklist, siteRules: siteRules ?? {}, playerMode: playerMode ?? 'auto', autoPlay: true, title: `${title} · ${list[0].host}`, meta: meta ?? null });
     const tab = siteTabs.get(siteWin.webContents.id);
     chainTab = tab;
     tab.chain = { sites: list, idx: 0, title, year: year ?? '', active: true, timer: null };
@@ -517,7 +517,7 @@ function createSiteBrowser(deps) {
     clearTabTimers(tab);
     Object.assign(tab, {
       captured: [], blocked: 0, wc, win: siteWin, siteUrl: url, pageUrl: url, ownerHost: '', ownerOrigin: '',
-      blocklist: opts.blocklist ?? { blocked: () => false }, siteRules: opts.siteRules ?? null, meta: opts.meta ?? null,
+      blocklist: opts.blocklist ?? { blocked: () => false }, siteRules: opts.siteRules ?? null, meta: opts.meta ?? null, playerMode: opts.playerMode || 'auto',
       sniffer: SnifferCtor ? new SnifferCtor() : DUMMY_SNIFFER, sites: [], autoPlay, autoStart,
       autoTitle: String(opts.title ?? ''), autoChosen: false, autoHanded: '',
       searchTitle: String(opts.search ?? ''), searchYear: String(opts.year ?? ''), pickOnlyTitle: '',

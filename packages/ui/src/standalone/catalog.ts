@@ -1,6 +1,6 @@
 import {
-  BUNDLED_FALLBACK_DEEPLINKS, BUNDLED_FALLBACK_INDEX, COLLECTION_MIRRORS, DEEPLINK_MIRRORS,
-  EASYPLAY_INDEX_URL, INDEX_MIRRORS, LANGUAGE_BASE_MIRRORS, MOVIE_GENRES, TV_GENRES,
+  BUNDLED_FALLBACK_DEEPLINKS, BUNDLED_FALLBACK_INDEX, COLLECTION_MIRRORS, DEEPLINK_MIRRORS, FILM_SERIES_MIRRORS,
+  EASYPLAY_INDEX_URL, INDEX_MIRRORS, LANGUAGE_BASE_MIRRORS, MOVIE_GENRES, TV_GENRES, ANIME_GENRES,
   buildStremioSubUrl, buildSubdlSearchUrl, buildSubtitleDbSearchUrl, buildWyzieSearchUrl,
   cinemetaExtra, cleanAioUrl, cleanHost, defaultAutoPlayProfile, hostOf, isSiteVerified4k, languagesForCountry,
   normalizeCatalog, normalizeHomeRows, normalizeSubLang, parseAniSkip, parseBrandTitle, parseCinemetaList,
@@ -176,7 +176,7 @@ export async function ensureBootstrapped(): Promise<void> {
 
 async function catalogKitsu(catalog: string, extra: string, fromYear = 0): Promise<CatalogTitle[]> {
   const skip = Number(/skip=(\d+)/.exec(extra)?.[1] ?? 0);
-  const texts = await Promise.all([skip, skip + 20, skip + 40].map((s) => fetchExternalText(`${KITSU}/catalog/anime/${catalog}${s ? '/skip=' + s : ''}.json`, { ttlMs: 1800_000 })));
+  const texts = await Promise.all([skip, skip + 20, skip + 40].map((s) => fetchExternalText(`${KITSU}/catalog/anime/${catalog}${s ? (catalog.includes('/') ? '&skip=' : '/skip=') + s : ''}.json`, { ttlMs: 1800_000 })));
   const out = new Map<string, CatalogTitle>();
   for (const text of texts) {
     if (!text) continue;
@@ -780,6 +780,20 @@ export async function catalogPerson(type: 'movie' | 'series', name: string, skip
 
 async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _country: string, fastOnly = false): Promise<CatalogTitle[]> {
   if (type === 'anime') {
+    if (extra.startsWith('animegenre=')) {
+      const [rawGenre, ...flags] = extra.slice('animegenre='.length).split('&');
+      const clean = ANIME_GENRES.find((g) => g.toLowerCase() === decodeURIComponent(rawGenre).trim().toLowerCase());
+      if (!clean) return [];
+      const g = clean.replace(/ /g, '-');
+      const sort = flags.find((x) => x.startsWith('sort='))?.slice(5) ?? 'popular';
+      if (sort === 'new') return catalogKitsu(`kitsu-anime-airing/genre=${g}`, extra, new Date().getFullYear() - 1);
+      if (sort === 'rated') return catalogKitsu(`kitsu-anime-rating/genre=${g}`, extra);
+      if (sort === 'classics') {
+        const all = await catalogKitsu(`kitsu-anime-popular/genre=${g}`, '');
+        return all.filter((t) => { const y = Number(/(\d{4})/.exec(t.year || t.released || '')?.[1] ?? 0); return y > 0 && y <= 2005; });
+      }
+      return catalogKitsu(`kitsu-anime-popular/genre=${g}`, extra);
+    }
     if (extra === 'new' || extra.startsWith('new&')) return catalogKitsu('kitsu-anime-airing', extra, new Date().getFullYear() - 1);
     if (extra === 'rated' || extra.startsWith('rated&')) return catalogKitsu('kitsu-anime-rating', extra);
     if (extra === 'classics' || extra.startsWith('classics&')) {
@@ -1075,7 +1089,8 @@ export async function catalogMeta(type: 'movie' | 'series', id: string): Promise
 
 async function getBrands(platform: string): Promise<Brand[]> {
   if (IS_BYO_SOURCES) return [];
-  const text = await firstMirrorText(COLLECTION_MIRRORS, { ttlMs: 3600_000 });
+  const seriesList = platform === 'filmseries' || platform === 'kidseries' || platform === 'matureseries' || platform === 'mature' || platform === 'genres';
+  const text = await firstMirrorText(seriesList ? FILM_SERIES_MIRRORS : COLLECTION_MIRRORS, { ttlMs: 3600_000 });
   if (!text) return [];
   try {
     const root = JSON.parse(text) as { platforms?: Record<string, { brands?: Array<Record<string, unknown>> }> };
@@ -1083,7 +1098,11 @@ async function getBrands(platform: string): Promise<Brand[]> {
     for (const o of root.platforms?.[platform === 'jhs' ? 'dnp' : platform]?.brands ?? []) {
       const groups = ((o.groups ?? []) as Array<Record<string, unknown>>).map((g) => ({ id: String(g.id ?? ''), name: String(g.name ?? '') })).filter((g) => g.id && g.name);
       const titles = ((o.titles ?? []) as Array<Record<string, unknown>>).map(parseBrandTitle).filter((t): t is CatalogTitle => t !== null);
-      if (o.id && o.name && titles.length) out.push({ id: String(o.id), name: String(o.name), color: String(o.color ?? '#FFFFFF'), groups, titles });
+      if (o.id && o.name && titles.length) out.push({
+        id: String(o.id), name: String(o.name), color: String(o.color ?? '#FFFFFF'),
+        ...(o.genre ? { genre: String(o.genre) } : {}), ...(o.image ? { image: String(o.image) } : {}),
+        groups, titles
+      });
     }
     return out;
   } catch { return []; }

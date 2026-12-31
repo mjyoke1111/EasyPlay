@@ -97,6 +97,12 @@ export function buildSearchUrl(source: SiteSource, query: string): string {
   catch { return source.url; }
 }
 
+export const ANIME_GENRES = [
+  'Action', 'Adventure', 'Comedy', 'Drama', 'Fantasy', 'Romance', 'Slice of Life', 'Sports', 'School',
+  'Sci-Fi', 'Supernatural', 'Super Power', 'Magic', 'Mystery', 'Psychological', 'Thriller', 'Horror',
+  'Martial Arts', 'Mecha', 'Military', 'Historical', 'Samurai', 'Vampire', 'Harem', 'Ecchi', 'Music', 'Space'
+];
+
 export const MOVIE_GENRES = [
   'Action', 'Comedy', 'Drama', 'Thriller', 'Sci-Fi', 'Horror', 'Romance',
   'Adventure', 'Crime', 'Animation', 'Fantasy', 'Mystery', 'Documentary', 'Family'

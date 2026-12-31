@@ -58,7 +58,7 @@ export const debridProviderName = (id: string): string => {
 export const cleanMediaDisplayTitle = (name: string): string =>
   name.replace(/\.(?:mkv|mp4|m4v|webm|ts|m2ts|avi|mov|m3u8|mpd)$/i, '').replace(/[._]+/g, ' ').trim() || name;
 
-const HomeContinueCard = memo(function HomeContinueCard({ c, eager, onRemoved }: { c: ContinueEntry; eager?: boolean; onRemoved: (key: string) => void }): JSX.Element {
+export const HomeContinueCard = memo(function HomeContinueCard({ c, eager, onRemoved }: { c: ContinueEntry; eager?: boolean; onRemoved: (key: string) => void }): JSX.Element {
   const pct = c.duration > 0 ? Math.min(100, (c.position / c.duration) * 100) : 0;
   const ep = c.type === 'series' ? episodeLabel(c.season, c.episode) : 'Movie';
   const host = hostOfSite(c.siteUrl || c.pageUrl || '') || c.site || '';
@@ -334,9 +334,12 @@ export function HomeRowRenderer({
     if (continueList.length > 0) {
       return (
         <div key="row-continue">
-          <div className="row-title"><h2>{t('home.continue')}</h2></div>
+          <div className="row-title">
+            <h2>{t('home.continue')}</h2><span className="row-spacer" />
+            {continueList.length > 10 && <button data-nav className="chipbtn row-more" onClick={() => navigate('/continue')}>More ›</button>}
+          </div>
           <ScrollRow className="row">
-            {continueList.slice(0, 12).map((c, idx) => (
+            {continueList.slice(0, 10).map((c, idx) => (
               <HomeContinueCard key={c.key} c={c} eager={idx < 6} onRemoved={(k) => setContinueList((p) => p.filter((x) => x.key !== k))} />
             ))}
           </ScrollRow>

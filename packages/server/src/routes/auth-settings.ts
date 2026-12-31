@@ -49,7 +49,7 @@ const ALLOWED_SETTINGS_KEYS = new Set<string>([
   'adblock', 'proxyUrl', 'warpCli', 'opensubtitlesKey', 'subdlKey', 'subsourceKey', 'subtitleAddon', 'subtitleAddons',
   'streamAddons', 'nuvioPlugins', 'omdbKey', 'aioUrl', 'preferredLanguage', 'introAutoskip', 'introWindowStart',
   'introWindowEnd', 'autoplayNextEpisode', 'showAdult', 'hideOffline', 'downloadConnections', 'downloadsFolder', 'autoSubs',
-  'autoSubsLang', 'smoothVideo', 'warpBrowser', 'maxQuality', 'siteRules', 'traktClientId',
+  'autoSubsLang', 'smoothVideo', 'warpBrowser', 'maxQuality', 'siteRules', 'sitePlayerMode', 'traktClientId',
   'traktClientSecret', 'anilistClientId', 'malClientId', 'simklClientId', 'mdblistKey', 'mdblistLists',
   'catalogAddons', 'warpDns', 'eventsOffered', 'accessPin', 'loadingStyle', 'showAddressBar',
   'cursorMode', 'cursorLook', 'cursorSize', 'swipeControls', 'autoPip', 'audioLanguage',

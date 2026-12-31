@@ -125,6 +125,7 @@ const LocalMedia = lazyRetry(() => import('./screens/local').then((m) => ({ defa
 const DebridScreen = lazyRetry(() => import('./screens/debrid').then((m) => ({ default: m.DebridScreen })));
 const MultiViewScreen = lazyRetry(() => import('./screens/multiview').then((m) => ({ default: m.MultiViewScreen })));
 const PerfScreen = lazyRetry(() => import('./screens/perf').then((m) => ({ default: m.PerfScreen })));
+const ContinueScreen = lazyRetry(() => import('./screens/continue').then((m) => ({ default: m.ContinueScreen })));
 // Ctrl/Cmd+K palette is keyboard-only; TV remotes can't open it, so classic TV bundles omit it (cold-boot budget)
 const CommandPalette = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__
   ? lazyRetry(() => Promise.resolve({ default: (() => null) as unknown as typeof import('./components/CommandPalette').CommandPalette }))
@@ -381,6 +382,7 @@ function Route(): JSX.Element {
   }
   if (route.startsWith('/import')) return <ImportLink route={route} />;
   if (route.startsWith('/list')) return <ListGrid />;
+  if (route.startsWith('/continue')) return <ContinueScreen />;
   if (route.startsWith('/sites')) return <Sites />;
   if (route.startsWith('/iptv')) return <Iptv />;
   if (route.startsWith('/multiview')) return <MultiViewScreen />;

@@ -87,6 +87,7 @@ export interface AppSettings {
   warpBrowser?: boolean;
   maxQuality?: number;
   siteRules?: Record<string, { adblock?: boolean; nativePlayer?: boolean; warp?: boolean; challenged?: boolean; wins?: number; fails?: number; lastOutcomeAt?: number }>;
+  sitePlayerMode?: 'auto' | 'manual' | 'off';
   traktClientId?: string;
   traktClientSecret?: string;
   traktToken?: string;
@@ -347,7 +348,7 @@ export interface DeeplinkSite {
 
 export interface PlatformService { id: string; name: string; color: string; }
 
-export interface Brand { id: string; name: string; color: string; groups: Array<{ id: string; name: string }>; titles: CatalogTitle[]; }
+export interface Brand { id: string; name: string; color: string; genre?: string; image?: string; groups: Array<{ id: string; name: string }>; titles: CatalogTitle[]; }
 
 export interface CatalogSourceEntry {
   id: string; name: string; description?: string; type: string; url: string;

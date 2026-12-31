@@ -563,6 +563,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   ));
   const [epgOpen, setEpgOpen] = useState(false);
   const [frameRateMatch, setFrameRateMatch] = useState<boolean>(() => lsGet('easyplay.frameRateMatch') === '1');
+  const [pinch, setPinch] = useState<{ scale: number; x: number; y: number }>({ scale: 1, x: 0, y: 0 });
+  const pinchRef = useRef<{ scale: number; x: number; y: number }>({ scale: 1, x: 0, y: 0 });
   const [zoom, setZoom] = useState<Zoom>(() => {
     const z = lsGet('easyplay.zoom') as Zoom | null;
     return z && ZOOM_ORDER.indexOf(z) >= 0 ? z : 'fit';
@@ -1124,6 +1126,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     };
     resetVideoElement(video);
     setError(null); setDecodeNotice(null); setReconnecting(null); setReady(false); setBuffering(false); setUpNextSec(null); setAutoplayMuted(false); setDesktopSubs([]);
+    pinchRef.current = { scale: 1, x: 0, y: 0 }; setPinch({ scale: 1, x: 0, y: 0 });
+    if (!isTvClassic && exoActiveRef.current) nativeAndroidBridge()?.exoSetPinch?.(1, 0, 0);
+    if (!isTvClassic && iosAvActiveRef.current) iosNativeBridge()?.avSetPinch?.(1, 0, 0);
     setPlaying(false); setTime(0); setDuration(0); setBuffered(0); setLive(Boolean(req.live));
     lastTimeRef.current = 0; lastDurRef.current = 0;
     setLevels([]); setLevelIdx(-1); setAudioTracks([]); setAudioIdx(-1); setNativeSubTracks([]); setNativeSubIdx(-1); setSelectedSiteTrackIdx(-1); setSubSearched(false);
@@ -2793,6 +2798,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     let holdTimer: number | undefined, gestureClearTimer: number | undefined;
     let boosted = false, dragged = false, horizLocked = false, partySwiped = false, base = 0, lastTap = { at: 0, x: 0 };
     let gestureRafId = 0;
+    const touches = new Map<number, { x: number; y: number }>();
+    let pinchStart: { dist: number; midX: number; midY: number; scale: number; x: number; y: number } | null = null;
     let pendingBrightWeb: number | null = null;
     let pendingBrightNative: number | null = null;
     let pendingVolCombined: number | null = null;
@@ -2837,8 +2844,30 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       window.clearTimeout(gestureClearTimer);
       gestureClearTimer = window.setTimeout(() => { didGestureRef.current = false; }, ms);
     };
+    const applyPinch = (): void => {
+      const p = pinchRef.current;
+      if (!isTvClassic && exoActiveRef.current) nativeAndroidBridge()?.exoSetPinch?.(p.scale, p.x, p.y);
+      else if (!isTvClassic && iosAvActiveRef.current) iosNativeBridge()?.avSetPinch?.(p.scale, p.x, p.y);
+      setPinch({ ...p });
+    };
     const down = (e: PointerEvent): void => {
-      if (e.pointerType === 'mouse' || !e.isPrimary || (e.target as HTMLElement | null)?.closest(IGNORE_SEL)) return;
+      if ((e.target as HTMLElement | null)?.closest(IGNORE_SEL)) return;
+      if (e.pointerType === 'mouse') return;
+      touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touches.size >= 2) {
+        const pts = [...touches.values()];
+        const a = pts[0], b = pts[1];
+        pinchStart = {
+          dist: Math.hypot(a.x - b.x, a.y - b.y) || 1,
+          midX: (a.x + b.x) / 2, midY: (a.y + b.y) / 2,
+          scale: pinchRef.current.scale, x: pinchRef.current.x, y: pinchRef.current.y
+        };
+        window.clearTimeout(holdTimer);
+        start = null; dragged = false; boosted = false; horizLocked = false; partySwiped = false;
+        markDidGesture(320);
+        return;
+      }
+      if (!e.isPrimary) return;
       const r = shell.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) return;
       const relX = e.clientX - r.left;
@@ -2862,6 +2891,20 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       }, 400);
     };
     const move = (e: PointerEvent): void => {
+      if (touches.has(e.pointerId)) touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pinchStart && touches.size >= 2) {
+        const pts = [...touches.values()];
+        const a = pts[0], b = pts[1];
+        const r = shell.getBoundingClientRect();
+        const dist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+        const midX = (a.x + b.x) / 2, midY = (a.y + b.y) / 2;
+        const scale = clamp(pinchStart.scale * (dist / pinchStart.dist), 0.5, 3);
+        const x = clamp(pinchStart.x + (midX - pinchStart.midX) / Math.max(1, r.width), -1, 1);
+        const y = clamp(pinchStart.y + (midY - pinchStart.midY) / Math.max(1, r.height), -1, 1);
+        pinchRef.current = { scale, x, y };
+        applyPinch();
+        return;
+      }
       if (!start || e.pointerId !== start.id) return;
       const dx = e.clientX - start.x, dy = start.y - e.clientY;
       const absDx = Math.abs(dx), absDy = Math.abs(dy);
@@ -2907,6 +2950,19 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       scheduleGestureFrame();
     };
     const finish = (e: PointerEvent, canceled: boolean): void => {
+      if (touches.has(e.pointerId)) {
+        touches.delete(e.pointerId);
+        if (pinchStart) {
+          if (touches.size < 2) {
+            pinchStart = null;
+            let p = pinchRef.current;
+            if (Math.abs(p.scale - 1) < 0.08) p = { scale: 1, x: 0, y: 0 };
+            pinchRef.current = p;
+            applyPinch();
+          }
+          return;
+        }
+      }
       if (!start || e.pointerId !== start.id) return;
       window.clearTimeout(holdTimer);
       if (gestureRafId) {
@@ -2964,7 +3020,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     };
     const onUp = (e: PointerEvent) => finish(e, false), onCancel = (e: PointerEvent) => finish(e, true);
     const onTouchMove = (e: TouchEvent) => {
-      if (!(e.target as HTMLElement | null)?.closest('.p-menu, .p-episodes, .p-seek, input, select, textarea') && e.touches.length === 1 && start) e.preventDefault();
+      const inMenu = Boolean((e.target as HTMLElement | null)?.closest('.p-menu, .p-episodes, .p-seek, input, select, textarea'));
+      if (!inMenu && (e.touches.length >= 2 || (e.touches.length === 1 && start))) e.preventDefault();
     };
     shell.addEventListener('pointerdown', down); shell.addEventListener('pointermove', move);
     shell.addEventListener('pointerup', onUp); shell.addEventListener('pointercancel', onCancel);
@@ -3907,7 +3964,12 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const activeServerCount = pageServers.filter((s) => s.kind === 's').length;
   const effectiveSubText = subText || (menu === 'substyle' ? 'Subtitles show here' : '');
   const videoFilter = buildVideoCssFilter(effectiveVideoCfg, lowMemTv, 'ep-cinema-sharpen', 'ep-cinema-gamma');
-  const videoAspectStyle = useMemo(() => computeVideoAspectStyle(videoFilter, zoom), [videoFilter, zoom]);
+  const videoAspectStyle = useMemo(() => {
+    const base = computeVideoAspectStyle(videoFilter, zoom);
+    if (pinch.scale === 1 && pinch.x === 0 && pinch.y === 0) return base;
+    const transform = `${base.transform ? `${base.transform} ` : ''}translate(${pinch.x * 100}%, ${pinch.y * 100}%) scale(${pinch.scale})`;
+    return { ...base, transform, transformOrigin: 'center center' };
+  }, [videoFilter, zoom, pinch]);
   const videoEnhanceActive = isVideoEnhanceActive(videoCfg);
   const audioDspActive = isDspActive(dspCfg, false);
   const enhanceActive = videoEnhanceActive || audioDspActive;

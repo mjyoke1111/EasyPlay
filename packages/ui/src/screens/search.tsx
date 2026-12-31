@@ -8,7 +8,7 @@ import { t, tt } from '../i18n';
 import { IconSearch, IconMic } from '../icons';
 import {
   DEBRID_PROVIDERS, detectStreamType, episodeLabel, localMediaStreamType, parseStreamMetaTags,
-  type CatalogTitle, type ContinueEntry, type DebridCloudItem, type IptvChannel, type SiteSource
+  type Brand, type CatalogTitle, type ContinueEntry, type DebridCloudItem, type IptvChannel, type SiteSource
 } from '@easyplay/core';
 import { matchLibraryQuery } from '../ux-helpers';
 
@@ -41,6 +41,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   const [sites, setSites] = useState<SiteItem[]>([]);
   const [matchedLangs, setMatchedLangs] = useState<Array<{ name: string; count: number }>>([]);
   const [continueMatches, setContinueMatches] = useState<ContinueEntry[]>([]);
+  const [seriesMatches, setSeriesMatches] = useState<Array<{ platform: 'filmseries' | 'kidseries'; brand: Brand }>>([]);
   const [cloudPool, setCloudPool] = useState<DebridCloudItem[]>([]);
   const [localPool, setLocalPool] = useState<LocalMediaItem[]>([]);
   const [playingCloudId, setPlayingCloudId] = useState('');
@@ -53,6 +54,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   const allSourcesRef = useRef<SiteSource[]>([]);
   const siteDirRef = useRef<{ rows: Record<string, SiteItem[]>; languages?: Record<string, SiteItem[]> }>({ rows: {}, languages: {} });
   const contListRef = useRef<ContinueEntry[]>([]);
+  const filmSeriesRef = useRef<Array<{ platform: 'filmseries' | 'kidseries'; brand: Brand }>>([]);
   const [staticTick, setStaticTick] = useState(0);
 
   useEffect(() => {
@@ -69,6 +71,17 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
       allSourcesRef.current = src;
       siteDirRef.current = dir;
       contListRef.current = cont;
+      setStaticTick((n) => n + 1);
+    });
+    void Promise.all([
+      api.catalog.brands('filmseries').catch(() => [] as Brand[]),
+      api.catalog.brands('kidseries').catch(() => [] as Brand[])
+    ]).then(([films, kids]) => {
+      if (!alive) return;
+      filmSeriesRef.current = [
+        ...films.map((brand) => ({ platform: 'filmseries' as const, brand })),
+        ...kids.map((brand) => ({ platform: 'kidseries' as const, brand }))
+      ];
       setStaticTick((n) => n + 1);
     });
     return () => { alive = false; };
@@ -106,6 +119,12 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
         .map(([name, list]) => ({ name, count: list.length }))
     );
     setContinueMatches(contList.filter((c) => c.name.toLowerCase().includes(needle)).slice(0, 12));
+    setSeriesMatches(
+      filmSeriesRef.current.filter(({ brand }) =>
+        brand.name.toLowerCase().includes(needle) ||
+        (brand.titles ?? []).some((t) => t.name.toLowerCase().includes(needle))
+      ).slice(0, 12)
+    );
   }, []);
 
   const run = useCallback((text: string): void => {
@@ -117,6 +136,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
       setSites([]);
       setMatchedLangs([]);
       setContinueMatches([]);
+      setSeriesMatches([]);
       setBusy(false);
       return;
     }
@@ -238,7 +258,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   const series = useMemo(() => titles.filter((item) => item.type !== 'movie'), [titles]);
   const cloudMatches = useMemo(() => (q.trim().length >= 2 ? matchLibraryQuery(cloudPool, q, (it) => `${it.name} ${it.provider}`, 16) : []), [cloudPool, q]);
   const localMatches = useMemo(() => (q.trim().length >= 2 ? matchLibraryQuery(localPool, q, (it) => `${it.title || ''} ${it.name}`, 16) : []), [localPool, q]);
-  const hasResults = movies.length > 0 || series.length > 0 || cloudMatches.length > 0 || localMatches.length > 0 || channels.length > 0 || sites.length > 0;
+  const hasResults = movies.length > 0 || series.length > 0 || seriesMatches.length > 0 || cloudMatches.length > 0 || localMatches.length > 0 || channels.length > 0 || sites.length > 0;
 
   useEffect(() => {
     if ((tab === 'cloud' && cloudMatches.length === 0) || (tab === 'local' && localMatches.length === 0)) {
@@ -296,7 +316,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
             active={tab}
             onSelect={setTab}
             items={[
-              ['all', `All (${titles.length + cloudMatches.length + localMatches.length + channels.length + sites.length})`],
+              ['all', `All (${titles.length + seriesMatches.length + cloudMatches.length + localMatches.length + channels.length + sites.length})`],
               ['movies', `Movies (${movies.length})`],
               ['series', `Series (${series.length})`],
               ...(cloudMatches.length > 0 ? [['cloud', `Debrid (${cloudMatches.length})`] as [TabKey, string]] : []),
@@ -334,6 +354,28 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
                 </button>
               );
             })}
+          </div>
+        </>
+      )}
+
+      {tab === 'all' && seriesMatches.length > 0 && (
+        <>
+          <div className="row-title"><h2>Film series</h2><span className="muted">{seriesMatches.length}</span></div>
+          <div className="row">
+            {seriesMatches.map(({ platform, brand }) => (
+              <button
+                key={`${platform}:${brand.id}`}
+                type="button"
+                className="brand-hub-card film-series-card"
+                style={{ minWidth: 196, width: 196, height: 86 }}
+                data-nav
+                title={brand.name}
+                onClick={() => navigate(`/brand/${platform}/${encodeURIComponent(brand.id)}`)}
+              >
+                {brand.image && <img src={brand.image} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none'; }} />}
+                <span className="film-series-name">{brand.name}</span>
+              </button>
+            ))}
           </div>
         </>
       )}

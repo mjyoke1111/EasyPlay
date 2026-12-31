@@ -461,6 +461,13 @@ export function Settings(): JSX.Element {
             active={Number(settings.cursorSize ?? 26)}
             onSelect={(sz) => { lsSet('easyplay.cursorSize', String(sz)); void save({ cursorSize: sz }); }}
           />
+          <ChipBar
+            label="Site player"
+            items={[['auto', 'Auto'], ['manual', 'Manual'], ['off', 'Off']] as const}
+            active={(settings.sitePlayerMode as 'auto' | 'manual' | 'off' | undefined) ?? 'auto'}
+            onSelect={(val) => void save({ sitePlayerMode: val })}
+          />
+          <p className="muted small">Auto opens easyPLAY when a stream is found. Manual keeps the site browser active and lets you open easyPLAY yourself. Off keeps playback in the site browser.</p>
           <ToggleRow checked={settings.smoothVideo !== false} onChange={(on) => void save({ smoothVideo: on })} label="Smooth video: hide the site's layers over a playing video" />
           <ToggleRow
             checked={settings.warpBrowser === true}

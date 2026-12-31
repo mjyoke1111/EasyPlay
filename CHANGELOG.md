@@ -6,6 +6,17 @@ All notable changes to **easyPLAY** are documented in this file. See [docs/STATU
 
 - **Automatic Multi-Store Publishing (hard release rule):** every `v*` tag push now runs `release.yml` → `publish-stores` (`.github/workflows/publish-stores.yml` + `scripts/publish-stores.mjs`) after publishing GitHub Releases. It auto-updates **Scoop** (`mjyoke1111/scoop-bucket`), **Homebrew tap** (`mjyoke1111/homebrew-easyplay`), **Komi Store** topics + refresh, **Obtainium** badge/deep-link, and opens **WinGet** + **AppImageHub** PRs; optional credential-gated targets (**Docker Hub**, **AUR**, **Chocolatey**, **Google Play**) activate automatically when their secrets exist. Added Obtainium/Komi/WinGet/Homebrew/Scoop badges, package-manager install table, and full store matrix in [docs/PACKAGING.md](docs/PACKAGING.md).
 
+## v3.12.0
+
+**Film series, anime genres, Continue Watching grid, site-player modes, pinch zoom, and X short-video remote controls:**
+
+- **Film series:** added film-series rails on Movies and Kids, a full film-series grid with More, Dark & Twisted and 18+ film-series sections, film-series search, and Kids film-series rails. Backed by the new EasyPlay-Feeds `film-series.json` catalog.
+- **Anime:** added all 27 Kitsu anime genres with New, Top rated, Classics, and Popular rows, backed by genre-aware Kitsu catalog queries on server and standalone clients.
+- **Continue Watching:** Home now shows the newest 10 items with a More button opening the complete Continue Watching grid.
+- **Site player modes:** Auto / Manual / Off setting in Settings → Site browser, enforced by the server and desktop site browser handoff.
+- **Pinch zoom:** two-finger pinch/pan in the player (50%–300%) with snap-to-Fit, wired to the web player, Android ExoPlayer, and iOS AVPlayer.
+- **X/Twitter short-video viewer:** remote Up/Down navigation, seek, play/pause, viewer filling, and hidden cursor handling in the site browser.
+
 ## v3.11.0
 
 **Quality-first source racing, MUBI, Home swipe, and per-title playback preferences:**

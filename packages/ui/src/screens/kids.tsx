@@ -7,6 +7,7 @@ import { IconKids } from '../icons';
 import { navigate, openPlayer } from '../store';
 import { channelToPlayerReq } from './shared';
 import { KidsRail } from './kids-rail';
+import { SeriesRail } from './series-rail';
 
 const KIDS_QUERY_TERMS = ['kids', 'children', 'cartoon'];
 const KIDS_CHANNEL_RE = /kid|child|cartoon|family|animation|disney|nick|pogo|cartoonito/i;
@@ -104,9 +105,13 @@ export function Kids(): JSX.Element {
           <button type="button" data-nav onClick={() => navigate('/iptv')}>
             Kids channels in IPTV
           </button>
+          <button type="button" data-nav onClick={() => navigate('/list?type=movie&extra=genre%3DFamily&label=Family%20Movies&kids=1')}>
+            All family movies
+          </button>
         </div>
       </header>
 
+      <SeriesRail platform="kidseries" title="Kids film series" limit={18} />
       <KidsRail title="Family movie night" sub="All ages" type="movie" extra="genre=Family" />
       <KidsRail title="Animated adventures" sub="Family-rated animation" type="movie" extra="genre=Animation" allowAnimation />
       <KidsRail title="Kids TV" sub="Children's shows" type="series" extra="genre=Kids" />
