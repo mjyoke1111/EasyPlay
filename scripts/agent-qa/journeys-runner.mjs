@@ -864,6 +864,7 @@ export async function runPersonaJourneys({
       let partyVerified = false;
       let shapesTested = 0;
       let partyNotice = '';
+      let partyUrl = '';
       let shot = '';
       let launchPath = '';
 
@@ -1173,6 +1174,43 @@ export async function runPersonaJourneys({
                 const roomCode = page.locator('.p-party-code').first();
                 const partyCreated = await roomCode.waitFor({ state: 'visible', timeout: 8000 }).then(() => true).catch(() => false);
                 partyVerified = partyCreated;
+                if (partyCreated) {
+                  // A room code proves a party exists, not what it is sharing. Ask the app which URL the room points at,
+                  // so a party created against a live third-party stream cannot pass as fixture coverage.
+                  const code = ((await roomCode.textContent().catch(() => '')) || '').replace(/[^a-z0-9]/gi, '').slice(-6);
+                  if (code) {
+                    partyUrl = await page.evaluate(async (c) => {
+                      try {
+                        const res = await fetch(`/api/party/${c}`);
+                        if (!res.ok) return `http:${res.status}`;
+                        const body = await res.json();
+                        return String(body?.url ?? '');
+                      } catch (err) {
+                        return `err:${String(err)}`;
+                      }
+                    }, code).catch(() => '');
+                  }
+                  const fixtureHostNow = fixtureBaseUrl ? new URL(fixtureBaseUrl).host : '';
+                  const partyOnFixture = !partyUrl
+                    || partyUrl.startsWith('http:')
+                    || partyUrl.startsWith('err:')
+                    || (fixtureHostNow && partyUrl.includes(fixtureHostNow))
+                    || /^(?:https?:\/\/)?(?:media\.easyplay\.example|mjyoke1111\.github\.io)\//i.test(partyUrl)
+                    || partyUrl.startsWith('/api/local/stream/');
+                  logger?.log('playback-watchparty', 'Watch Party room media', `code=${code || '?'} url=${partyUrl.slice(0, 90) || 'unread'}`);
+                  if (!partyOnFixture) {
+                    addFinding(receipt, {
+                      category: 'fixture_missing',
+                      severity: 'medium',
+                      confidence: 'high',
+                      journeyId: 'playback-watchparty',
+                      route: page.url(),
+                      title: 'Watch Party room shares a non-fixture stream',
+                      evidence: `room media url: ${partyUrl.slice(0, 180)}`,
+                      screenshot: ''
+                    });
+                  }
+                }
                 if (!partyCreated) {
                   // Not a gate failure on its own: the harness streams from a loopback fixture and Watch Party refuses
                   // to share loopback URLs, so no room can be created here. Record why, so shapesTested=0 is explained
@@ -1278,8 +1316,11 @@ export async function runPersonaJourneys({
         return { status: 'failed', detail: `Player did not open after clicking Play (path=${launchPath || 'none'}, url=${page.url()})`, screenshot: shot };
       }
       return {
-        status: partyVerified ? 'passed' : 'passed',
-        detail: `player=${playerVisible}, watchParty=${partyVerified}, shapesTested=${shapesTested}${partyNotice ? `, partyBlocked=${partyNotice}` : ''}`,
+        // A pass has to mean the overlay was actually exercised: a room existed and the shape picker responded. A
+        // surface that could not create a room is reported as skipped, so the parity matrix shows it as not covered
+        // instead of claiming coverage it never had.
+        status: partyVerified && shapesTested > 0 ? 'passed' : 'skipped',
+        detail: `player=${playerVisible}, watchParty=${partyVerified}, shapesTested=${shapesTested}${partyUrl ? `, roomUrl=${partyUrl.slice(0, 90)}` : ''}${partyNotice ? `, partyBlocked=${partyNotice}` : ''}${partyVerified && shapesTested === 0 ? ', partyCreated but the shape picker never responded' : ''}`,
         screenshot: shot
       };
     });
