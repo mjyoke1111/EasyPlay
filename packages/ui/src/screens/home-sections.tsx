@@ -23,6 +23,7 @@ import {
   type PlatformService, type ResumeEntry, type SportEvent
 } from '@easyplay/core';
 import { SportEventCard, openSportLink } from './catalog-cards';
+import { KidsRail } from './kids-rail';
 import { Rail } from './rail';
 import { channelToPlayerReq, openSafeExternalUrl, openSite } from './shared';
 
@@ -509,6 +510,15 @@ export function HomeRowRenderer({
             />
           );
         })}
+      </div>
+    );
+  }
+
+  if (row.id === 'kids') {
+    return (
+      <div key="row-kids">
+        <KidsRail title="Kids & Family · Movies" sub="All ages" type="movie" extra="genre=Family" />
+        <KidsRail title="Kids & Family · TV" sub="Children's shows" type="series" extra="genre=Kids" />
       </div>
     );
   }

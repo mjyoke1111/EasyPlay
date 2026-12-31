@@ -941,6 +941,11 @@ export function SettingsPlayerSection({
       />
 
       <ToggleRow checked={b('introAutoskip')} onChange={(on) => void save({ introAutoskip: on })} label="Auto-skip intros & recaps (TheIntroDB / AniSkip, per-series markers)" />
+      <ToggleRow
+        checked={settings.autoplayNextEpisode !== false}
+        onChange={(on) => void save({ autoplayNextEpisode: on })}
+        label="Autoplay the next episode when an episode ends (countdown with Play now / Not now)"
+      />
       <SelectRow
         label="Audio language"
         ariaLabel="Preferred audio language"

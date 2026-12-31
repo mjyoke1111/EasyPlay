@@ -6,6 +6,19 @@ All notable changes to **easyPLAY** are documented in this file. See [docs/STATU
 
 - **Automatic Multi-Store Publishing (hard release rule):** every `v*` tag push now runs `release.yml` → `publish-stores` (`.github/workflows/publish-stores.yml` + `scripts/publish-stores.mjs`) after publishing GitHub Releases. It auto-updates **Scoop** (`mjyoke1111/scoop-bucket`), **Homebrew tap** (`mjyoke1111/homebrew-easyplay`), **Komi Store** topics + refresh, **Obtainium** badge/deep-link, and opens **WinGet** + **AppImageHub** PRs; optional credential-gated targets (**Docker Hub**, **AUR**, **Chocolatey**, **Google Play**) activate automatically when their secrets exist. Added Obtainium/Komi/WinGet/Homebrew/Scoop badges, package-manager install table, and full store matrix in [docs/PACKAGING.md](docs/PACKAGING.md).
 
+## v3.10.0
+
+**Kids & Family Hub, End-of-Episode Next Episode Card & Autoplay Control:**
+
+- **Dedicated Kids & Family Hub ([catalog.ts](packages/core/src/catalog.ts), [kids.tsx](packages/ui/src/screens/kids.tsx), [kids-rail.tsx](packages/ui/src/screens/kids-rail.tsx), [AppChrome.tsx](packages/ui/src/components/AppChrome.tsx), [App.tsx](packages/ui/src/App.tsx), [home.tsx](packages/ui/src/screens/home.tsx), [home-sections.tsx](packages/ui/src/screens/home-sections.tsx), [screens.css](packages/ui/src/styles/screens.css)):**
+  - Added a top-level **Kids** tab (`#/kids`), a default **Kids & Family** Home row, and a Home shortcut. It combines Family-rated movies, family-rated animation, Kids/Family TV, curated Kids studios/characters, and live kids channels discovered from the user's IPTV playlists.
+  - Added shared `isKidSafeTitle()` filtering in `@easyplay/core`: safe certifications (G/PG/TV-G/TV-PG/TV-Y/TV-Y7/U) are admitted, explicit mature certifications (`TV-MA`, `R`, `PG-13`, `TV-14`, etc.) and mature genres are rejected, and unrated titles are admitted only when explicitly tagged Kids/Family. Animation is admitted only when family-tagged or all-ages rated.
+  - Kids profiles can be opened/managed directly from the hub; TV, desktop, mobile, web, and PWA all share the route and screen.
+- **End-of-Episode Up Next Card & Autoplay Setting ([player.tsx](packages/ui/src/player.tsx), [controls.tsx](packages/ui/src/player/controls.tsx), [player.css](packages/ui/src/styles/player.css), [settings-sections.tsx](packages/ui/src/screens/settings-sections.tsx), [types.ts](packages/core/src/types.ts), [auth-settings.ts](packages/server/src/routes/auth-settings.ts)):**
+  - Reworked the end-of-episode prompt into a clear card with episode thumbnail, series name, `SxEx` title, overview, and prominent **▶ Play next episode** / **Not now** actions.
+  - Added a synced `autoplayNextEpisode` setting (`Settings → Player`): when on (default), a countdown auto-advances after 8 seconds; when off, the card stays open without auto-playing. The same code runs on Web, Desktop, Android/iOS native player events, and Smart TV.
+- **Verification:** `npm run check:versions` (`3.10.0`, build code `52`), core tests `91/91`, UI tests `118/118`, `verify:tv --strict` (standard + BYO), and the full multi-OS release workflow.
+
 ## v3.9.10
 
 **Second-Play Black-Screen Fix, 4K-First TV Racing & Consolidated Cross-Platform Subtitles:**

@@ -48,7 +48,7 @@ const MAX_SITE_PLAYS_ENTRIES = 1000;
 const ALLOWED_SETTINGS_KEYS = new Set<string>([
   'adblock', 'proxyUrl', 'warpCli', 'opensubtitlesKey', 'subdlKey', 'subsourceKey', 'subtitleAddon', 'subtitleAddons',
   'streamAddons', 'nuvioPlugins', 'omdbKey', 'aioUrl', 'preferredLanguage', 'introAutoskip', 'introWindowStart',
-  'introWindowEnd', 'showAdult', 'hideOffline', 'downloadConnections', 'downloadsFolder', 'autoSubs',
+  'introWindowEnd', 'autoplayNextEpisode', 'showAdult', 'hideOffline', 'downloadConnections', 'downloadsFolder', 'autoSubs',
   'autoSubsLang', 'smoothVideo', 'warpBrowser', 'maxQuality', 'siteRules', 'traktClientId',
   'traktClientSecret', 'anilistClientId', 'malClientId', 'simklClientId', 'mdblistKey', 'mdblistLists',
   'catalogAddons', 'warpDns', 'eventsOffered', 'accessPin', 'loadingStyle', 'showAddressBar',

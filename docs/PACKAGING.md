@@ -28,8 +28,8 @@ install script, stale staging dirs — all resolved; the AV lock remains).
 
 Workarounds, in order of preference:
 
-1. **Use the CI workflow** — tag a release (`git tag v3.9.10 && git push --tags`) and
-   collect the artifacts from the Actions run (NSIS/Portable `.exe`, DMG/ZIP, `x64`/`arm64` AppImage/`.deb`, Rust `.node` prebuilds, `EasyPlay.apk` / `EasyPlay-debug.apk`, `EasyPlay-ios-simulator.zip`, `EasyPlay.wgt`, `EasyPlay-BYO.wgt`, `app.easyplay.tv_*.ipk`, `easyplay-webos.zip`, plus `ghcr.io/mjyoke1111/easyplay:v3.9.10` and automatic single-asset `EasyPlay-Tizen.wgt` mirroring to `mjyoke1111/EasyPlay-Tizen`).
+1. **Use the CI workflow** — tag a release (`git tag v3.10.0 && git push --tags`) and
+   collect the artifacts from the Actions run (NSIS/Portable `.exe`, DMG/ZIP, `x64`/`arm64` AppImage/`.deb`, Rust `.node` prebuilds, `EasyPlay.apk` / `EasyPlay-debug.apk`, `EasyPlay-ios-simulator.zip`, `EasyPlay.wgt`, `EasyPlay-BYO.wgt`, `app.easyplay.tv_*.ipk`, `easyplay-webos.zip`, plus `ghcr.io/mjyoke1111/easyplay:v3.10.0` and automatic single-asset `EasyPlay-Tizen.wgt` mirroring to `mjyoke1111/EasyPlay-Tizen`).
 2. Add a Defender exclusion for the repo's `node_modules` folder, then retry
    `npx electron-builder --linux AppImage` — verified failing only at the AV rename.
 3. Build on a Linux box/WSL2: `npm install && npm run build && npx electron-builder --linux AppImage`.
@@ -51,7 +51,7 @@ Every release tag push runs **`release.yml` → `publish-stores`** (`.github/wor
 | **GHCR Docker** | Linux `amd64` + `arm64` | Multi-arch image tags `:<tag>`, `:<version>`, `:latest` | `GITHUB_TOKEN` (built in) |
 | **EasyPlay-Tizen / Apps2Samsung** | Samsung Tizen | Mirrors `EasyPlay-BYO.wgt` → `EasyPlay-Tizen.wgt` and publishes strict single-asset Release | `TIZEN_MIRROR_TOKEN` |
 | **Obtainium** | Android | GitHub Release `EasyPlay.apk` is auto-tracked; one-click `obtainium://app` badge/deep-link is generated. Crowdsourced directory PR opens automatically once repo has ≥100 stars & ≥8 months age | No secret for badge; `STORE_SYNC_TOKEN` for directory PR |
-| **Komi Store** | Android · Windows · macOS · Linux | **Live & indexed (`v3.9.10`, all 4 OS installers)**. Syncs platform topics (`android-app`, `windows`, `windows-app`, `macos`, `linux`, `electron`, …) and calls `POST /v1/repo/mjyoke1111/EasyPlay/refresh` on every release | No secret (public API) |
+| **Komi Store** | Android · Windows · macOS · Linux | **Live & indexed (`v3.10.0`, all 4 OS installers)**. Syncs platform topics (`android-app`, `windows`, `windows-app`, `macos`, `linux`, `electron`, …) and calls `POST /v1/repo/mjyoke1111/EasyPlay/refresh` on every release | No secret (public API) |
 | **Scoop bucket** | Windows | **Live**. Updates `mjyoke1111/scoop-bucket` → `bucket/easyplay.json` with `shortcuts`, `checkver`, `autoupdate`, and `scoop-bucket` repo topic (`scoop install easyplay`) | `STORE_SYNC_TOKEN` |
 | **Homebrew tap** | macOS | **Live**. Updates `mjyoke1111/homebrew-easyplay` → `Casks/easyplay.rb` with `livecheck`, `zap trash`, and `homebrew-tap` repo topic (`brew install --cask mjyoke1111/easyplay/easyplay`). Upstream `Homebrew/homebrew-cask` requires a human-template PR | `STORE_SYNC_TOKEN` |
 | **WinGet** | Windows | **Under review** — [PR #518452](https://github.com/microsoft/winget-pkgs/pull/518452) open with Microsoft CLA signed, `Azure-Pipeline-Passed`, and `Validation-Completed`; awaiting moderator merge. Generates `mjyoke1111.easyPLAY` manifests on every release | `STORE_SYNC_TOKEN` (classic PAT, fork created automatically) |

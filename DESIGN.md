@@ -180,10 +180,10 @@ motion:
 
 ## Voice & Content Strategy
 
-- **Tone:** Direct, technical, and honest. Name exact versions (`v3.9.10`), exact measurements (`8,209×`, `195.8×`, `245.85 MB/s`), and exact store statuses (`Live`, `PR #518452 · Passed`, `Secret-gated CI`).
+- **Tone:** Direct, technical, and honest. Name exact versions (`v3.10.0`), exact measurements (`8,209×`, `195.8×`, `245.85 MB/s`), and exact store statuses (`Live`, `PR #518452 · Passed`, `Secret-gated CI`).
 - **Wordmark:** Always `easyPLAY` — lowercase `easy`, uppercase `PLAY`.
 - **No false claims:** Never label an open review PR or unconfigured secret job as "Live". Never cite obsolete metrics (`27-Op`, `v3.2`, `v3.9.5`).
-- **Capitalization:** Uppercase mono strictly for short section eyebrows (`SYSTEM ARCHITECTURE · v3.9.10`); sentence case everywhere else.
+- **Capitalization:** Uppercase mono strictly for short section eyebrows (`SYSTEM ARCHITECTURE · v3.10.0`); sentence case everywhere else.
 
 ## Components
 
@@ -219,7 +219,7 @@ components:
 - **Do** use real captured product UI (`01-home-obsidian.jpg`) inside clean matte frames on the hero banner and social preview.
 - **Do** keep the canonical faceted prism play icon geometry identical to `assets/logo.svg` across all surfaces.
 - **Do** keep Cinema Crimson (`#FF2E5B`) `<= 10%` of total canvas area and reserve the 3-stop prism gradient strictly for the play emblem and `2–3px` edge rules.
-- **Do** report exact current release numbers (`v3.9.10`, `34-Op Rust`, `7 Real OS Emulators`, `13 Surfaces`) and truthful store states.
+- **Do** report exact current release numbers (`v3.10.0`, `34-Op Rust`, `7 Real OS Emulators`, `13 Surfaces`) and truthful store states.
 - **Don't** add large purple/blue/pink radial glow blobs behind logos or cards.
 - **Don't** apply rainbow gradient fills (`bg-clip-text` / gradient `<text>`) to `easyPLAY` or section headlines.
 - **Don't** add white glossy top-half reflection rectangles to buttons or cards.

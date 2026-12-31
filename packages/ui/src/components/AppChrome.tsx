@@ -3,7 +3,7 @@ import { api, desktopBridge, getStoredPin, sendToServer, setStoredPin, type Cast
 import type { UserProfile } from '@easyplay/core';
 import { ACCENTS, THEMES, applyThemeState, useTheme } from '../theme';
 import { t, useLang } from '../i18n';
-import { IconCheck, IconDownload, IconGear, IconHome, IconIptv, IconMovies, IconPalette, IconSearch, IconShield, IconShieldCheck, IconSliders, IconSparkles, IconTrophy, IconTV, Logo } from '../icons';
+import { IconCheck, IconDownload, IconGear, IconHome, IconIptv, IconKids, IconMovies, IconPalette, IconSearch, IconShield, IconShieldCheck, IconSliders, IconSparkles, IconTrophy, IconTV, Logo } from '../icons';
 import { navigate, toast, ui, useStoreSelector } from '../store';
 import { readDismissedUpdateVersion, shouldShowHomeUpdateBanner, subscribeDismissedUpdate } from '../update-notice';
 
@@ -15,6 +15,7 @@ export const NAV = [
   { hash: '/tvshows', key: 'nav.tv', icon: IconTV },
   { hash: '/sports', key: 'nav.sports', icon: IconTrophy },
   { hash: '/anime', key: 'nav.anime', icon: IconSparkles },
+  { hash: '/kids', key: 'nav.kids', icon: IconKids },
   { hash: '/iptv', key: 'nav.iptv', icon: IconIptv }
 ] as const;
 
@@ -26,6 +27,7 @@ function prefetchRoute(hash: string): void {
   if (prefetchedRoutes.has(hash)) return;
   prefetchedRoutes.add(hash);
   if (hash === '/movies' || hash === '/tvshows' || hash === '/anime' || hash === '/sports') void import('../screens/catalog').catch(() => undefined);
+  else if (hash === '/kids') void import('../screens/kids').catch(() => undefined);
   else if (hash === '/iptv') void import('../screens/iptv').catch(() => undefined);
   else if (hash === '/settings') void import('../screens/settings').catch(() => undefined);
   else if (hash === '/search') void import('../screens/search').catch(() => undefined);

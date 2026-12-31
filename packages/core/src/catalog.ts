@@ -107,6 +107,35 @@ export const TV_GENRES = [
   'Mystery', 'Thriller', 'Animation', 'Documentary', 'Reality', 'Kids', 'Family'
 ];
 
+const KID_SAFE_RATINGS = new Set([
+  'g', 'pg', 'tv-g', 'tv-pg', 'tv-y', 'tv-y7', 'tv-y7-fv', 'u',
+  'all', 'all ages', 'general', 'kids', 'fsk 0', 'fsk 6', '0+', '6+', '7+'
+]);
+const KID_BLOCKED_RATINGS = /\b(?:r|nc-17|x|tv-ma|ma15\+|r18\+|18\+|16\+|15\+|pg-13|tv-14|12\+|13\+|mature|adult|erotic)\b/i;
+const KID_BLOCKED_GENRES = /\b(?:horror|thriller|crime|erotic|adult|mature|war)\b/i;
+const KID_SAFE_GENRES = /\b(?:kids?|family|children|preschool|animation)\b/i;
+
+/**
+ * True when a catalog title is safe for the dedicated Kids hub.
+ * Ratings are authoritative; when a provider has no rating yet, only titles
+ * explicitly tagged Family/Kids/Animation are admitted (adult genres still win).
+ */
+export function isKidSafeTitle(
+  title: Pick<CatalogTitle, 'ageRating' | 'genres'> & { anime?: boolean },
+  allowAnimation = false
+): boolean {
+  const rawRating = String(title.ageRating ?? '').trim().toLowerCase();
+  const rating = rawRating.replace(/\s+/g, ' ');
+  const genres = String(title.genres ?? '').toLowerCase();
+  if (rating) {
+    if (KID_SAFE_RATINGS.has(rating)) return true;
+    if (KID_BLOCKED_RATINGS.test(rating)) return false;
+  }
+  if (KID_BLOCKED_GENRES.test(genres)) return false;
+  if (/\b(?:kids?|family|children|preschool)\b/.test(genres)) return true;
+  return allowAnimation && /\banimation\b/.test(genres) && !title.anime;
+}
+
 const CINEMETA_TV_GENRE_MAP: Record<string, string> = {
   'Action & Adventure': 'Action', 'Sci-Fi & Fantasy': 'Sci-Fi', Reality: 'Reality-TV',
   Kids: 'Family', 'War & Politics': 'War', Talk: 'Talk-Show'

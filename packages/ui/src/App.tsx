@@ -117,6 +117,7 @@ const ListGrid = lazyRetry(() => import('./screens/list').then((m) => ({ default
 const Brand = lazyRetry(() => import('./screens/brand').then((m) => ({ default: m.Brand })));
 const SearchScreen = lazyRetry(() => import('./screens/search').then((m) => ({ default: m.SearchScreen })));
 const Catalog = lazyRetry(() => import('./screens/catalog').then((m) => ({ default: m.Catalog })));
+const Kids = lazyRetry(() => import('./screens/kids').then((m) => ({ default: m.Kids })));
 const Sports = lazyRetry(() => import('./screens/catalog').then((m) => ({ default: m.Sports })));
 const Platform = lazyRetry(() => import('./screens/catalog').then((m) => ({ default: m.Platform })));
 const CalendarScreen = lazyRetry(() => import('./screens/calendar').then((m) => ({ default: m.CalendarScreen })));
@@ -392,6 +393,7 @@ function Route(): JSX.Element {
   if (route.startsWith('/movies')) return <Catalog type="movie" />;
   if (route.startsWith('/tvshows')) return <Catalog type="series" />;
   if (route.startsWith('/anime')) return <Catalog type="anime" />;
+  if (route.startsWith('/kids')) return <Kids />;
   if (route.startsWith('/sports')) return <Sports />;
   if (route.startsWith('/brand/')) {
     const [, , platform, id] = route.split('/');

@@ -452,6 +452,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const [castScanning, setCastScanning] = useState(false);
   const [intro, setIntro] = useState<{ start: number; end: number } | null>(null);
   const [introAutoskip, setIntroAutoskip] = useState(false);
+  const [autoNextEpisode, setAutoNextEpisode] = useState(true);
   const [autoSkipIntro, setAutoSkipIntro] = useState<boolean>(() => lsGet('easyplay.autoSkipIntro') === '1');
   const [sleepMode, setSleepMode] = useState<'off' | 'timer' | 'end'>(() =>
     persistedSleep.mode === 'timer' && persistedSleep.targetMs <= Date.now() ? 'off' : persistedSleep.mode
@@ -687,6 +688,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const lastUiTimeRef = useRef(0);
   const episodesOpenRef = useRef(episodesOpen); episodesOpenRef.current = episodesOpen;
   const upNextSecRef = useRef(upNextSec); upNextSecRef.current = upNextSec;
+  const autoNextEpisodeRef = useRef(autoNextEpisode); autoNextEpisodeRef.current = autoNextEpisode;
   const onCloseRef = useRef(onClose); onCloseRef.current = onClose;
 
   const { url, proxied } = playUrl(forcedProxy && !req.forceProxy ? { ...req, forceProxy: true } : req);
@@ -871,7 +873,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       toast(`${t('pl.upNext')}: ${nextItem.title}`);
       window.dispatchEvent(new CustomEvent('easyplay:playnext', { detail: nextItem }));
     } else if (!liveRef.current && nextEpRef.current) {
-      setUpNextSec(6);
+      setUpNextSec(autoNextEpisodeRef.current ? 8 : -1);
     }
   };
 
@@ -1496,7 +1498,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     void api.settings.get().then((settingsRes) => {
       if (!alive || !settingsRes) return;
       const s = settingsRes as {
-        introAutoskip?: boolean; swipeControls?: boolean; autoPip?: boolean; audioLanguage?: string;
+        introAutoskip?: boolean; autoplayNextEpisode?: boolean; swipeControls?: boolean; autoPip?: boolean; audioLanguage?: string;
         maxQuality?: number; defaultVolumeBoost?: number; defaultDialogBoost?: boolean;
         defaultNightMode?: boolean; defaultMonoAudio?: boolean; defaultEqPreset?: EqPresetId;
         defaultVideoPreset?: Exclude<VideoPresetId, 'custom'>;
@@ -1509,6 +1511,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         lsSet(PLAYER_BAR_PINS_KEY, JSON.stringify(normPins));
       }
       setIntroAutoskip(Boolean(s.introAutoskip));
+      setAutoNextEpisode(s.autoplayNextEpisode !== false);
       swipeEnabledRef.current = s.swipeControls !== false;
       autoPipRef.current = s.autoPip !== false;
       if ((videoRef.current && !videoRef.current.paused) || ((exoActiveRef.current || iosAvActiveRef.current) && playingRef.current)) {
@@ -3737,13 +3740,13 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   };
 
   useEffect(() => {
-    if (upNextSec !== 6) return;
+    if (upNextSec !== 8 && upNextSec !== -1) return;
     const f = window.setTimeout(() => document.querySelector<HTMLElement>('.p-upnext button.primary')?.focus(), 30);
     return () => window.clearTimeout(f);
   }, [upNextSec]);
 
   useEffect(() => {
-    if (upNextSec === null) return;
+    if (upNextSec === null || upNextSec < 0) return;
     if (upNextSec <= 0) {
       setUpNextSec(null);
       if (nextEpRef.current) playSeriesEpRef.current(nextEpRef.current.season, nextEpRef.current.number);
@@ -4009,7 +4012,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
             const nextItem = req.next;
             onClose();
             window.dispatchEvent(new CustomEvent('easyplay:playnext', { detail: nextItem }));
-          } else if (!live && nextEpRef.current && !switchingEp) setUpNextSec(6);
+          } else if (!live && nextEpRef.current && !switchingEp) setUpNextSec(autoNextEpisodeRef.current ? 8 : -1);
         }}
       />
 

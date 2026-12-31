@@ -76,6 +76,7 @@ export interface AppSettings {
   introAutoskip: boolean;
   introWindowStart: number;
   introWindowEnd: number;
+  autoplayNextEpisode?: boolean;
   showAdult?: boolean;
   hideOffline?: boolean;
   downloadConnections?: number;

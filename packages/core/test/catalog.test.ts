@@ -21,6 +21,7 @@ import {
   parseBrandTitle,
   parseIntroDb,
   parseAniSkip,
+  isKidSafeTitle,
   rankDeeplinks,
   scoreHostSpeedPriority,
   parseSourceIndex,
@@ -543,4 +544,17 @@ test('scoreHostSpeedPriority strongly favors 4K priors while keeping dead/challe
 
   const challenged4k = scoreHostSpeedPriority({ wins: 5, fails: 1, avgHeight: 2160, challengedUntil: now + 60_000 }, { has4k: true }, now);
   assert.ok(challenged4k < s1080 - 1500, `expected challenged penalty to still dominate (${challenged4k} vs ${s1080})`);
+});
+
+test('isKidSafeTitle admits all-ages ratings and family genres, but rejects mature titles', () => {
+  assert.equal(isKidSafeTitle({ ageRating: 'TV-G', genres: 'Family · Animation' }), true);
+  assert.equal(isKidSafeTitle({ ageRating: 'PG', genres: 'Adventure · Family' }), true);
+  assert.equal(isKidSafeTitle({ ageRating: '', genres: 'Kids · Animation' }), true);
+  assert.equal(isKidSafeTitle({ ageRating: 'TV-MA', genres: 'Family' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: 'R', genres: 'Animation' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: 'PG-13', genres: 'Action' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: '', genres: 'Horror · Family' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: '', genres: 'Slice of Life' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: '', genres: 'Animation', anime: false }, true), true);
+  assert.equal(isKidSafeTitle({ ageRating: '', genres: 'Animation', anime: true }, true), false);
 });
