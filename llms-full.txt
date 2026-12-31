@@ -117,7 +117,7 @@ Every `v*` tag push triggers `.github/workflows/release.yml` and, after the GitH
 - **AppImageHub:** Live at `https://appimage.github.io/easyplay/` (merged via PR #14569).
 - **Scoop:** Live — `mjyoke1111/scoop-bucket` → `bucket/easyplay.json` (`shortcuts`, `checkver`, `autoupdate`, `scoop-bucket` topic).
 - **Homebrew:** Live — `mjyoke1111/homebrew-easyplay` → `Casks/easyplay.rb` (`livecheck`, `zap trash`, `homebrew-tap` topic).
-- **WinGet:** Under review — PR #518452 (CLA signed, `Azure-Pipeline-Passed`, `Validation-Completed`).
+- **WinGet:** Under review — PR #523513 (CLA signed, `Azure-Pipeline-Passed`, `Validation-Completed`).
 - **AM / AppMan:** Live — PR #3263 merged (`x86_64` + `aarch64` AppImage v3.6 scripts); `am -i easyplay`.
 - **FlatPark:** Under review — Issue #2559.
 - **Credential-gated targets:** Docker Hub mirror, AUR `easyplay-bin`, Chocolatey package, Google Play production upload.
