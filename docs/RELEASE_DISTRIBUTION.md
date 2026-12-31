@@ -18,8 +18,8 @@ This runbook is specific to `mjyoke1111/EasyPlay`. Use only the publishing accou
 | Obtainium | Live direct GitHub APK source (`EasyPlay.apk`); crowdsourced directory auto-PR deferred until ≥100 stars and ≥8 months old. |
 | Komi Store | Live and indexed (`v3.10.0`, Android/Windows/macOS/Linux installers detected via `/refresh`). |
 | AppImageHub | Live at [appimage.github.io/easyplay](https://appimage.github.io/easyplay/) ([PR #14569](https://github.com/AppImage/appimage.github.io/pull/14569) merged). |
-| WinGet | [Initial request #518452](https://github.com/microsoft/winget-pkgs/pull/518452) open: CLA signed, `Azure-Pipeline-Passed`, `Validation-Completed`; awaiting moderator merge. |
-| AM / AppMan and FlatPark | [AM PR #3263](https://github.com/ivan-hc/AM/pull/3263) (`x86_64` + `aarch64` AppImage scripts) and [FlatPark #2559](https://github.com/flatpark/flatpark/issues/2559) are under review, not live listings yet. |
+| WinGet | [Initial request #523513](https://github.com/microsoft/winget-pkgs/pull/523513) open: CLA signed, `Azure-Pipeline-Passed`, `Validation-Completed`; awaiting moderator merge. |
+| AM / AppMan | Live — [AM PR #3263](https://github.com/ivan-hc/AM/pull/3263) merged (`x86_64` + `aarch64` AppImage scripts); `am -i easyplay`. [FlatPark #2559](https://github.com/flatpark/flatpark/issues/2559) remains under review. |
 | Snap and webOS | Not submitted. Verify exact Snap artifacts and confinement; webOS requires a successful check on eligible hardware. |
 | Docker Hub | Adapter exists; no new publication verified. GHCR remains the verified container route. |
 | AUR, Chocolatey, Google Play, and Apple App Store | Not enabled by this runbook. Do not start paid registration or use a signup route the service disallows. |

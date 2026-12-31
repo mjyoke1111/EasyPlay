@@ -54,9 +54,9 @@ Every release tag push runs **`release.yml` → `publish-stores`** (`.github/wor
 | **Komi Store** | Android · Windows · macOS · Linux | **Live & indexed (`v3.10.0`, all 4 OS installers)**. Syncs platform topics (`android-app`, `windows`, `windows-app`, `macos`, `linux`, `electron`, …) and calls `POST /v1/repo/mjyoke1111/EasyPlay/refresh` on every release | No secret (public API) |
 | **Scoop bucket** | Windows | **Live**. Updates `mjyoke1111/scoop-bucket` → `bucket/easyplay.json` with `shortcuts`, `checkver`, `autoupdate`, and `scoop-bucket` repo topic (`scoop install easyplay`) | `STORE_SYNC_TOKEN` |
 | **Homebrew tap** | macOS | **Live**. Updates `mjyoke1111/homebrew-easyplay` → `Casks/easyplay.rb` with `livecheck`, `zap trash`, and `homebrew-tap` repo topic (`brew install --cask mjyoke1111/easyplay/easyplay`). Upstream `Homebrew/homebrew-cask` requires a human-template PR | `STORE_SYNC_TOKEN` |
-| **WinGet** | Windows | **Under review** — [PR #518452](https://github.com/microsoft/winget-pkgs/pull/518452) open with Microsoft CLA signed, `Azure-Pipeline-Passed`, and `Validation-Completed`; awaiting moderator merge. Generates `mjyoke1111.easyPLAY` manifests on every release | `STORE_SYNC_TOKEN` (classic PAT, fork created automatically) |
+| **WinGet** | Windows | **Under review** — [PR #523513](https://github.com/microsoft/winget-pkgs/pull/523513) open with Microsoft CLA signed, `Azure-Pipeline-Passed`, and `Validation-Completed`; awaiting moderator merge. Generates `mjyoke1111.easyPLAY` manifests on every release | `STORE_SYNC_TOKEN` (classic PAT, fork created automatically) |
 | **AppImageHub** | Linux | **Live** — [appimage.github.io/easyplay](https://appimage.github.io/easyplay/) (merged via [PR #14569](https://github.com/AppImage/appimage.github.io/pull/14569)); catalog tracks GitHub Releases | `STORE_SYNC_TOKEN` |
-| **AM / AppMan** | Linux (`x64` + `arm64`) | **Under review** — [PR #3263](https://github.com/ivan-hc/AM/pull/3263) adds AM v3.6 AppImage install/update scripts for both `x86_64` and `aarch64` | Auto-tracks GitHub Releases |
+| **AM / AppMan** | Linux (`x64` + `arm64`) | **Live** — [PR #3263](https://github.com/ivan-hc/AM/pull/3263) merged (AM v3.6 AppImage install/update scripts for both `x86_64` and `aarch64`); `am -i easyplay` | Auto-tracks GitHub Releases |
 | **FlatPark** | Linux | **Under review** — [Issue #2559](https://github.com/flatpark/flatpark/issues/2559) | External review |
 | **Docker Hub mirror** | Docker | Mirrors multi-arch GHCR image to `docker.io/<user>/easyplay:latest` | `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` |
 | **AUR** | Arch Linux | Pushes generated `PKGBUILD` + `.SRCINFO` for `easyplay-bin` to `aur.archlinux.org` | `AUR_SSH_PRIVATE_KEY` |
@@ -80,7 +80,7 @@ Set under **Settings → Secrets and variables → Actions**:
 ### Manual one-time store submissions (after which push releases are automatic)
 
 1. **Homebrew official cask:** submit one human-authored PR using Homebrew's PR template to `Homebrew/homebrew-cask` (audit/install/uninstall must be run on macOS). The automatic `mjyoke1111/homebrew-easyplay` tap works immediately on every release.
-2. **WinGet CLA:** comment `@microsoft-github-policy-service agree` once on the open `microsoft/winget-pkgs` PR (e.g. `#518452`) after reviewing it; subsequent tag pushes create manifest PRs automatically.
+2. **WinGet CLA:** comment `@microsoft-github-policy-service agree` once on the open `microsoft/winget-pkgs` PR (e.g. `#523513`) after reviewing it; subsequent tag pushes create manifest PRs automatically.
 3. **Obtainium crowdsourced directory:** badge/deep-link works immediately; the directory PR auto-opens once the repo reaches ≥100 stars and is ≥8 months old.
 4. **F-Droid:** submit the app metadata/recipe MR to `fdroiddata` (requires FOSS build recipe). After merge, F-Droid builds each new version tag automatically.
 5. **IzzyOnDroid:** open the inclusion request on IzzyOnDroid's GitLab issue tracker pointing to `https://github.com/mjyoke1111/EasyPlay/releases`; it auto-updates from GitHub Releases (APK is already attached to tagged releases).

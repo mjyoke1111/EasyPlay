@@ -37,7 +37,7 @@
 [![Komi Store](docs/badge-komi-store.svg)](https://github-store.org/app/?repo=mjyoke1111%2FEasyPlay)
 [![AppImageHub](docs/badge-appimagehub.svg)](https://appimage.github.io/easyplay/)
 [![AM / AppMan](docs/badge-am-appman.svg)](https://github.com/ivan-hc/AM/pull/3263)
-[![WinGet](docs/badge-winget.svg)](https://github.com/microsoft/winget-pkgs/pull/518452)
+[![WinGet](docs/badge-winget.svg)](https://github.com/microsoft/winget-pkgs/pull/523513)
 [![Homebrew](docs/badge-homebrew.svg)](https://github.com/mjyoke1111/homebrew-easyplay)
 [![Scoop](docs/badge-scoop.svg)](https://github.com/mjyoke1111/scoop-bucket)
 [![Samsung TV](docs/badge-samsung-tv.svg)](https://github.com/mjyoke1111/EasyPlay-Tizen)
@@ -51,7 +51,7 @@
 
 <p align="center">
   <a href="#stores">
-    <img src="docs/assets/brand/stores-banner.svg" alt="easyPLAY multi-store status: Obtainium, Komi Store, AppImageHub, Homebrew, Scoop, Apps2Samsung and GHCR Docker live; WinGet and AM / AppMan under review; AUR, Chocolatey and Google Play CI-wired" width="100%">
+    <img src="docs/assets/brand/stores-banner.svg" alt="easyPLAY multi-store status: Obtainium, Komi Store, AppImageHub, Homebrew, Scoop, Apps2Samsung, AM / AppMan and GHCR Docker live; WinGet under review; AUR, Chocolatey, Docker Hub and Google Play CI-wired" width="100%">
   </a>
 </p>
 
@@ -150,8 +150,8 @@ Every `v*` tag push runs `release.yml` → `publish-stores` automatically (full 
 | **Scoop** (Windows) | 🟢 **Live (bucket)** | `scoop bucket add mjyoke1111 https://github.com/mjyoke1111/scoop-bucket && scoop install easyplay` | Bucket `bucket/easyplay.json` (`shortcuts`, `checkver`, `autoupdate`, `scoop-bucket` topic) updated every release |
 | **Apps2Samsung** (Samsung Tizen) | 🟢 **Live** | [`EasyPlay-Tizen.wgt`](https://github.com/mjyoke1111/EasyPlay-Tizen/releases/latest) | Strict single-asset BYO mirror updated every release |
 | **GHCR Docker** (`amd64` + `arm64`) | 🟢 **Live** | `docker pull ghcr.io/mjyoke1111/easyplay:latest` | Built & pushed multi-arch on every release |
-| **WinGet** (Windows) | 🟡 **Review** | [PR #518452](https://github.com/microsoft/winget-pkgs/pull/518452) | CLA signed & Azure Validation Passed (`New-Package`); awaiting moderator merge; auto-PRs per tag |
-| **AM / AppMan** (Linux `x64` + `arm64`) | 🟡 **Review** | [PR #3263](https://github.com/ivan-hc/AM/pull/3263) | AppImage v3.6 install scripts for `x86_64` & `aarch64` submitted; auto-tracks GitHub releases |
+| **WinGet** (Windows) | 🟡 **Review** | [PR #523513](https://github.com/microsoft/winget-pkgs/pull/523513) | v3.10.0 manifest submitted; CLA signed & Azure validation; awaiting moderator merge; auto-PRs per tag |
+| **AM / AppMan** (Linux `x64` + `arm64`) | 🟢 **Live** | `am -i easyplay` · [PR #3263 merged](https://github.com/ivan-hc/AM/pull/3263) | AM v3.6 AppImage install/update scripts for `x86_64` & `aarch64`; auto-tracks GitHub releases |
 | **FlatPark** (Linux) | 🟡 **Review** | [Issue #2559](https://github.com/flatpark/flatpark/issues/2559) | App request open for review |
 | **AUR** (Arch Linux) | 🔵 **CI-wired** | `yay -S easyplay-bin` | Auto-pushed when `AUR_SSH_PRIVATE_KEY` is configured |
 | **Chocolatey** (Windows) | 🔵 **CI-wired** | `choco install easyplay` | Auto-packed & pushed when `CHOCOLATEY_API_KEY` is configured |
