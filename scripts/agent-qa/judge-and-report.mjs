@@ -178,6 +178,15 @@ for (const { data } of receipts) {
   }
 }
 
+// Journeys the harness could not set up are reported, not silently dropped: a row of dashes should say why.
+const skippedJourneys = [];
+for (const { data } of receipts) {
+  for (const j of data.journeys || []) {
+    if (j.status !== 'skipped') continue;
+    skippedJourneys.push({ surface: data.surface, persona: data.persona, id: j.id, label: j.name || j.id, detail: j.detail || '' });
+  }
+}
+
 const passed =
   receipts.length > 0 &&
   blockingFindings.length === 0 &&
@@ -210,7 +219,7 @@ if (allSurfaces.length > 0) {
     md.push(`| **${cj.label}** | ${cells.join(' | ')} |`);
   }
   md.push('');
-  md.push('Legend: ✅ Passed · ❌ Failed · 🚧 UX Blocked (*agent could not figure out how to use it*) · · Not targeted on surface');
+  md.push('Legend: ✅ Passed · ❌ Failed · 🚧 UX Blocked (*agent could not figure out how to use it*) · — Not exercised (*the harness could not create the state, so the journey proves nothing*) · · Not targeted on surface');
   md.push('');
 }
 
@@ -230,6 +239,15 @@ if (failedJourneys.length > 0) {
   md.push('');
   for (const fj of failedJourneys) {
     md.push(`- **${fj.surface}** (\`${fj.persona}\`) -> \`${fj.id}\` (**${fj.status}**): ${fj.detail || 'No detail'}`);
+  }
+  md.push('');
+}
+
+if (skippedJourneys.length > 0) {
+  md.push('### — Journeys Not Exercised');
+  md.push('');
+  for (const sj of skippedJourneys.slice(0, 20)) {
+    md.push(`- **${sj.surface}** (\`${sj.persona}\`) -> \`${sj.id}\`: ${sj.detail || 'no detail recorded'}`);
   }
   md.push('');
 }
