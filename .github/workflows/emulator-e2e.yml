@@ -640,6 +640,15 @@ jobs:
     # 20261220.41 ("Failed to create author certificate", no output, empty
     # keystore) and worked on 20261214.36. Pin the image this job was green on
     # until the generator is fixed or replaced.
+    #
+    # This job does not assert an on-device .wgt install. The Tizen 10.0 emulator
+    # image ships a compiled certificate trust store (libcert-svc-vcore) that does
+    # not contain Tizen Studio's public root, so it rejects every Studio-signed
+    # package with "Invalid certificate chain" (pkgcmd -12): the public signer chain
+    # is valid to 2032 but untrusted by this image, pkgcmd has no switch to skip the
+    # check, and the image has no writable trust store to add the CA to. The job
+    # verifies the signatures on both packages, boots the emulator, and runs the
+    # built bundle in its Chromium instead. One install attempt is logged.
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -685,7 +694,7 @@ jobs:
           npm run build:tizen
           node scripts/build-tizen.mjs --byo
 
-      - name: Boot Real Tizen 10.0 OS VM, Sign/Install WGT & Verify Live
+      - name: Boot Real Tizen 10.0 OS VM, Verify WGT Signatures & Run the Built Bundle Live
         run: dbus-run-session -- bash scripts/e2e-tizen-emulator.sh EasyPlay.tizen EasyPlay-BYO.tizen
 
       - uses: actions/upload-artifact@v7
