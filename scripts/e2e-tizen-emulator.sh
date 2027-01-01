@@ -246,7 +246,12 @@ EXT
     rm -rf "$work"
     return 1
   fi
+  # The keystore must carry the whole chain in order: author, then the
+  # distributor signer that issued it, then that signer's CA. Leaving the
+  # signer out makes the packager build author -> CA, which the device reads as
+  # "Invalid certificate chain".
   cat "$work/author.crt" > "$work/chain.crt"
+  cat "$work/dist.crt" >> "$work/chain.crt"
   [ -f "$dist_ca" ] && cat "$dist_ca" >> "$work/chain.crt"
   rm -f "${CERT_DIR}/EasyPlayCI.p12"
   # Tizen Studio runs its tools on the bundled Java 8, which cannot read the
