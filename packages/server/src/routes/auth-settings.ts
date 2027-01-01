@@ -1,10 +1,10 @@
-import { normalizeWarpEndpoint } from '../warp';
 import type { Router } from 'express';
 import * as os from 'node:os';
 import {
   APP_NAME,
   APP_VERSION,
   DEBRID_PROVIDERS,
+  WARP_REGIONS,
   defaultAutoPlayProfile,
   normalizeHomeRows,
   normalizePlayerBarPins,
@@ -22,13 +22,13 @@ import { clientIpOf } from '../ssrf';
 import { lanAddresses, validateProxyUrl } from '../util';
 import {
   HEALTH_RETRY_AFTER_SYMBOL,
-  PROXY_AUTH_MASK_RE,
   bodyObj,
   fail,
   getAccessPin,
   isMaskedDebridKey,
   maskProxyUrl,
   pinMatches,
+  publicWarpSettings,
   sanitizeSafeRecord,
   warpStatusPayload,
   wrap,
@@ -52,7 +52,7 @@ const ALLOWED_SETTINGS_KEYS = new Set<string>([
   'introWindowEnd', 'autoplayNextEpisode', 'showAdult', 'hideOffline', 'downloadConnections', 'downloadsFolder', 'autoSubs',
   'autoSubsLang', 'smoothVideo', 'warpBrowser', 'maxQuality', 'siteRules', 'sitePlayerMode', 'traktClientId',
   'traktClientSecret', 'anilistClientId', 'malClientId', 'simklClientId', 'mdblistKey', 'mdblistLists',
-  'catalogAddons', 'warpDns', 'warpEndpoint', 'eventsOffered', 'accessPin', 'loadingStyle', 'showAddressBar',
+  'catalogAddons', 'warpDns', 'warpRegion', 'warpRoutes', 'eventsOffered', 'accessPin', 'loadingStyle', 'showAddressBar',
   'cursorMode', 'cursorLook', 'cursorSize', 'swipeControls', 'autoPip', 'audioLanguage',
   'defaultVolumeBoost', 'defaultDialogBoost', 'defaultNightMode', 'defaultMonoAudio', 'defaultEqPreset', 'defaultVideoPreset', 'sitePlays', 'siteOrder', 'smartAutoPlay',
   'raceConcurrency', 'titleSources', 'theme', 'accent', 'uiDensity', 'reducedMotion',
@@ -61,13 +61,9 @@ const ALLOWED_SETTINGS_KEYS = new Set<string>([
 
 function restoreMaskedProxyUrl(incoming: string, current?: string): string {
   if (!incoming || !current) return incoming;
-  const m = PROXY_AUTH_MASK_RE.exec(incoming);
-  if (!m) return incoming;
-  let passPart = m[2];
-  try { passPart = decodeURIComponent(passPart); } catch { /* ignore */ }
-  if (!isMaskedDebridKey(passPart)) return incoming;
   try {
     const incU = new URL(incoming);
+    if (!isMaskedDebridKey(decodeURIComponent(incU.password))) return incoming;
     const curU = new URL(current);
     if (
       incU.protocol === curU.protocol &&
@@ -80,6 +76,12 @@ function restoreMaskedProxyUrl(incoming: string, current?: string): string {
     }
   } catch { /* fall through */ }
   return incoming;
+}
+
+function proxySetting(raw: unknown, current?: string): string {
+  const checked = validateProxyUrl(raw === null ? '' : raw);
+  if (!checked.ok) fail(400, checked.error);
+  return restoreMaskedProxyUrl(checked.url, current);
 }
 
 function maskDebridForPublic(raw?: DebridSettings): {
@@ -106,7 +108,8 @@ function publicSettings(s: AppSettings): Omit<AppSettings, 'debrid'> & {
   debridStatus: Record<DebridProvider, SanitizedDebridAccount>;
 } {
   const { debrid, debridStatus } = maskDebridForPublic(s.debrid);
-  const out = { ...s, debrid, debridStatus } as Record<string, unknown>;
+  const out = { ...s, ...publicWarpSettings(s), debrid, debridStatus } as Record<string, unknown>;
+  delete out.warpEndpoint;
   for (const key of SECRET_SETTINGS_KEYS) {
     const val = out[key];
     if (typeof val === 'string' && val.trim()) out[key] = '\u2022\u2022\u2022\u2022';
@@ -178,17 +181,17 @@ function normalizeAutoPlayProfile(current: AutoPlayProfile | undefined, incoming
 export function mountAuthSettingsRoutes(r: Router, deps: RouteDeps): void {
   const { ctx, debrid, pinLimiter } = deps;
 
-  r.get('/api/warp/status', (_req, res) => res.json(ctx.warp.status()));
+  r.get('/api/warp/status', (_req, res) => res.json(warpStatusPayload(ctx)));
   r.get('/api/warp/log', (req, res) => res.json({ log: ctx.warp.logTail(Math.min(400, Number(req.query.lines ?? 80) || 80)) }));
   r.post('/api/warp/start', wrap(async (_req, res) => {
     const out = await ctx.warp.start();
     await deps.notifyWarpChanged();
-    res.json({ started: true, already: out.already, ...ctx.warp.status() });
+    res.json({ started: true, already: out.already, ...warpStatusPayload(ctx) });
   }));
   r.post('/api/warp/stop', wrap(async (_req, res) => {
     ctx.warp.stop();
     await deps.notifyWarpChanged();
-    res.json({ stopped: true, ...ctx.warp.status() });
+    res.json({ stopped: true, ...warpStatusPayload(ctx) });
   }));
   r.post('/api/warp/register', wrap(async (_req, res) => res.json(await ctx.warp.registerAccount())));
 
@@ -266,14 +269,25 @@ export function mountAuthSettingsRoutes(r: Router, deps: RouteDeps): void {
         }
       }
     }
-    if (typeof patch.proxyUrl === 'string') {
-      const restored = restoreMaskedProxyUrl(patch.proxyUrl, cur.proxyUrl);
-      const checked = validateProxyUrl(restored);
-      if (!checked.ok) fail(400, checked.error);
-      next.proxyUrl = checked.url;
-    } else if (patch.proxyUrl !== undefined) {
-      if (patch.proxyUrl === null) next.proxyUrl = '';
-      else fail(400, 'proxyUrl must be a string');
+    delete nextRec.warpEndpoint;
+    if (patch.proxyUrl !== undefined) next.proxyUrl = proxySetting(patch.proxyUrl, cur.proxyUrl);
+    if (patch.warpRoutes !== undefined) {
+      const routes = patch.warpRoutes;
+      if (!routes || typeof routes !== 'object' || Array.isArray(routes)) fail(400, 'warpRoutes must be an object');
+      if (Object.keys(routes).some((key) => !WARP_REGIONS.some((region) => region === key))) fail(400, 'Unknown proxy region');
+      next.warpRoutes = { ...cur.warpRoutes };
+      for (const region of WARP_REGIONS) {
+        if (routes[region] === undefined) continue;
+        const url = proxySetting(routes[region], cur.warpRoutes?.[region]);
+        if (url) next.warpRoutes[region] = url;
+        else delete next.warpRoutes[region];
+      }
+    }
+    const region = next.warpRegion;
+    if (region !== undefined && region !== 'auto') {
+      if (!WARP_REGIONS.includes(region)) fail(400, 'Unknown WARP region');
+      const checked = validateProxyUrl(next.warpRoutes?.[region]);
+      if (!checked.ok || !checked.url) fail(400, `${region} route unavailable. Configure its proxy or select WARP default first.`);
     }
     if (patch.siteRules !== undefined) next.siteRules = sanitizeSafeRecord(patch.siteRules, MAX_SITE_RULES_ENTRIES) ?? cur.siteRules;
     if (patch.sitePlays !== undefined) next.sitePlays = sanitizeSafeRecord(patch.sitePlays, MAX_SITE_PLAYS_ENTRIES) ?? cur.sitePlays;
@@ -292,18 +306,13 @@ export function mountAuthSettingsRoutes(r: Router, deps: RouteDeps): void {
     if (patch.debrid !== undefined) debrid.invalidateCache();
     if (patch.downloadConnections !== undefined) ctx.downloads.connections = Math.max(1, Math.min(8, Number(patch.downloadConnections) || 4));
     if (patch.warpDns !== undefined) ctx.warp.dns = String(patch.warpDns ?? '');
-    if (patch.warpEndpoint !== undefined) {
-      const rawEp = String(patch.warpEndpoint ?? '').trim();
-      if (rawEp && !normalizeWarpEndpoint(rawEp)) fail(400, 'warpEndpoint must be host:port (e.g. 162.159.192.1:2408)');
-      next.warpEndpoint = rawEp ? normalizeWarpEndpoint(rawEp) : undefined;
-      ctx.warp.customEndpoint = next.warpEndpoint ?? '';
-    }
     if (patch.downloadsFolder !== undefined) ctx.downloads.downloadsFolder = String(patch.downloadsFolder ?? '');
     if (patch.aioUrl !== undefined) { ctx.catalog.clearMemo(); deps.homeCache.clear(); }
     if (patch.mdblistKey !== undefined) ctx.mdblist?.clearCache();
     if (patch.catalogAddons !== undefined) deps.setCatalogAddonsCache(null);
     if (patch.nuvioPlugins !== undefined) ctx.nuvioPlugins?.clearCache();
-    if (patch.proxyUrl !== undefined || patch.warpCli !== undefined || patch.warpBrowser !== undefined) await deps.notifyWarpChanged();
+    if (patch.proxyUrl !== undefined || patch.warpCli !== undefined || patch.warpBrowser !== undefined ||
+        patch.warpRegion !== undefined || patch.warpRoutes !== undefined) await deps.notifyWarpChanged();
     res.setHeader('Cache-Control', 'no-store');
     res.json({ ...publicSettings(next), restartRequired: false });
   }));

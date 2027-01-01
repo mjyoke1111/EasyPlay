@@ -393,14 +393,22 @@ export class CatalogService {
   async brandPage(extra: string): Promise<CatalogTitle[] | null> {
     const [brandPath, skipStr] = (extra.startsWith('brand=') ? extra.slice(6) : extra).split('&skip=', 2);
     const skip = skipStr && /^\d+$/.test(skipStr) ? Number(skipStr) : 0;
-    if (!brandPath || skip % 100 !== 0 || skip >= 1000) return [];
+    if (!brandPath) return [];
+    // Brand feeds are fixed 100-title window files (`brand-<kind>-N.json`).
+    // Any skip is supported: the window is derived from it and the offset
+    // inside the window is sliced, so a short window simply ends the list
+    // without requiring the caller to know the window size. No page cap.
     const pageNum = Math.floor(skip / 100) + 1;
+    const within = skip % 100;
     const text = await this.getMirror(BRAND_BASE_MIRRORS.map((base) => `${base}${brandPath}-${pageNum}.json`), true);
     if (!text) return skip > 0 ? [] : null;
     try {
       const parsed = JSON.parse(text) as unknown[] | { titles?: unknown[] };
       const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed.titles) ? parsed.titles : [];
-      return arr.map((x) => parseBrandTitle(x as Record<string, unknown>)).filter((t): t is CatalogTitle => t !== null);
+      return arr
+        .map((x) => parseBrandTitle(x as Record<string, unknown>))
+        .filter((t): t is CatalogTitle => t !== null)
+        .slice(within, within + 100);
     } catch {
       return skip > 0 ? [] : null;
     }
@@ -449,7 +457,7 @@ export class CatalogService {
     if (rest.startsWith('search=')) {
       const sKey = `${type}:${rest}:${country}:${this.aio.base()}`;
       const hit = this.searchCache.get(sKey);
-      if (hit && Date.now() - hit.at < 90_000) return hit.value;
+      if (hit && Date.now() - hit.at < 90_000) return hit.value.slice(skip, skip + 50);
       const pending = this.searchInflight.get(sKey);
       if (pending) return pending;
       const run = (async (): Promise<CatalogTitle[] | null> => {
@@ -1072,13 +1080,13 @@ export class CatalogService {
   private animeClassicsCache = new Map<string, { at: number; items: CatalogTitle[] }>();
 
   /** One upstream Kitsu page (20 entries) starting at a RAW offset. */
-  private async kitsuPage(catalog: string, skip: number): Promise<Array<Record<string, unknown>>> {
-    const text = await this.get(`${KITSU}/catalog/anime/${catalog}${skip ? (catalog.includes('/') ? '&skip=' : '/skip=') + skip : ''}.json`);
-    if (!text) return [];
+  private async kitsuPage(catalog: string, skip: number): Promise<{ ok: boolean; metas: Array<Record<string, unknown>> }> {
     try {
-      return (JSON.parse(text).metas ?? []) as Array<Record<string, unknown>>;
+      const text = await this.get(`${KITSU}/catalog/anime/${catalog}${skip ? (catalog.includes('/') ? '&skip=' : '/skip=') + skip : ''}.json`);
+      if (!text) return { ok: false, metas: [] };
+      return { ok: true, metas: (JSON.parse(text).metas ?? []) as Array<Record<string, unknown>> };
     } catch {
-      return [];
+      return { ok: false, metas: [] };
     }
   }
 
@@ -1086,8 +1094,13 @@ export class CatalogService {
    * Paged Kitsu catalog. Kitsu pages are fixed 20-entry raw windows; `skip` is
    * an index into the filtered, deduplicated list we assemble from those raw
    * windows. The state remembers how many raw entries were consumed, so
-   * successive calls (even concurrent ones) never re-read or overlap a window
-   * and can continue past the previous cap.
+   * successive calls (even concurrent ones) never re-read or overlap a window.
+   *
+   * Honest end detection: a short/empty upstream window is the end; a repeated
+   * identical window (source ignoring skip) is also the end. A fetch error is
+   * NOT the end: the offset stays put and the caller's next request retries.
+   * Sparse filtered pages keep advancing within one bounded pass, without a
+   * fixed raw-offset ceiling: windows are bounded by the source, not by us.
    */
   private async animePaged(catalog: string, skip: number, fromYear = 0, maxYear = 0): Promise<CatalogTitle[]> {
     const key = `${catalog}|${fromYear}|${maxYear}`;
@@ -1100,17 +1113,24 @@ export class CatalogService {
     }
     const state = entry;
     const want = skip + 50;
+    // Safety budget for ONE call: enough windows to get past a sparse stretch
+    // without holding the request forever. State is kept, so the UI's next
+    // incremental request resumes exactly where this one stopped.
+    const MAX_WINDOWS_PER_PASS = 40;
     const pump = async (): Promise<void> => {
-      // Fetch up to two raw windows per pass, advancing rawOffset by exactly the
-      // windows consumed. A short (or empty) window marks the upstream end.
       let pages = 0;
-      while (state.items.length < want && !state.exhausted && pages < 4) {
+      let lastSignature = '';
+      while (state.items.length < want && !state.exhausted && pages < MAX_WINDOWS_PER_PASS) {
         const windowStart = state.rawOffset;
-        const metas = await this.kitsuPage(catalog, windowStart);
-        state.rawOffset += 20;
+        const { ok, metas } = await this.kitsuPage(catalog, windowStart);
+        if (!ok) break; // transient failure: do not advance or mark exhausted
         pages += 1;
+        if (metas.length === 0) { state.exhausted = true; break; }
         if (metas.length < 20) state.exhausted = true;
-        if (metas.length === 0) break;
+        const signature = metas.map((o) => String(o.imdb_id ?? o.id ?? '')).join('\u0001');
+        state.rawOffset += metas.length;
+        if (signature === lastSignature) { state.exhausted = true; break; }
+        lastSignature = signature;
         for (const o of metas) {
           const imdb = String(o.imdb_id ?? '');
           if (!imdb.startsWith('tt')) continue;
@@ -1125,7 +1145,6 @@ export class CatalogService {
           state.seen.add(imdb);
           state.items.push(t);
         }
-        if (state.rawOffset > 4000) state.exhausted = true;
       }
       state.at = Date.now();
     };

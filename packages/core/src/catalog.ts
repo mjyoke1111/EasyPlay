@@ -133,11 +133,13 @@ export function isKidSafeTitle(
   const rawRating = String(title.ageRating ?? '').trim().toLowerCase();
   const rating = rawRating.replace(/\s+/g, ' ');
   const genres = String(title.genres ?? '').toLowerCase();
-  if (rating) {
-    if (KID_SAFE_RATINGS.has(rating)) return true;
-    if (KID_BLOCKED_RATINGS.test(rating)) return false;
-  }
+  // Blocked genres win over a safe rating: a provider mapping an adult
+  // horror/crime/erotic/anime title to "PG"/"TV-PG" must not leak into Kids.
   if (KID_BLOCKED_GENRES.test(genres)) return false;
+  if (rating) {
+    if (KID_BLOCKED_RATINGS.test(rating)) return false;
+    if (KID_SAFE_RATINGS.has(rating)) return true;
+  }
   if (/\b(?:kids?|family|children|preschool)\b/.test(genres)) return true;
   return allowAnimation && /\banimation\b/.test(genres) && !title.anime;
 }

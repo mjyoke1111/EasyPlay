@@ -9,7 +9,7 @@ import { t as tr, tt } from '../i18n';
 import { IconPlay, IconRestart, IconCheck, IconAdd, IconMovies, IconShare, IconServers } from '../icons';
 import { PosterCard } from './catalog-cards';
 import { SiteCard, hostOfSite, type SiteItem } from '../components/SiteCard';
-import { buildSourceChips, nextShowLimit, visibleSourceCount, SITES_SHOWN } from './source-kinds';
+import { buildSourceChips, nextShowLimit, visibleSourceCount, manualChainOrder, SITES_SHOWN } from './source-kinds';
 import { AddIndexCard, goBack, lsGet, lsSet, openSafeExternalUrl, useBackClose } from './shared';
 import {
   extractProviderOptions, filterAndSortStreams, formatEpisodeAirDate, pickHighestResStream, sortStreamCandidatesBest, streamQualityBucket, youtubeEmbedUrl
@@ -72,6 +72,8 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   const [links, setLinks] = useState<DeeplinkSite[]>(() => initLinks ?? []);
   const [kindFilter, setKindFilter] = useState<string>('best');
   const [showLimit, setShowLimit] = useState<number>(SITES_SHOWN);
+  /** Key of the source card the user picked (accent + first in the chain). */
+  const [pickedSource, setPickedSource] = useState<string>('');
   const openPerson = useCallback((personName: string, photo?: string): void => {
     if (!personName) return;
     if (photo) seedPersonPhoto(personName, photo);
@@ -643,6 +645,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   useEffect(() => {
     setKindFilter('best');
     setShowLimit(SITES_SHOWN);
+    setPickedSource('');
   }, [id, t?.id]);
 
   const commitMove = useCallback(async (orderToSave?: string[]): Promise<void> => {
@@ -1245,10 +1248,17 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     toast(`Auto-playing across ${list.length} sites — it lands on the first one that works`, 'info');
   };
 
-  const startWebChain = async (i: number, epOverride?: number, linksOverride?: DeeplinkSite[], fromStart = false, seasonOverride?: number): Promise<void> => {
+  const startWebChain = async (
+    i: number,
+    epOverride?: number,
+    linksOverride?: DeeplinkSite[],
+    fromStart = false,
+    seasonOverride?: number,
+    fullOverride?: Array<{ url: string; host: string; search?: boolean; query?: string }>
+  ): Promise<void> => {
     if (!t) return;
     const useSeason = seasonOverride ?? season;
-    const fullList: Array<{ url: string; host: string; search?: boolean; query?: string }> = [
+    const fullList: Array<{ url: string; host: string; search?: boolean; query?: string }> = fullOverride ?? [
       ...(linksOverride ?? rankedLinks).map((x) => ({ url: x.url, host: x.host })),
       ...rankedMore.map((s) => ({ url: s.url, host: s.name, search: true, query: t.name }))
     ];
@@ -1693,6 +1703,134 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
           </>
         )}
 
+        {(sourceEntries.length > 0 || rankedLinks.length > 0) && (
+          <>
+            <div className="row-title"><h2>{tr('title.watchOn')}</h2><span className="muted small">pick any — skips dead sites automatically</span></div>
+            <div className="chip-row source-chip-row" role="tablist" aria-label="Source groups">
+              {sourceChips.map((chip) => (
+                <button
+                  key={chip.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeChip.id === chip.id}
+                  data-nav
+                  className={activeChip.id === chip.id ? 'chipbtn on' : 'chipbtn'}
+                  onClick={() => { setKindFilter(chip.id); setShowLimit(SITES_SHOWN); }}
+                >
+                  {chip.label} ({chip.items.length})
+                </button>
+              ))}
+            </div>
+            {movingStem && (
+              <div className="move-banner">
+                <span>Moving <b>{movingStem}</b> — use ← / → or click a position, Enter to save, Esc to cancel</span>
+                <button className="primary" data-nav onClick={() => void commitMove()}>Done</button>
+                <button data-nav onClick={cancelMove}>Cancel</button>
+              </div>
+            )}
+            <div className="source-grid">
+              {visibleSources.map((entry) => {
+                const isPicked = pickedSource ? entry.key === pickedSource : false;
+                if (entry.kind === 'direct' && entry.link) {
+                  const l = entry.link;
+                  const c = cleanHost(l.host);
+                  const stem = siteStem(c);
+                  const meta = siteMetaMap.get(c) ?? siteMetaMap.get(`~${stem}`);
+                  const fk = favHosts.get(l.url) ?? favHosts.get(c);
+                  return (
+                    <SiteCard
+                      key={entry.key}
+                      s={{
+                        name: meta?.name ?? l.host, url: l.url,
+                        tags: meta?.tags?.length ? meta.tags : l.challenged ? ['Human check'] : undefined,
+                        mirrors: meta?.mirrors, pick: meta?.pick ?? l.stable,
+                        badge: l.has4k ? '4K' : l.stable ? 'Direct' : undefined
+                      }}
+                      picked={isPicked && !movingStem}
+                      moving={movingStem === stem}
+                      favorited={Boolean(fk)}
+                      favKey={fk}
+                      onFavoriteChange={() => void api.favorites.list().then(setFavorites).catch(() => undefined)}
+                      onMove={() => { setMovingStem(stem); setDraftOrder([...new Set(rankedLinks.map((x) => siteStem(x.host)))]); }}
+                      onResetOrder={savedOrder.length ? () => void api.sitesPrefs.setOrder(orderKind, [])
+                        .then((res) => { setSitePrefs((p) => ({ ...p, order: res.order })); toast('Custom site order reset', 'ok'); })
+                        .catch((err) => toast((err as Error).message, 'error')) : undefined}
+                      onOpen={() => {
+                        if (movingStem) {
+                          if (stem === movingStem) void commitMove();
+                          else setDraftOrder((prev) => {
+                            const base = prev ? [...prev] : [...new Set(rankedLinks.map((x) => siteStem(x.host)))];
+                            const without = base.filter((s) => s !== movingStem);
+                            const idx = without.indexOf(stem);
+                            if (idx < 0) without.push(movingStem); else without.splice(idx, 0, movingStem);
+                            return without;
+                          });
+                          return;
+                        }
+                        // Manual tap: this exact source opens first. The race list
+                        // starts from that provider's entry, then falls back to the rest.
+                        setPickedSource(entry.key);
+                        const rankIdx = entry.directIndex;
+                        if (desktop) startChainFrom(rankIdx);
+                        else {
+                          // Manual click: the chosen link opens first, then the rest of
+                          // the ranked direct links, then the search-only sites.
+                          const manualFull = manualChainOrder({
+                            chosen: { url: l.url, host: l.host },
+                            direct: rankedLinks.filter((x) => x !== l),
+                            searchOnly: rankedMore.map((s) => ({ url: s.url, host: s.name, name: s.name })),
+                            titleName: t.name
+                          });
+                          void startWebChain(0, undefined, undefined, false, undefined, manualFull);
+                        }
+                      }}
+                      onOpenMirror={(mUrl) => void watchOn({ host: l.host, url: mUrl })}
+                    />
+                  );
+                }
+                const sm = entry.site!;
+                const fk = favHosts.get(sm.url) ?? favHosts.get(hostOfSite(sm.url));
+                return (
+                  <SiteCard
+                    key={entry.key}
+                    s={sm}
+                    picked={isPicked && !movingStem}
+                    favorited={Boolean(fk)}
+                    favKey={fk}
+                    onFavoriteChange={() => void api.favorites.list().then(setFavorites).catch(() => undefined)}
+                    onOpen={() => {
+                      setPickedSource(entry.key);
+                      if (desktop) startChainFrom(rankedLinks.length + entry.searchIndex);
+                      else {
+                        // Search-only provider: it opens first (it searches this
+                        // title on its own site), other search sites follow.
+                        const manualFull = manualChainOrder({
+                          chosen: { url: sm.url, host: sm.name, search: true },
+                          direct: rankedLinks,
+                          searchOnly: rankedMore.filter((x) => x !== sm).map((s) => ({ url: s.url, host: s.name, name: s.name })),
+                          titleName: t.name
+                        });
+                        void startWebChain(0, undefined, undefined, false, undefined, manualFull);
+                      }
+                    }}
+                    onOpenMirror={(mUrl, mName) => searchOnSite({ ...sm, url: mUrl, name: mName })}
+                  />
+                );
+              })}
+              {visibleSources.length < activeChip.items.length && (
+                <button
+                  type="button"
+                  className="site-card source-more-card"
+                  data-nav
+                  onClick={() => setShowLimit((n) => nextShowLimit(activeChip.items.length, n))}
+                >
+                  <span className="sn">More ({activeChip.items.length - visibleSources.length}) ›</span>
+                </button>
+              )}
+            </div>
+          </>
+        )}
+
         {t.type === 'series' && seasons.length > 1 && (
           <div className="toolbar">
             <span className="muted">Season</span>
@@ -1780,104 +1918,6 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                 <button data-nav className="chipbtn" onClick={() => setEpLimit((n) => n + 50)}>Load more episodes ({eps.length - epLimit} left)</button>
               </div>
             )}
-          </>
-        )}
-
-        {(sourceEntries.length > 0 || rankedLinks.length > 0) && (
-          <>
-            <div className="row-title"><h2>{tr('title.watchOn')}</h2><span className="muted small">pick any — skips dead sites automatically</span></div>
-            <div className="chip-row source-chip-row" role="tablist" aria-label="Source groups">
-              {sourceChips.map((chip) => (
-                <button
-                  key={chip.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={activeChip.id === chip.id}
-                  data-nav
-                  className={activeChip.id === chip.id ? 'chipbtn on' : 'chipbtn'}
-                  onClick={() => { setKindFilter(chip.id); setShowLimit(SITES_SHOWN); }}
-                >
-                  {chip.label} ({chip.items.length})
-                </button>
-              ))}
-            </div>
-            {movingStem && (
-              <div className="move-banner">
-                <span>Moving <b>{movingStem}</b> — use ← / → or click a position, Enter to save, Esc to cancel</span>
-                <button className="primary" data-nav onClick={() => void commitMove()}>Done</button>
-                <button data-nav onClick={cancelMove}>Cancel</button>
-              </div>
-            )}
-            <div className="source-grid">
-              {visibleSources.map((entry) => {
-                if (entry.kind === 'direct' && entry.link) {
-                  const l = entry.link;
-                  const c = cleanHost(l.host);
-                  const stem = siteStem(c);
-                  const meta = siteMetaMap.get(c) ?? siteMetaMap.get(`~${stem}`);
-                  const fk = favHosts.get(l.url) ?? favHosts.get(c);
-                  return (
-                    <SiteCard
-                      key={entry.key}
-                      s={{
-                        name: meta?.name ?? l.host, url: l.url,
-                        tags: meta?.tags?.length ? meta.tags : l.challenged ? ['Human check'] : undefined,
-                        mirrors: meta?.mirrors, pick: meta?.pick ?? l.stable,
-                        badge: l.has4k ? '4K' : l.stable ? 'Direct' : undefined
-                      }}
-                      picked={entry.directIndex === 0 && !movingStem}
-                      moving={movingStem === stem}
-                      favorited={Boolean(fk)}
-                      favKey={fk}
-                      onFavoriteChange={() => void api.favorites.list().then(setFavorites).catch(() => undefined)}
-                      onMove={() => { setMovingStem(stem); setDraftOrder([...new Set(rankedLinks.map((x) => siteStem(x.host)))]); }}
-                      onResetOrder={savedOrder.length ? () => void api.sitesPrefs.setOrder(orderKind, [])
-                        .then((res) => { setSitePrefs((p) => ({ ...p, order: res.order })); toast('Custom site order reset', 'ok'); })
-                        .catch((err) => toast((err as Error).message, 'error')) : undefined}
-                      onOpen={() => {
-                        if (movingStem) {
-                          if (stem === movingStem) void commitMove();
-                          else setDraftOrder((prev) => {
-                            const base = prev ? [...prev] : [...new Set(rankedLinks.map((x) => siteStem(x.host)))];
-                            const without = base.filter((s) => s !== movingStem);
-                            const idx = without.indexOf(stem);
-                            if (idx < 0) without.push(movingStem); else without.splice(idx, 0, movingStem);
-                            return without;
-                          });
-                          return;
-                        }
-                        const rankIdx = entry.directIndex;
-                        if (desktop) startChainFrom(rankIdx); else void startWebChain(rankIdx);
-                      }}
-                      onOpenMirror={(mUrl) => void watchOn({ host: l.host, url: mUrl })}
-                    />
-                  );
-                }
-                const sm = entry.site!;
-                const fk = favHosts.get(sm.url) ?? favHosts.get(hostOfSite(sm.url));
-                return (
-                  <SiteCard
-                    key={entry.key}
-                    s={sm}
-                    favorited={Boolean(fk)}
-                    favKey={fk}
-                    onFavoriteChange={() => void api.favorites.list().then(setFavorites).catch(() => undefined)}
-                    onOpen={() => (desktop ? startChainFrom(rankedLinks.length + entry.searchIndex) : void startWebChain(rankedLinks.length + entry.searchIndex))}
-                    onOpenMirror={(mUrl, mName) => searchOnSite({ ...sm, url: mUrl, name: mName })}
-                  />
-                );
-              })}
-              {visibleSources.length < activeChip.items.length && (
-                <button
-                  type="button"
-                  className="site-card source-more-card"
-                  data-nav
-                  onClick={() => setShowLimit((n) => nextShowLimit(activeChip.items.length, n))}
-                >
-                  <span className="sn">More ({activeChip.items.length - visibleSources.length}) ›</span>
-                </button>
-              )}
-            </div>
           </>
         )}
 

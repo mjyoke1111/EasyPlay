@@ -1,5 +1,5 @@
 import type {
-  AutoPlayProfile, CatalogTitle, ContinueEntry, DebridProvider, EpgProgram, FavoriteEntry,
+  AppSettings, AutoPlayProfile, CatalogTitle, ContinueEntry, DebridProvider, EpgProgram, FavoriteEntry,
   HomeRowConfig, IptvChannel, IptvPlaylist, MyListItem, PlatformService, RaceStreamCandidate,
   ResumeEntry, SanitizedDebridAccount, SiteSource, SiteSubtitle, SourceIndex, SportEvent,
   StreamMetaTags, StreamType, UserProfile, WatchedEntry
@@ -9,7 +9,10 @@ import type { IosNativeBridge } from './tv-native';
 export type { StreamType };
 
 export type NativeIosBridge = IosNativeBridge;
-export interface WarpStatus { running: boolean; paired: boolean; socksUrl: string; httpUrl?: string; enabled?: boolean; warpBrowser?: boolean; warpEndpoint?: string; customEndpoint?: string; }
+export interface WarpStatus extends Pick<AppSettings, 'warpRegion' | 'warpRoutes' | 'proxyUrl' | 'warpBrowser'> {
+  running: boolean; paired: boolean; socksUrl: string; httpUrl?: string; enabled?: boolean;
+  routeState?: 'auto' | 'configured' | 'working' | 'failed' | 'unavailable';
+}
 
 export interface NativeAndroidBridge {
   isTv?: () => boolean;

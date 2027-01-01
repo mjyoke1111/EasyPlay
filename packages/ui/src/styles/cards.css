@@ -53,7 +53,7 @@
   display: inline-flex; align-items: center; justify-content: center; gap: 8px;
   font-weight: 700; font-size: 0.98rem;
   border: none; cursor: pointer;
-  box-shadow: 0 10px 28px var(--accent-glow), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
   transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), background 0.18s ease, box-shadow 0.2s ease;
 }
 .hero-play svg { width: 22px; height: 22px; }
@@ -229,11 +229,11 @@
 .poster-meta { color: var(--muted); font-size: 0.82rem; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .poster-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); grid-gap: 18px 14px; gap: 18px 14px; margin: 12px 0; }
 [data-density="compact"] .poster-grid { grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); grid-gap: 12px 10px; gap: 12px 10px; }
-.poster-rail { display: flex; gap: 14px; overflow-x: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; padding: 14px 2px; scrollbar-width: none; }
+.poster-rail { display: flex; gap: 14px; overflow-x: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; padding: 14px 6px; scrollbar-width: none; }
 .poster-rail .poster { min-width: 148px; width: 148px; }
 [data-density="compact"] .poster-rail .poster { min-width: 128px; width: 128px; }
-.poster-rail .poster.has-img .poster-name,
-.poster-rail .poster.has-img .poster-meta { display: none; }
+.poster-rail .poster.has-img .poster-name { display: block; padding-top: 6px; font-size: 0.86rem; }
+.poster-rail .poster.has-img .poster-meta { display: flex; gap: 5px; font-size: 0.76rem; }
 /* site cards rail + grouped grids */
 .site-card {
   min-width: 220px; min-height: 86px;
@@ -290,7 +290,7 @@
   flex-shrink: 0;
   font-size: 0.68rem; font-weight: 700; letter-spacing: 0.03em;
   padding: 2px 7px; border-radius: 999px;
-  background: var(--accent-soft); color: var(--accent2); border: 1px solid rgba(var(--accent-rgb), 0.38);
+  background: var(--accent-soft); color: var(--fg); border: 1px solid rgba(var(--accent-rgb), 0.38);
 }
 .site-card .st { display: block; color: var(--muted); font-size: 0.8rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 230px; margin-top: 3px; }
 .site-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); grid-gap: 12px; gap: 12px; }
@@ -313,7 +313,7 @@
 .row-title { flex-wrap: wrap; }
 .row-spacer { flex: 1; }
 .row-more { padding: 6px 14px; font-size: 0.85rem; }
-.poster:focus { transform: scale(1.05); z-index: 2; }
+.poster:focus { z-index: 2; } /* frame stays fixed; the focus ring draws the state */
 .poster:focus .poster-name { color: var(--fg); }
 @media (hover: hover) and (pointer: fine) {
   .poster:hover { transform: translateY(-2px); background: none; filter: none; }
@@ -355,28 +355,28 @@
 
 /* Home "Surprise Me" iridescent pill */
 .shortcut-surprise {
-  background: linear-gradient(135deg, rgba(255, 46, 91, 0.18), rgba(139, 92, 246, 0.22), rgba(56, 189, 248, 0.16));
-  border: 1px solid rgba(167, 139, 250, 0.42);
+  background: var(--bg2);
+  border: 1px solid var(--border);
   color: var(--fg);
-  box-shadow: 0 4px 16px rgba(139, 92, 246, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
   transition: transform 0.15s ease, border-color 0.16s ease, box-shadow 0.18s ease, background 0.16s ease;
 }
-.shortcut-surprise svg { color: #C4B5FD; }
+.shortcut-surprise svg { color: var(--accent); }
 .shortcut-surprise:hover {
-  background: linear-gradient(135deg, rgba(255, 46, 91, 0.28), rgba(139, 92, 246, 0.32), rgba(56, 189, 248, 0.24));
-  border-color: rgba(196, 181, 253, 0.65);
+  background: var(--bg3);
+  border-color: var(--border-strong);
   color: var(--fg);
   transform: translateY(-1px);
-  box-shadow: 0 8px 22px rgba(139, 92, 246, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   filter: none;
 }
 [data-theme="daylight"] .shortcut-surprise {
-  background: linear-gradient(135deg, rgba(255, 46, 91, 0.12), rgba(139, 92, 246, 0.15), rgba(56, 189, 248, 0.14));
-  border-color: rgba(124, 58, 237, 0.32);
-  color: #1E1B4B;
-  box-shadow: 0 4px 14px rgba(124, 58, 237, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+  background: var(--bg2);
+  border-color: var(--border);
+  color: var(--fg);
+  box-shadow: none;
 }
-[data-theme="daylight"] .shortcut-surprise svg { color: #7C3AED; }
+[data-theme="daylight"] .shortcut-surprise svg { color: var(--accent); }
 .poster-grid > .poster:nth-child(n+13) {
   content-visibility: auto;
   contain-intrinsic-size: auto 280px;

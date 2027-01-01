@@ -9,7 +9,7 @@ import {
 } from '../icons';
 import {
   AUDIO_DSP_DEFAULTS, BOOST_PRESETS, EQ_BAND_LABELS, EQ_PRESET_LABELS, EQ_PRESET_GAINS,
-  LIGHT_SHIFT_MAX, LIGHT_SHIFT_MIN, LIGHT_SHIFT_STEP, PICTURE_SLIDERS, VIDEO_DEFAULTS, VIDEO_PRESET_LABELS,
+  LIGHT_SHIFT_HELP, LIGHT_SHIFT_MAX, LIGHT_SHIFT_MIN, LIGHT_SHIFT_STEP, PICTURE_SLIDERS, VIDEO_DEFAULTS, VIDEO_PRESET_LABELS,
   effectiveEqGains, formatBoostLabel, formatLightShift, normalizeLightShift,
   type AudioDspConfig, type EqGains5, type EqPresetId, type VideoEnhanceConfig, type VideoPresetId
 } from '../player-dsp';
@@ -921,7 +921,7 @@ export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.E
                     displayValue={formatLightShift(p.videoCfg.lightShift)}
                     onChange={(v) => p.updateVideoCfg({ lightShift: normalizeLightShift(v) })}
                   />
-                  <p className="muted small" style={{ padding: '0 14px 8px' }}>− holds the light back, + pushes it forward (up to 0.05 s steps).</p>
+                  <p className="muted small" style={{ padding: '0 14px 8px' }}>{LIGHT_SHIFT_HELP}</p>
                 </>
               )}
               <div className="p-menu-sec">Aspect Ratio / Zoom</div>

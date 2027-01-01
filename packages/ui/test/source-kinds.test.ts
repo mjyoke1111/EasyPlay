@@ -66,3 +66,37 @@ test('entry with no group falls under Other instead of disappearing', () => {
   const chips = buildSourceChips([entry('x', undefined)]);
   assert.deepEqual(chips.map((c) => [c.id, c.items.length]), [['Other', 1]]);
 });
+
+test('manual provider tap: chosen link is first, remaining ranked links follow, search-only last, no duplicates', () => {
+  const { manualChainOrder } = require('../src/screens/source-kinds') as typeof import('../src/screens/source-kinds');
+  const direct = [
+    { url: 'https://a.example/1', host: 'A' },
+    { url: 'https://b.example/2', host: 'B' },
+    { url: 'https://c.example/3', host: 'C' }
+  ];
+  // Tap on the 3rd provider (e.g. after expanding More past the first ten).
+  const chain = manualChainOrder({
+    chosen: direct[2],
+    direct,
+    searchOnly: [{ url: 'https://s.example/', host: 'Search Site', name: 'Search Site' }],
+    titleName: 'Some Title'
+  });
+  assert.deepEqual(chain.map((c) => c.host), ['C', 'A', 'B', 'Search Site']);
+  assert.equal(chain[0].url, 'https://c.example/3');
+  assert.equal(chain[3].search, true);
+  assert.equal(chain[3].query, 'Some Title');
+  // No duplicate when the chosen link is also present in `direct`.
+  assert.equal(new Set(chain.map((c) => c.url)).size, chain.length);
+});
+
+test('manual provider tap for a search-only provider keeps its URL first (no index drift)', () => {
+  const { manualChainOrder } = require('../src/screens/source-kinds') as typeof import('../src/screens/source-kinds');
+  const chain = manualChainOrder({
+    chosen: { url: 'https://search.example/', host: 'Search Site', search: true },
+    direct: [{ url: 'https://a.example/1', host: 'A' }],
+    searchOnly: [{ url: 'https://other.example/', host: 'Other', name: 'Other' }],
+    titleName: 'T'
+  });
+  assert.deepEqual(chain.map((c) => c.url), ['https://search.example/', 'https://a.example/1', 'https://other.example/']);
+  assert.equal(chain[0].search, true);
+});

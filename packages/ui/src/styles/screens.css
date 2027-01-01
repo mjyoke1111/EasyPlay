@@ -1534,6 +1534,7 @@ html.input-kbd .debrid-card:focus {
 
 /* ---- Kids & Family hub ---- */
 .kids-screen { max-width: 1440px; }
+@media (min-width: 1700px) { .kids-screen { max-width: none; } }
 .kids-topline {
   display: flex;
   align-items: center;

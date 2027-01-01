@@ -1,13 +1,16 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Brand } from '@easyplay/core';
 import { api } from '../api';
 import { ScrollRow } from '../components/ScrollRow';
 import { brandHubStyle } from '../brand-logos';
 import { navigate } from '../store';
+import { useInfiniteSentinel } from './shared';
 
 /**
  * Horizontal film-series rail backed by the film-series catalog feed.
  * `genre` narrows the list to one labelled section (e.g. Dark & Twisted).
+ * The whole film-series feed is loaded once per scope; a finite list is
+ * revealed progressively as the row is scrolled (no manual-only button gate).
  */
 export function SeriesRail({
   platform,
@@ -21,15 +24,21 @@ export function SeriesRail({
   limit?: number;
 }): JSX.Element | null {
   const [items, setItems] = useState<Brand[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [tick, setTick] = useState(0);
   useEffect(() => {
     let alive = true;
     setItems(null);
+    setFailed(false);
     void api.catalog.brands(platform)
-      .then((list) => { if (alive) setItems(list); })
-      .catch(() => { if (alive) setItems([]); });
+      .then((list) => { if (alive) setItems(Array.isArray(list) ? list : []); })
+      .catch(() => { if (alive) { setItems([]); setFailed(true); } });
     return () => { alive = false; };
-  }, [platform]);
-  // `limit` is the initial batch size; Load more always appends beyond it.
+  }, [platform, tick]);
+
+  // `limit` is the initial reveal size (0 = reveal 24 by default); automatic
+  // sentinel paging appends more as the row is scrolled, with a focusable
+  // button as the TV/no-IntersectionObserver fallback.
   const initialCount = limit > 0 ? limit : 24;
   const [visibleCount, setVisibleCount] = useState(initialCount);
   useEffect(() => { setVisibleCount(initialCount); }, [platform, genre, initialCount]);
@@ -42,7 +51,10 @@ export function SeriesRail({
     [matching, visibleCount]
   );
   const hasMore = visible.length < matching.length;
-  if (items && visible.length === 0) return null;
+  const endRef = useRef<HTMLDivElement | null>(null);
+  useInfiniteSentinel(endRef, hasMore, () => setVisibleCount((n) => Math.min(matching.length, n + 24)), '400px', `${visibleCount}|${matching.length}|${platform}|${genre}`);
+
+  if (items && visible.length === 0 && !failed) return null;
   return (
     <section className="film-series-section">
       <div className="row-title">
@@ -70,10 +82,17 @@ export function SeriesRail({
             <span className="film-series-name">{b.name}</span>
           </button>
         ))}
-        {hasMore && (
-          <button type="button" data-nav className="chipbtn" onClick={() => setVisibleCount((n) => n + 24)}>
-            Load more
-          </button>
+        {failed && (
+          <div ref={endRef}>
+            <button type="button" data-nav className="chipbtn" onClick={() => setTick((n) => n + 1)}>Could not load film series — retry</button>
+          </div>
+        )}
+        {!failed && hasMore && (
+          <div ref={endRef}>
+            <button type="button" data-nav className="chipbtn" onClick={() => setVisibleCount((n) => Math.min(matching.length, n + 24))}>
+              Load more
+            </button>
+          </div>
         )}
       </ScrollRow>
     </section>

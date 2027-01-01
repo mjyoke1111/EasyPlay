@@ -174,3 +174,20 @@ otherwise).
 | `[x]` | Independent engine & segregated feeds | Dedicated `window.EasyPlay` bridge + segregated `mjyoke1111/EasyPlay-Feeds` repo |
 | `[x]` | Streaming speed & live hot-swap WARP | Header-only proxy streaming timeouts, pooled `MutableDispatcher`, `TCP_NODELAY` + backpressure, same-host cookie forwarding + segment caching, multi-endpoint WARP + `:40001` HTTP CONNECT proxy, live settings hot-swap without restart |
 | `[x]` | AnantPlay dark UI & player overlay parity | Exact `#0E0C13`/`#1A1721`/`#FF3B5C` palette, filled Material icon set (keeping easyPLAY logo), 6-tab rail + WARP shield toggle, seekbar-above-actions overlay, `340px` right drawer, top-docked subtitle panel, vertical swipe pill HUD |
+
+## P8 — v3.12.1 AnantPlay 2.37–2.38 checklist (evidence-based)
+
+Reference: upstream **AnantPlay 2.38** notes and source inspected locally (not committed). Only rows with an actual implementation + check are ticked; partial rows name the limitation.
+
+| | Item | Evidence / limit |
+|---|---|---|
+| `[x]` | Continuous catalog paging (rails, grids, lists, brand, platform, anime, search) | `screens/catalog-paging.ts` raw cursor + bounded per-pass budget + repeat stop; `screens/catalog-feed.ts` shared hook; `test/catalog-paging.test.ts`, `test/anime-paging.test.ts`; screens use `useInfiniteSentinel` with a focusable fallback |
+| `[x]` | Kids hub layout + child-safe filtering | `screens/kids.tsx`, `screens/kids-rail.tsx`, `screens/kids-channels.ts`; `isKidSafeTitle` blocked genres win over a safe rating (`core/test/catalog.test.ts`); channel scan covers all enabled playlists by group/name/EPG (`test/kids-channels.test.ts`) |
+| `[~]` | Kids channel completeness | scans all playlists end-to-end without a cap, but needs the largest playlist fixture to complete quickly; a failed chunk marks the Channels row `+` with Retry instead of claiming a final count |
+| `[x]` | Title "Watch on" chips with real counts, 10 then More | `screens/source-kinds.ts`, `test/source-kinds.test.ts`, `screens/title.tsx`; selected outline tracks the tapped card |
+| `[~]` | Manual provider tap starts that exact provider | direct links open that link first and keep the ranked list as fallback; a search-only site opens a search on that site by definition (no deep link exists) |
+| `[x]` | Quality-first cache and 4K potential | `packages/server/src/engine/racer.ts` (`checkCache`, `warmRace`, pending settle), `packages/ui/src/standalone/racer.ts`; `server/test/racer.test.ts`, `ui/test/standalone-racer.test.ts` cover fresh-host declared `maxHeight`, delayed HD/UHD, caps and hung sources |
+| `[x]` | Ambient glow + Light timing offset | timestamped sample history, signed `now + shift` selection (`player-dsp.ts`, `player.tsx`); `test/player-dsp.test.ts`. Positive shift advances only as far as buffered samples exist — video has no future frames, stated in the UI |
+| `[~]` | Regional WARP route selector | `WARP default` plus Europe/Americas/Asia through user-configured HTTP(S)/SOCKS5 proxies (`warpRegion`/`warpRoutes`), validated before save, masked, hot-swapped, fail-closed (`server/test/warp-routes.test.ts`). No Cloudflare regional endpoints are invented; an unconfigured region is disabled. Only applies to the server dispatcher, not the desktop site browser or per-site exceptions |
+| `[x]` | Imported screenshots' compact rows/cards | hover.dev / bencho.dev notes recorded in `DESIGN.md`; rendered frames reviewed by an independent frame-only critic (proof root: `shots-v4/` + critic note) |
+| `[~]` | Native Android compile of the new settle reschedule | source changed in `NativeSiteEngine.java`; Android compile is not run on the local VM and must pass CI before a release |

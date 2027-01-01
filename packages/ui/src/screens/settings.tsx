@@ -119,8 +119,14 @@ export function Settings(): JSX.Element {
 
   const save = async (patch: Record<string, unknown>): Promise<void> => {
     try {
-      const res = (await api.saveSettings(patch)) as { restartRequired?: boolean };
+      const res = await api.saveSettings(patch);
       if (!aliveRef.current) return;
+      // Never broadcast raw proxy credentials; the server returns the full masked route map.
+      if (patch.warpRoutes !== undefined) patch = { ...patch, warpRoutes: res.warpRoutes };
+      if (patch.proxyUrl !== undefined) {
+        patch = { ...patch, proxyUrl: res.proxyUrl };
+        setV('proxy', String(res.proxyUrl ?? ''));
+      }
       setSettings((prev) => ({ ...prev, ...patch }));
       window.dispatchEvent(new CustomEvent('easyplay:settings', { detail: patch }));
       toast(tt('Saved'), 'ok');

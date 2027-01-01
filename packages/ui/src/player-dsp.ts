@@ -22,7 +22,7 @@ export interface VideoEnhanceConfig {
   sharpen: number;    // 0..100 (0 default, SVG convolve unsharp / native sharpen)
   hue: number;        // -180..180 (0 default)
   ambientGlow: boolean;
-  /** Ambient light timing in ms: − holds the light back, + pushes it forward (upstream "Light timing"). */
+  /** Ambient light timing in ms: − delays, + advances up to the latest buffered sample. */
   lightShift: number;
 }
 
@@ -150,11 +150,12 @@ function clampEqGains5(raw: unknown, fallback: readonly [number, number, number,
 export const LIGHT_SHIFT_MIN = -3000;
 export const LIGHT_SHIFT_MAX = 2000;
 export const LIGHT_SHIFT_STEP = 50;
+export const LIGHT_SHIFT_HELP = '− delays the light. + pushes the light forward only as far as buffered samples allow. With no future samples, including on live streams, + works like 0.';
 export function normalizeLightShift(value: unknown): number {
   const n = Number(value);
   if (!Number.isFinite(n)) return 0;
   const clamped = Math.max(LIGHT_SHIFT_MIN, Math.min(LIGHT_SHIFT_MAX, n));
-  return Math.round(clamped / LIGHT_SHIFT_STEP) * LIGHT_SHIFT_STEP;
+  return Math.round(clamped / LIGHT_SHIFT_STEP) * LIGHT_SHIFT_STEP || 0;
 }
 /** Human label for the Light timing control, matching upstream (`+0.25 s`). */
 export function formatLightShift(ms: number): string {
@@ -168,7 +169,33 @@ export const AMBIENT_SAMPLE_MS = 250;
 export const AMBIENT_STEP_MS = 50;
 export const AMBIENT_STEP_FACTOR = 0.4;
 
-/** Glide factor for a given Light timing: + pushes the light forward (faster arrival), − holds it back. */
+// Retain the full delay window plus an extra sample for timer jitter.
+const AMBIENT_CAPACITY = Math.ceil(-LIGHT_SHIFT_MIN / AMBIENT_SAMPLE_MS) + 2;
+
+export class AmbientSampleBuffer {
+  private readonly samples: { timeMs: number; rgb: string }[] = [];
+
+  push(timeMs: number, rgb: string): void {
+    if (this.samples.length === AMBIENT_CAPACITY) this.samples.shift();
+    this.samples.push({ timeMs, rgb });
+  }
+
+  colorAt(nowMs: number, lightShift: number): string | null {
+    // Negative delays. Positive advances only through buffered samples: a live
+    // video element has no future frames, so + then behaves exactly like 0.
+    const cutoff = nowMs + normalizeLightShift(lightShift);
+    for (let i = this.samples.length - 1; i >= 0; i--) {
+      if (this.samples[i].timeMs <= cutoff) return this.samples[i].rgb;
+    }
+    return null; // Still filling the delay window; never show a frame early.
+  }
+
+  clear(): void {
+    this.samples.length = 0;
+  }
+}
+
+/** @deprecated Legacy easing helper; playback now shifts samples, not the glide factor. */
 export function ambientStepFactorForShift(lightShiftMs: number): number {
   const shift = normalizeLightShift(lightShiftMs);
   if (shift === 0) return AMBIENT_STEP_FACTOR;
@@ -177,7 +204,7 @@ export function ambientStepFactorForShift(lightShiftMs: number): number {
   return Math.max(0.15, Math.min(0.8, scaled));
 }
 
-/** One ambient-glow animation step toward the newest frame color. Stops when every channel is within 1. */
+/** One ambient-glow animation step toward the selected frame color. */
 export function stepAmbientRgb(current: string, target: string, factor = AMBIENT_STEP_FACTOR): { rgb: string; done: boolean } {
   const parse = (v: string): [number, number, number] | null => {
     const m = /^(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})$/.exec(v.trim());
@@ -189,10 +216,8 @@ export function stepAmbientRgb(current: string, target: string, factor = AMBIENT
   if (!t) return { rgb: current, done: true };
   if (!c) return { rgb: `${t[0]}, ${t[1]}, ${t[2]}`, done: true };
   const out: number[] = [];
-  let far = 0;
   for (let i = 0; i < 3; i++) {
     const d = t[i] - c[i];
-    far = Math.max(far, Math.abs(d));
     if (Math.abs(d) < 1) { out.push(t[i]); continue; }
     const moved = Math.round(c[i] + d * factor);
     // Integer channels must still progress by at least one unit toward the target.

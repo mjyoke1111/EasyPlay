@@ -641,7 +641,9 @@ public final class NativeSiteEngine {
         if (!url.startsWith("http")) continue;
         String host = obj.optString("host", "").trim();
         if (host.isEmpty()) host = LocalProxyServer.hostOf(url);
-        sites.add(new SiteSpec(url, host, obj.optBoolean("search", false), obj.optBoolean("has4k", false), obj.optBoolean("httpFast", false)));
+        int maxHeight = obj.optInt("maxHeight", 0);
+        boolean has4k = maxHeight >= 2100 || (obj.optBoolean("has4k", false) && (maxHeight <= 0 || maxHeight >= 1600));
+        sites.add(new SiteSpec(url, host, obj.optBoolean("search", false), has4k, obj.optBoolean("httpFast", false)));
       }
       if (sites.isEmpty()) {
         sendRaceResult(reqId, raceErrorJson(reqId, 0L, "No valid sites"));

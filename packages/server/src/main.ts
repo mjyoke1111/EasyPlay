@@ -40,7 +40,7 @@ import { LocalMediaService } from './localmedia';
 import { DebridService } from './debrid';
 import { NuvioPluginService } from './nuvio-plugins';
 import { proxyHandler } from './proxy';
-import { applyCorsHeaders, buildDispatcher, createDirectDispatcher, createLogger, lanAddresses, MutableDispatcher, warpOff } from './util';
+import { applyCorsHeaders, createDirectDispatcher, createLogger, lanAddresses, MutableDispatcher, warpOff } from './util';
 import { PinRateLimiter, clientIpOf, isLoopbackAddress, parseLoopbackHostHeader, validateHostHeader } from './ssrf';
 
 /** Validate WebSocket `/ws` upgrade Origin against CSWSH on both loopback and LAN. */
@@ -178,15 +178,6 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
   const localMedia = new LocalMediaService(localFolders);
   const watchParty = new WatchPartyManager();
 
-  let initialDispatcher: ReturnType<typeof createDirectDispatcher>;
-  try {
-    initialDispatcher = await buildDispatcher(settings.get().proxyUrl, settings.get().warpCli);
-  } catch (err) {
-    log.warn({ err }, 'invalid saved proxyUrl; falling back to direct dispatcher');
-    initialDispatcher = createDirectDispatcher();
-  }
-  const mutableDispatcher = new MutableDispatcher(initialDispatcher);
-  const dispatcher = mutableDispatcher;
   const direct = createDirectDispatcher();
   const clients = new ClientRegistry();
   let wsServer: WebSocketServer | null = null;
@@ -200,6 +191,10 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
     }
   };
 
+  const warp = new WarpService(dataDir, log, APP_VERSION, (info) => broadcast('warp:failed', info));
+  warp.dns = settings.get().warpDns ?? '';
+  const dispatcher = new MutableDispatcher(await warp.dispatcher(settings.get()));
+  let reloadId = 0;
   const iptv = new IptvService(dispatcher, log, iptvState.get());
   const downloads = new DownloadManager(path.join(dataDir, 'downloads'), dispatcher, log, () => broadcast('downloads', downloads.list()));
   downloads.connections = Number(settings.get().downloadConnections ?? 4);
@@ -215,9 +210,6 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
   const recs = new RecsService(catalog, catalog.aio, dataDir, dispatcher, log);
   const tracking = new TrackingService(settings, dispatcher, log);
   const punchplay = new PunchPlayService(settings, dispatcher, log);
-  const warp = new WarpService(dataDir, log, APP_VERSION, (info) => broadcast('warp:failed', info));
-  warp.dns = settings.get().warpDns ?? '';
-  warp.customEndpoint = settings.get().warpEndpoint ?? '';
   const blocklist = new Blocklist(dataDir, dispatcher, log);
   const indexService = new IndexService(indexes, dispatcher, log);
   const events = new EventsService(sources, settings, dispatcher, log);
@@ -310,8 +302,11 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
     clients, pins, iptvHistory, watchParty, localMedia, debrid, nuvioPlugins, proxy, pinLimiter, broadcast,
     dispatcherFor,
     reloadDispatcher: async () => {
-      const s = settings.get();
-      mutableDispatcher.set(await buildDispatcher(s.proxyUrl, Boolean(s.warpCli || warp.status().running)));
+      const id = ++reloadId;
+      const next = await warp.dispatcher(settings.get());
+      // A slow local WARP probe must not overwrite a newer region selection.
+      if (id !== reloadId) return next.close();
+      dispatcher.set(next);
       broadcast('warp:status', warpStatusPayload(ctx));
     }
   };
@@ -474,7 +469,7 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
       flushAllStoresSync();
       warp.stop();
       await site.closeAll().catch(() => undefined);
-      await mutableDispatcher.close().catch(() => undefined);
+      await dispatcher.close().catch(() => undefined);
       await direct.close().catch(() => undefined);
       if (wsServer) {
         for (const c of wsServer.clients) { try { c.terminate(); } catch { /* ignore */ } }

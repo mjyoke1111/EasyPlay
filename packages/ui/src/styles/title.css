@@ -29,7 +29,7 @@
 }
 .t-listbtn.primary {
   background: var(--accent); color: #fff; border-color: transparent;
-  box-shadow: 0 6px 20px var(--accent-glow), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
 .t-listbtn:hover { background: var(--surface-elevated); border-color: var(--border-strong); }
 .t-listbtn.primary:hover { background: var(--accent2); border-color: transparent; }
@@ -78,7 +78,7 @@
   font-size: 0.95rem;
 }
 .t-actions { display: flex; gap: 8px; margin-top: 12px; align-items: center; flex-wrap: wrap; }
-.t-actions .t-listbtn { padding: 8px 13px; font-size: 0.86rem; gap: 6px; }
+.t-actions .t-listbtn { padding: 8px 13px; font-size: 0.86rem; gap: 6px; min-height: 44px; }
 .t-listbtn.t-play-btn { padding: 9px 20px; font-weight: 700; }
 .play-fab {
   width: 66px; height: 66px; border-radius: 50%;
@@ -708,7 +708,7 @@ html.input-kbd .stream-row:focus {
 .source-grid .site-card .site-avatar { width: 26px; height: 26px; border-radius: 6px; font-size: 0.78rem; }
 .source-grid .site-card .sn { font-size: 0.84rem; gap: 4px; }
 .source-grid .site-card .st { font-size: 0.72rem; max-width: 100%; margin-top: 1px; }
-.source-grid .site-card .site-badge { font-size: 0.6rem; padding: 1px 5px; }
+.source-grid .site-card .site-badge { font-size: 0.64rem; padding: 1px 5px; }
 .source-grid .site-card.picked {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent);

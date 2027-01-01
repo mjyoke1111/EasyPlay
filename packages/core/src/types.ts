@@ -58,6 +58,9 @@ export interface TitleSourcePref {
   host: string; siteUrl?: string; pageUrl?: string; qualityHeight?: number; qualityLabel?: string; updatedAt: string;
 }
 
+export const WARP_REGIONS = ['europe', 'americas', 'asia'] as const;
+export type WarpRegion = typeof WARP_REGIONS[number];
+
 export interface AppSettings {
   port: number;
   adblock: boolean;
@@ -112,8 +115,9 @@ export interface AppSettings {
   profiles?: UserProfile[];
   activeProfileId?: string;
   warpDns?: string;
-  /** Optional Cloudflare WARP endpoint host:port chosen by the user; empty = automatic. */
-  warpEndpoint?: string;
+  /** Regional proxies replace the server dispatcher, not Cloudflare's anycast peer. */
+  warpRegion?: 'auto' | WarpRegion;
+  warpRoutes?: Partial<Record<WarpRegion, string>>;
   eventsOffered?: boolean;
   accessPin?: string;
   loadingStyle?: 'spinner' | 'cats';
@@ -319,7 +323,7 @@ export interface RaceStreamCandidate {
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  port: 8085, adblock: true, warpCli: false, introAutoskip: false,
+  port: 8085, adblock: true, warpCli: false, warpRegion: 'auto', warpRoutes: {}, introAutoskip: false,
   introWindowStart: 20, introWindowEnd: 95, hideOffline: true, downloadConnections: 4
 };
 

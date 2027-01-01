@@ -5,14 +5,15 @@ import { loadCatalogPage, mergeCatalogItems } from '../src/screens/catalog-pagin
 const title = (id: string, extra: Record<string, unknown> = {}) => ({ id, ...extra });
 const key = (x: { id: string }) => x.id;
 
-test('loadCatalogPage advances raw cursor and pages to page two', async () => {
+test('loadCatalogPage advances raw cursor and pages to page two, keeping the whole last batch', async () => {
   const pages = [['1','2','3'], ['4','5','6']];
   const calls: number[] = [];
   const res = await loadCatalogPage({ cursor: 0, existing: [], fetchPage: async (s) => { calls.push(s); return (pages[s / 3] ?? []).map((id) => title(id)); }, keyOf: key, want: 4 });
   assert.deepEqual(calls, [0, 3]);
-  // The whole last batch is kept: nothing is silently dropped.
   assert.deepEqual(res.items.map((x) => x.id), ['1','2','3','4','5','6']);
   assert.equal(res.cursor, 6);
+  assert.equal(res.done, false);
+  assert.equal(res.stoppedEarly, false);
 });
 
 test('loadCatalogPage keeps advancing when a page is fully filtered out', async () => {
@@ -40,8 +41,8 @@ test('loadCatalogPage stops on repeated page, does not loop forever', async () =
     fetchPage: async () => { calls += 1; return [title('a'), title('b')]; },
     maxEmptyPages: 3
   });
-  // A page identical to the previous one means the source is ignoring skip:
-  // stop after the first repeat instead of burning a dozen requests.
+  // The second identical response means the source ignores skip: stop there,
+  // report the end, and never re-fetch it in later passes.
   assert.equal(calls, 2);
   assert.deepEqual(res.items, []);
   assert.equal(res.done, true);
@@ -56,6 +57,44 @@ test('loadCatalogPage reports exhausted source', async () => {
   assert.equal(calls, 2);
   assert.equal(res.done, true);
   assert.deepEqual(res.items.map((x) => x.id), ['1']);
+});
+
+test('loadCatalogPage stops a sparse filtered run with stoppedEarly, not a fake end', async () => {
+  let calls = 0;
+  const res = await loadCatalogPage({
+    cursor: 0, existing: [], keyOf: key, want: 5, maxEmptyPages: 3,
+    accept: (x) => x.id.startsWith('kid'),
+    fetchPage: async () => { calls += 1; return [title(`adult${calls}`)]; }
+  });
+  // One sparse pass is bounded by the empty-page budget, and the caller can
+  // ask for more later (the cursor advanced) instead of looping forever.
+  assert.equal(calls, 3);
+  assert.deepEqual(res.items, []);
+  assert.equal(res.cursor, 3);
+  assert.equal(res.done, false);
+  assert.equal(res.stoppedEarly, true);
+});
+
+test('loadCatalogPage bounds one pass by maxPages without declaring the source exhausted', async () => {
+  let calls = 0;
+  const res = await loadCatalogPage({
+    cursor: 0, existing: [], keyOf: key, want: 100, maxPages: 4,
+    fetchPage: async (s) => { calls += 1; return [title(`${s}`)]; }
+  });
+  assert.equal(calls, 4);
+  assert.deepEqual(res.items.map((x) => x.id), ['0','1','2','3']);
+  assert.equal(res.cursor, 4);
+  assert.equal(res.done, false);
+  assert.equal(res.stoppedEarly, true);
+});
+
+test('loadCatalogPage has no arbitrary cursor cap', async () => {
+  const res = await loadCatalogPage({
+    cursor: 20000, existing: [], keyOf: key, want: 1,
+    fetchPage: async (s) => [title(`at${s}`)]
+  });
+  assert.deepEqual(res.items.map((x) => x.id), ['at20000']);
+  assert.equal(res.cursor, 20001);
 });
 
 test('loadCatalogPage leaves cursor and throws when fetch fails so retry works', async () => {

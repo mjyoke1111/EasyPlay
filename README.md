@@ -59,7 +59,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the monorepo layout, platfo
 
 ## Direct Downloads (`v3.12.1`)
 
-All installers, mobile and TV packages, self-hosted server images, and checksums are attached to the [v3.12.1 release](https://github.com/mjyoke1111/EasyPlay/releases/tag/v3.12.1). The [latest release](https://github.com/mjyoke1111/EasyPlay/releases/latest) is the canonical download page.
+Installers, mobile and TV packages, self-hosted server images, and checksums are attached to every release. The [latest release](https://github.com/mjyoke1111/EasyPlay/releases/latest) is the canonical download page; this source tree is at `v3.12.1`, whose release assets appear there once published.
 
 ## Quick Start
 

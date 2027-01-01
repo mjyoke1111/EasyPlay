@@ -41,7 +41,7 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
     const country = String(req.query.country ?? '');
     const compact = req.query.compact === '1' || req.query.compact === 'true';
     const fastOnly = req.query.fast === '1' || req.query.fast === 'true';
-    const rawSkip = Math.max(0, Math.min(10000, Number(req.query.skip ?? 0) || 0));
+    const rawSkip = Math.max(0, Math.min(1_000_000, Math.floor(Number(req.query.skip ?? 0) || 0)));
     const isSearch = extra.startsWith('search=');
     const catRev = deps.getCatalogRev();
     const catKey = `list:${req.params.type}|${extra}|${country}|${compact ? 1 : 0}|${rawSkip}|${fastOnly ? 1 : 0}`;
@@ -172,7 +172,7 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
   r.get('/api/catalog/platforms', catalogCache, (req, res) => res.json(platformsForCountry(String(req.query.country ?? ''))));
   r.get('/api/catalog/platform/:id/list', catalogCache, wrap(async (req, res) => {
     const type = asType(String(req.query.type ?? 'movie')) ?? 'movie';
-    const skip = Math.max(0, Math.min(1000, Number(req.query.skip ?? 0) || 0));
+    const skip = Math.max(0, Math.min(1_000_000, Math.floor(Number(req.query.skip ?? 0) || 0)));
     const genre = String(req.query.genre ?? '');
     const country = String(req.query.country ?? '');
     const key = `plat:${req.params.id}:${type}:${skip}:${genre}:${country}`;

@@ -4,6 +4,7 @@ import { isKidSafeTitle, type Brand as BrandInfo, type CatalogTitle } from '@eas
 import { navigate } from '../store';
 import { PosterCard } from './catalog-cards';
 import { ChipBar, useInfiniteSentinel } from './shared';
+import { useCatalogFeed, type CatalogFeed } from './catalog-feed';
 import { BrandLogo, brandHubStyle } from '../brand-logos';
 
 const KIDS_PLATFORMS = new Set(['kids', 'kidseries']);
@@ -15,64 +16,76 @@ const KIND_OPTS: ReadonlyArray<readonly ['all' | 'movie' | 'series', string]> = 
   ['series', 'TV Shows']
 ];
 
+const titleKey = (t: CatalogTitle): string => `${t.type}:${t.id}`;
+
 export function Brand({ platform, id }: { platform: string; id: string }): JSX.Element {
   const [brandInfo, setBrandInfo] = useState<BrandInfo | null>(null);
   const [kind, setKind] = useState<'all' | 'movie' | 'series'>('all');
   const [group, setGroup] = useState('');
-  // Raw (unfiltered) brand pages; kind/group/kids filters apply once at render.
-  const [rawMovies, setRawMovies] = useState<CatalogTitle[]>([]);
-  const [rawSeries, setRawSeries] = useState<CatalogTitle[]>([]);
-  const [skipM, setSkipM] = useState(0);
-  const [skipS, setSkipS] = useState(0);
-  const [doneM, setDoneM] = useState(false);
-  const [doneS, setDoneS] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [moreError, setMoreError] = useState(false);
-  const sentinelRef = useRef<HTMLDivElement | null>(null);
-  const genRef = useRef(0);
-  const moreRef = useRef(false);
+  const [brands, setBrands] = useState<BrandInfo[]>([]);
+  const [brandsError, setBrandsError] = useState(false);
   const [reload, setReload] = useState(0);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+
+  // Navigating to another brand resets the filter chips.
+  useEffect(() => { setKind('all'); setGroup(''); }, [platform, id]);
 
   useEffect(() => {
-    const gen = ++genRef.current;
-    setLoading(true);
-    setLoadError(false);
-    setMoreError(false);
+    let alive = true;
     setBrandInfo(null);
-    setRawMovies([]);
-    setRawSeries([]);
-    setSkipM(0);
-    setSkipS(0);
-    setDoneM(false);
-    setDoneS(false);
-    void Promise.all([
-      api.catalog.brands(platform).catch(() => [] as BrandInfo[]),
-      api.catalog.list('movie', `brand=${id}/movie`, 0),
-      api.catalog.list('series', `brand=${id}/series`, 0)
-    ])
-      .then(([rows, mPage, sPage]) => {
-        if (gen !== genRef.current) return;
-        setBrandInfo(rows.find((b) => b.id === id) ?? null);
-        setRawMovies(mPage);
-        setRawSeries(sPage);
-        setSkipM(mPage.length >= BRAND_PAGE ? BRAND_PAGE : 0);
-        setSkipS(sPage.length >= BRAND_PAGE ? BRAND_PAGE : 0);
-        setDoneM(mPage.length < BRAND_PAGE);
-        setDoneS(sPage.length < BRAND_PAGE);
+    setBrands([]);
+    setBrandsError(false);
+    void api.catalog.brands(platform)
+      .then((rows) => {
+        if (!alive) return;
+        const list = Array.isArray(rows) ? rows : [];
+        setBrands(list);
+        setBrandInfo(list.find((b) => b.id === id) ?? null);
       })
-      .catch(() => { if (gen === genRef.current) setLoadError(true); })
-      .finally(() => { if (gen === genRef.current) setLoading(false); });
+      .catch(() => { if (alive) setBrandsError(true); });
+    return () => { alive = false; };
   }, [platform, id, reload]);
 
   const kidsSafe = KIDS_PLATFORMS.has(platform);
+  const enabledM = kind !== 'series';
+  const enabledS = kind !== 'movie';
+
+  // Both raw feeds start once per scope (autoStart). These extra calls only
+  // start a kind whose filter was switched to after the scope change.
+  const movieFeed = useCatalogFeed<CatalogTitle>({
+    scope: `${platform}|${id}|movie`,
+    autoStart: enabledM,
+    want: BRAND_PAGE,
+    keyOf: titleKey,
+    fetchPage: (from) => api.catalog.list('movie', `brand=${id}/movie`, from)
+  });
+  const seriesFeed = useCatalogFeed<CatalogTitle>({
+    scope: `${platform}|${id}|series`,
+    autoStart: enabledS,
+    want: BRAND_PAGE,
+    keyOf: titleKey,
+    fetchPage: (from) => api.catalog.list('series', `brand=${id}/series`, from)
+  });
+  const movieMore = movieFeed.loadMore;
+  const seriesMore = seriesFeed.loadMore;
+  useEffect(() => {
+    if (enabledM && !movieFeed.loading && !movieFeed.done && !movieFeed.stalled && movieFeed.items.length === 0) movieMore();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabledM, movieFeed.items.length, movieFeed.loading, movieFeed.done, movieFeed.stalled]);
+  useEffect(() => {
+    if (enabledS && !seriesFeed.loading && !seriesFeed.done && !seriesFeed.stalled && seriesFeed.items.length === 0) seriesMore();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabledS, seriesFeed.items.length, seriesFeed.loading, seriesFeed.done, seriesFeed.stalled]);
+
+  const rawMovies = movieFeed.items;
+  const rawSeries = seriesFeed.items;
+
   const baseTitles = useMemo(() => {
     const seen = new Set<string>();
     const out: CatalogTitle[] = [];
     for (const t of [...rawMovies, ...rawSeries, ...(brandInfo?.titles ?? [])]) {
-      if (!t.id || seen.has(t.id)) continue;
-      seen.add(t.id);
+      if (!t.id || seen.has(titleKey(t))) continue;
+      seen.add(titleKey(t));
       out.push(t);
     }
     return out;
@@ -87,58 +100,34 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
     [baseTitles, kind, group, kidsSafe]
   );
 
-  const canLoadMore = ((kind !== 'series' && !doneM) || (kind !== 'movie' && !doneS));
+  const feeds: Array<{ kind: 'movie' | 'series'; feed: CatalogFeed<CatalogTitle> }> = [
+    ...(kind !== 'series' ? [{ kind: 'movie' as const, feed: movieFeed }] : []),
+    ...(kind !== 'movie' ? [{ kind: 'series' as const, feed: seriesFeed }] : [])
+  ];
+  const canLoadMore = feeds.some((f) => !f.feed.done);
+  const stalled = feeds.filter((f) => f.feed.stalled);
+  const loadingAny = feeds.some((f) => f.feed.loading);
+  const anyError = brandsError || (rawMovies.length === 0 && movieFeed.stalled) || (rawSeries.length === 0 && seriesFeed.stalled);
+
+  const retryStalled = (): void => {
+    for (const f of stalled) f.feed.loadMore();
+  };
 
   const loadMore = useCallback((): void => {
-    if (loading || moreRef.current || !canLoadMore) return;
-    moreRef.current = true;
-    setMoreError(false);
-    const gen = genRef.current;
-    setLoadingMore(true);
-    const jobs: Array<Promise<void>> = [];
-    const fetchKind = (
-      k: 'movie' | 'series',
-      skipVal: number,
-      setList: React.Dispatch<React.SetStateAction<CatalogTitle[]>>,
-      setSkipVal: React.Dispatch<React.SetStateAction<number>>,
-      setDoneVal: React.Dispatch<React.SetStateAction<boolean>>
-    ): void => {
-      jobs.push(
-        api.catalog.list(k, `brand=${id}/${k}`, skipVal)
-          .then((more) => {
-            if (gen !== genRef.current) return;
-            if (!more.length || more.length < BRAND_PAGE) setDoneVal(true);
-            if (more.length) {
-              setList((prev) => {
-                const seen = new Set(prev.map((p) => `${p.type}:${p.id}`));
-                const out = [...prev];
-                for (const x of more) {
-                  const key = `${x.type}:${x.id}`;
-                  if (seen.has(key)) continue;
-                  seen.add(key);
-                  out.push(x);
-                }
-                return out;
-              });
-            }
-            // The source window is fixed-size; advance by the raw page size even
-            // when every entry is later filtered out of view.
-            setSkipVal(skipVal + BRAND_PAGE);
-          })
-          .catch(() => { if (gen === genRef.current) setMoreError(true); })
-      );
-    };
-    if (kind !== 'series' && !doneM) fetchKind('movie', skipM, setRawMovies, setSkipM, setDoneM);
-    if (kind !== 'movie' && !doneS) fetchKind('series', skipS, setRawSeries, setSkipS, setDoneS);
-    void Promise.all(jobs).finally(() => {
-      if (gen === genRef.current) {
-        moreRef.current = false;
-        setLoadingMore(false);
-      }
-    });
-  }, [loading, canLoadMore, kind, doneM, doneS, skipM, skipS, id]);
+    if (loadingAny || !canLoadMore || stalled.length > 0) return;
+    for (const f of feeds) if (!f.feed.done) f.feed.loadMore();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadingAny, canLoadMore, stalled.length, kind]);
 
-  useInfiniteSentinel(sentinelRef, canLoadMore && !moreError, loadMore);
+  // Sentinel auto-paging re-arms as the raw rows grow; a failed/stopped feed
+  // needs a manual retry (no infinite retry loop).
+  useInfiniteSentinel(
+    sentinelRef,
+    canLoadMore && !loadingAny && stalled.length === 0 && !anyError,
+    loadMore,
+    '600px',
+    `${kind}|${rawMovies.length}|${rawSeries.length}|${group}|${brandInfo?.titles?.length ?? 0}`
+  );
 
   const groups = brandInfo?.groups ?? [];
   return (
@@ -155,31 +144,41 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
       {groups.length > 0 && (
         <ChipBar items={[['', 'All groups'], ...groups.map((g) => [g.id, g.name] as const)]} active={group} onSelect={setGroup} />
       )}
-      {loading && <div className="muted">Loading…</div>}
-      {!loading && loadError && (
+      {brandsError && brands.length === 0 && (
         <div className="empty-state">
           <p>Could not load this brand.</p>
           <button data-nav className="chipbtn" onClick={() => setReload((n) => n + 1)}>Retry</button>
         </div>
       )}
-      {!loading && !loadError && visible.length === 0 && (
-        <div className="empty-state"><p>{baseTitles.length > 0 ? 'No titles match this filter.' : 'Nothing in this brand right now.'}</p></div>
+      {!(brandsError && brands.length === 0) && loadingAny && visible.length === 0 && (
+        <div className="muted">Loading…</div>
+      )}
+      {!(brandsError && brands.length === 0) && anyError && visible.length === 0 && (
+        <div className="empty-state">
+          <p>Could not load this brand.</p>
+          <button data-nav className="chipbtn" onClick={retryStalled}>Retry</button>
+        </div>
+      )}
+      {!(brandsError && brands.length === 0) && !anyError && !loadingAny && visible.length === 0 && baseTitles.length > 0 && (
+        <div className="empty-state">
+          <p>{stalled.length > 0 ? 'No titles match this filter yet — more titles may exist.' : 'No titles match this filter.'}</p>
+          {stalled.length > 0 && (
+            <button data-nav className="chipbtn" onClick={retryStalled}>Load more</button>
+          )}
+        </div>
+      )}
+      {!(brandsError && brands.length === 0) && !anyError && !loadingAny && visible.length === 0 && baseTitles.length === 0 && !canLoadMore && (
+        <div className="empty-state"><p>Nothing in this brand right now.</p></div>
       )}
       {visible.length > 0 && (
         <div className="poster-grid">
           {visible.map((t) => <PosterCard key={`${t.type}:${t.id}`} t={t} />)}
         </div>
       )}
-      {!loading && !loadError && canLoadMore && (
+      {!(brandsError && brands.length === 0) && canLoadMore && (
         <div ref={sentinelRef} className="loadmore">
-          {loadingMore ? <span className="muted small">Loading more…</span> : moreError ? (
-            <button
-              data-nav
-              className="chipbtn"
-              onClick={() => { setMoreError(false); loadMore(); }}
-            >
-              Could not load more — retry
-            </button>
+          {loadingAny ? <span className="muted small">Loading more…</span> : stalled.length > 0 ? (
+            <button data-nav className="chipbtn" onClick={retryStalled}>Could not load more — retry</button>
           ) : (
             <button data-nav className="chipbtn" onClick={loadMore}>Load more</button>
           )}

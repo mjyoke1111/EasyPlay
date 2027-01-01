@@ -30,6 +30,7 @@ export function ListGrid(): JSX.Element {
   const [skip, setSkip] = useState(() => initialCached?.length ?? 0);
   const [loading, setLoading] = useState(() => !(initialCached?.length));
   const [done, setDone] = useState(false);
+  const [stalled, setStalled] = useState(false);
   const [sortBy, setSortBy] = useState<SortKey>('default');
   const [filterText, setFilterText] = useState('');
   const [personPhoto, setPersonPhoto] = useState(() => (isPerson && personName ? peekPersonPhoto(personName) : ''));
@@ -123,6 +124,7 @@ export function ListGrid(): JSX.Element {
     const gen = genRef.current;
     const reqScope = scopeKey;
     setLoading(true);
+    setStalled(false);
     void loadCatalogPage<CatalogTitle>({
       cursor: from,
       existing: curItems,
@@ -178,11 +180,13 @@ export function ListGrid(): JSX.Element {
           if (res.done) setDone(true);
         }
         if (res.done) setDone(true);
+        else if (res.stoppedEarly) setStalled(true);
       })
       .catch((err) => {
         if (gen !== genRef.current) return;
         toast((err as Error).message, 'error');
-        /* keep done=false so the sentinel offers a retry instead of stopping at the error */
+        // No auto retry loop: show an explicit retry button instead.
+        setStalled(true);
       })
       .finally(() => { if (gen === genRef.current) setLoading(false); });
   }, [type, extra, scopeKey, kidsOnly, isPerson, label]);
@@ -196,11 +200,13 @@ export function ListGrid(): JSX.Element {
       setSkip(cached.length);
       setLoading(false);
       setDone(false);
+      setStalled(false);
     } else {
       setItems([]);
       setLoadedScope('');
       setSkip(0);
       setDone(false);
+      setStalled(false);
     }
     setSortBy('default');
     setFilterText('');
@@ -224,6 +230,13 @@ export function ListGrid(): JSX.Element {
     if (loading || done || isPendingScope || scopedItems.length === 0) return;
     fetchPage(skip, scopedItems);
   }, [loading, done, isPendingScope, scopedItems, skip, fetchPage]);
+
+  const retryLoad = useCallback((): void => {
+    if (loading) return;
+    setStalled(false);
+    if (scopedItems.length === 0) fetchPage(0, []);
+    else fetchPage(skip, scopedItems);
+  }, [loading, scopedItems, skip, fetchPage]);
 
   const hasItems = scopedItems.length > 0;
   useEffect(() => {
@@ -253,7 +266,7 @@ export function ListGrid(): JSX.Element {
     };
   }, [hasItems, type, extra]);
 
-  useInfiniteSentinel(sentinel, !done && !loading && !isPendingScope && scopedItems.length > 0, loadMore, '600px', scopedItems.length);
+  useInfiniteSentinel(sentinel, !done && !loading && !stalled && !isPendingScope && scopedItems.length > 0, loadMore, '600px', `${scopedItems.length}:${skip}:${done}`);
 
   const switchPersonType = (nextType: 'movie' | 'series'): void => {
     if (type === nextType) return;
@@ -304,7 +317,13 @@ export function ListGrid(): JSX.Element {
       )}
       {!done && (
         <div ref={sentinel} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
-          {loading && scopedItems.length > 0 ? 'Loading more…' : ''}
+          {loading && scopedItems.length > 0 ? 'Loading more…' : stalled ? (
+            <button type="button" data-nav className="chipbtn" onClick={retryLoad}>
+              {scopedItems.length > 0 ? 'Could not load more — retry' : 'Could not load — retry'}
+            </button>
+          ) : (!loading && scopedItems.length > 0 && (kidsOnly || !!deferredFilter || deferredSort !== 'default') ? (
+            <button type="button" data-nav className="chipbtn" onClick={loadMore}>Load more</button>
+          ) : null)}
         </div>
       )}
       {!displayedItems.length && !loading && !isPendingScope && (

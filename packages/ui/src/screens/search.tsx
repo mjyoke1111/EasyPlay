@@ -3,7 +3,7 @@ import { api, desktopBridge, isDesktop, peekCache, serverBase, type LocalMediaIt
 import { toast, navigate, openPlayer } from '../store';
 import { PosterCard } from './catalog-cards';
 import { SiteCard, LanguageCard, hostOfSite, type SiteItem } from '../components/SiteCard';
-import { BackHeader, ChipBar, channelToPlayerReq, lsJson, lsSet, lsSetJson, openSite } from './shared';
+import { BackHeader, ChipBar, channelToPlayerReq, lsJson, lsSet, lsSetJson, openSite, useInfiniteSentinel } from './shared';
 import { t, tt } from '../i18n';
 import { IconSearch, IconMic } from '../icons';
 import {
@@ -46,8 +46,11 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   const [localPool, setLocalPool] = useState<LocalMediaItem[]>([]);
   const [playingCloudId, setPlayingCloudId] = useState('');
   const [busy, setBusy] = useState(false);
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [tab, setTab] = useState<TabKey>('all');
+  const [reveal, setReveal] = useState<Record<string, number>>({ movies: 24, series: 24, channels: 24, sites: 24 });
+  const titlesEndRef = useRef<HTMLDivElement | null>(null);
+  const channelsEndRef = useRef<HTMLDivElement | null>(null);
+  const sitesEndRef = useRef<HTMLDivElement | null>(null);
   const [recents, setRecents] = useState<string[]>(loadRecents);
   const reqIdRef = useRef(0);
   const desktop = useMemo(() => (isDesktop() ? desktopBridge() : null), []);
@@ -131,7 +134,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   const run = useCallback((text: string): void => {
     const term = text.trim();
     const myReq = ++reqIdRef.current;
-    setExpanded({});
+    setReveal({ movies: 24, series: 24, channels: 24, sites: 24 });
     if (term.length < 2) {
       setTitles([]);
       setChannels([]);
@@ -269,6 +272,37 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   }, [tab, cloudMatches.length, localMatches.length]);
   const nothing = !busy && q.trim().length >= 2 && !hasResults && !matchedLangs.length && !continueMatches.length;
 
+  // Finite result lists reveal progressively as they are scrolled (sentinel
+  // plus a focusable "Show more" button fallback for TV / old WebViews).
+  const activeListLength = (key: 'movies' | 'series'): number => (key === 'movies' ? movies.length : series.length);
+  const activeTitlesKey: 'movies' | 'series' | null =
+    tab === 'series' ? 'series' : tab === 'movies' ? 'movies' : movies.length > 0 ? 'movies' : series.length > 0 ? 'series' : null;
+  useInfiniteSentinel(
+    titlesEndRef,
+    activeTitlesKey !== null && (reveal[activeTitlesKey] ?? 24) < activeListLength(activeTitlesKey),
+    () => {
+      const k = activeTitlesKey;
+      if (!k) return;
+      setReveal((prev) => ({ ...prev, [k]: Math.min(activeListLength(k), (prev[k] ?? 24) + 24) }));
+    },
+    '400px',
+    `${tab}|${movies.length}|${series.length}|${reveal.movies}|${reveal.series}`
+  );
+  useInfiniteSentinel(
+    channelsEndRef,
+    (tab === 'all' || tab === 'channels') && (reveal.channels ?? 24) < channels.length,
+    () => setReveal((prev) => ({ ...prev, channels: Math.min(channels.length, (prev.channels ?? 24) + 24) })),
+    '400px',
+    `${tab}|${channels.length}|${reveal.channels}`
+  );
+  useInfiniteSentinel(
+    sitesEndRef,
+    (tab === 'all' || tab === 'sites') && (reveal.sites ?? 24) < sites.length,
+    () => setReveal((prev) => ({ ...prev, sites: Math.min(sites.length, (prev.sites ?? 24) + 24) })),
+    '400px',
+    `${tab}|${sites.length}|${reveal.sites}`
+  );
+
   return (
     <div className="screen">
       <BackHeader title={t('common.search')} />
@@ -390,12 +424,12 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
           <div key={key}>
             <div className="row-title"><h2>{heading}</h2><span className="muted">{list.length}</span></div>
             <div className="poster-grid">
-              {(expanded[key] ? list : list.slice(0, 24)).map((item) => <PosterCard key={item.id + item.type} t={item} />)}
+              {list.slice(0, reveal[key] ?? 24).map((item) => <PosterCard key={item.id + item.type} t={item} />)}
             </div>
-            {!expanded[key] && list.length > 24 && (
-              <div className="loadmore">
-                <button data-nav className="chipbtn" onClick={() => setExpanded((prev) => ({ ...prev, [key]: true }))}>
-                  Show all {list.length} ›
+            {(reveal[key] ?? 24) < list.length && (
+              <div className="loadmore" ref={key === (tab === 'series' ? 'series' : 'movies') ? titlesEndRef : undefined}>
+                <button data-nav className="chipbtn" onClick={() => setReveal((prev) => ({ ...prev, [key]: (prev[key] ?? 24) + 24 }))}>
+                  Show more ({(list.length - (reveal[key] ?? 24))} left)
                 </button>
               </div>
             )}
@@ -460,7 +494,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
         <>
           <div className="row-title"><h2>{t('search.channels')}</h2><span className="muted">{channels.length}</span></div>
           <div className="grid tight">
-            {(expanded.channels ? channels : channels.slice(0, 24)).map((c) => (
+            {channels.slice(0, reveal.channels ?? 24).map((c) => (
               <button key={c.id} className="card channel" data-nav onClick={() => void playChannel(c)}>
                 {c.logo && <img src={c.logo} alt="" loading="lazy" onError={(e) => (e.currentTarget.style.display = 'none')} />}
                 <div className="card-title">{c.name}</div>
@@ -468,10 +502,10 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
               </button>
             ))}
           </div>
-          {!expanded.channels && channels.length > 24 && (
-            <div className="loadmore">
-              <button data-nav className="chipbtn" onClick={() => setExpanded((prev) => ({ ...prev, channels: true }))}>
-                Show all {channels.length} channels ›
+          {(reveal.channels ?? 24) < channels.length && (
+            <div className="loadmore" ref={channelsEndRef}>
+              <button data-nav className="chipbtn" onClick={() => setReveal((prev) => ({ ...prev, channels: (prev.channels ?? 24) + 24 }))}>
+                Show more ({(channels.length - (reveal.channels ?? 24))} left)
               </button>
             </div>
           )}
@@ -482,7 +516,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
         <>
           <div className="row-title"><h2>{t('search.sites')}</h2><span className="muted">{sites.length}</span></div>
           <div className="row">
-            {(expanded.sites ? sites : sites.slice(0, 24)).map((s) => (
+            {sites.slice(0, reveal.sites ?? 24).map((s) => (
               <SiteCard
                 key={s.url}
                 s={s}
@@ -491,10 +525,10 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
               />
             ))}
           </div>
-          {!expanded.sites && sites.length > 24 && (
-            <div className="loadmore">
-              <button data-nav className="chipbtn" onClick={() => setExpanded((prev) => ({ ...prev, sites: true }))}>
-                Show all {sites.length} sites ›
+          {(reveal.sites ?? 24) < sites.length && (
+            <div className="loadmore" ref={sitesEndRef}>
+              <button data-nav className="chipbtn" onClick={() => setReveal((prev) => ({ ...prev, sites: (prev.sites ?? 24) + 24 }))}>
+                Show more ({(sites.length - (reveal.sites ?? 24))} left)
               </button>
             </div>
           )}

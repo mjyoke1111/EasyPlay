@@ -9,7 +9,14 @@ export interface CatalogPage<T> {
   items: T[];
   cursor: number;
   loadedPages: number;
+  /** The source reported its end (empty page, or it ignored the cursor). */
   done: boolean;
+  /**
+   * We stopped before `want` was reached because the per-pass empty-page budget
+   * ran out while the source still returned data. More may exist: show a manual
+   * "Load more" instead of auto-retrying forever.
+   */
+  stoppedEarly: boolean;
 }
 
 export interface CatalogPageOptions<T> {
@@ -21,44 +28,46 @@ export interface CatalogPageOptions<T> {
   want?: number;
   /** Upper bound for consecutive pages that yield no new accepted items. */
   maxEmptyPages?: number;
-  maxCursor?: number;
+  /** Hard safety bound on requests in ONE pass (not a source cap). */
+  maxPages?: number;
   isCancelled?: () => boolean;
 }
 
-export const CATALOG_MAX_EMPTY_PAGES = 24;
-export const CATALOG_MAX_CURSOR = 10000;
+export const CATALOG_MAX_EMPTY_PAGES = 8;
+export const CATALOG_MAX_PAGES_PER_PASS = 12;
 
 /**
- * Fetch until `want` new accepted items are found, the source ends, or
- * maxEmptyPages consecutive pages add nothing (sparse filtered rows).
+ * Fetch until `want` new accepted items are found, the source ends, or the
+ * per-pass request/empty-page budget is exhausted.
  * Throws the fetch error without advancing the cursor so the UI can retry.
  */
 export async function loadCatalogPage<T>(opts: CatalogPageOptions<T>): Promise<CatalogPage<T>> {
   const want = Math.max(1, opts.want ?? 20);
   const maxEmpty = Math.max(1, opts.maxEmptyPages ?? CATALOG_MAX_EMPTY_PAGES);
-  const maxCursor = Math.max(1, opts.maxCursor ?? CATALOG_MAX_CURSOR);
+  const maxPages = Math.max(1, opts.maxPages ?? CATALOG_MAX_PAGES_PER_PASS);
   const seen = new Set<string>();
   for (const item of opts.existing) seen.add(opts.keyOf(item));
   const added: T[] = [];
   let cursor = Math.max(0, opts.cursor);
   let pages = 0;
   let emptyPages = 0;
-  let done = cursor >= maxCursor;
+  let done = false;
+  let stoppedEarly = false;
   let lastSignature = '';
 
-  while (!done && emptyPages < maxEmpty) {
-    if (opts.isCancelled?.()) return { items: [], cursor: opts.cursor, loadedPages: pages, done: false };
+  while (!done) {
+    if (opts.isCancelled?.()) return { items: [], cursor: opts.cursor, loadedPages: pages, done: false, stoppedEarly: false };
+    if (pages >= maxPages) { stoppedEarly = added.length < want; break; }
     const before = cursor;
     const raw = await opts.fetchPage(before);
-    if (opts.isCancelled?.()) return { items: [], cursor: opts.cursor, loadedPages: pages, done: false };
+    if (opts.isCancelled?.()) return { items: [], cursor: opts.cursor, loadedPages: pages, done: false, stoppedEarly: false };
     pages += 1;
     if (!Array.isArray(raw) || raw.length === 0) {
       done = true;
       break;
     }
-    // A source that ignores the skip cursor returns the same page again. Track
-    // it so we stop once (instead of looping maxEmptyPages times) and surface
-    // the end rather than pretending more data exists.
+    // A source that ignores the skip cursor returns the same page again. Stop
+    // on the first exact repeat instead of re-fetching it for the whole budget.
     const signature = raw.map((it) => opts.keyOf(it)).join('\u0001');
     const repeated = signature.length > 0 && signature === lastSignature;
     lastSignature = signature;
@@ -74,11 +83,11 @@ export async function loadCatalogPage<T>(opts: CatalogPageOptions<T>): Promise<C
     }
     if (fresh === 0) emptyPages += 1;
     else emptyPages = 0;
-    if (repeated && fresh === 0) { done = true; break; }
+    if (repeated) { done = true; break; }
     if (added.length >= want) break;
-    if (cursor >= maxCursor) { done = true; break; }
+    if (emptyPages >= maxEmpty) { stoppedEarly = true; break; }
   }
-  return { items: added, cursor, loadedPages: pages, done };
+  return { items: added, cursor, loadedPages: pages, done, stoppedEarly };
 }
 
 /** Merge pages while preserving order and dropping duplicate keys. */

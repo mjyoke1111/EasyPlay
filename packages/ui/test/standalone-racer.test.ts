@@ -346,13 +346,13 @@ test('standalone race prioritizes 4K-first sites/addons over fast 1080p and sett
     assert.equal(resSlowHd.winner?.qualityHeight, 1080, 'slow 1080p site must beat a fast 480p addon');
     assert.equal(resSlowHd.winner?.via, 'http');
 
-    // 5. Failing has4k: true peer allows 1080p to settle immediately upon failure (<400ms)
+    // 5. A failed declared UHD peer releases the fallback immediately.
     const tFail = Date.now();
     const res4kFail = (await handleRaceRoutes('/api/site/race', 'POST', {
       cacheKey: 'sa-fail-4k-fallback',
       forceFresh: true,
       sites: [
-        { url: 'https://a-fail-4k.example/fail-4k.example/e', host: 'a-fail-4k.example', has4k: true },
+        { url: 'https://a-fail-4k.example/fail-4k.example/e', host: 'a-fail-4k.example', maxHeight: 2160 },
         { url: 'https://z-fast-1080.example/fast-1080.example/e', host: 'z-fast-1080.example' }
       ]
     })) as { ok: boolean; winner?: { host: string; qualityHeight: number } };
@@ -520,7 +520,7 @@ test('firstMirrorText launches backup mirrors immediately when primary fails nul
     return new Response('mirror-2-ok', { status: 200 });
   }) as typeof fetch;
   try {
-    const res = await firstMirrorText(['https://m1.example/x.json', 'https://m2.example/x.json'], { skipSwr: true, timeoutMs: 2000 });
+    const res = await firstMirrorText(['https://m1.example/x.json', 'https://m2.example/x.json'], { force: true, timeoutMs: 2000 });
     assert.equal(res, 'mirror-2-ok');
     assert.equal(starts.length, 2);
     assert.ok(starts[1].at < 250, `Expected backup mirror to launch immediately without 350ms stall, got ${starts[1].at}ms`);
@@ -1116,11 +1116,12 @@ test('wave2: sortStreamCandidatesBest ranks tier first and rankEntries ignores r
   const { isAutoplayReady, rankEntries } = await import('../src/screens/title-helpers');
   const { defaultAutoPlayProfile } = await import('@easyplay/core');
 
-  const profile = { ...defaultAutoPlayProfile(), enabled: true, maxResolution: 0, avoidDolbyVision: false, preferHdr: true };
+  const profile = { ...defaultAutoPlayProfile(), enabled: true, avoidDolbyVision: false, preferHdr: true };
+  const metrics = { bandwidth: 0, elapsedMs: 0, score: 0 };
   const picked = sortStreamCandidatesBest(
     [
-      { url: 'https://cdn/1080-hdr.m3u8', type: 'hls', host: 'a', siteUrl: 'a', pageUrl: 'a', qualityHeight: 1080, qualityLabel: '1080p', ttfbMs: 120, via: 'addon', meta: { hdr: 'HDR10', cached: true } },
-      { url: 'https://cdn/4k-sdr.m3u8', type: 'hls', host: 'b', siteUrl: 'b', pageUrl: 'b', qualityHeight: 2160, qualityLabel: '4K', ttfbMs: 900, via: 'http' }
+      { ...metrics, url: 'https://cdn/1080-hdr.m3u8', type: 'hls', host: 'a', siteUrl: 'a', pageUrl: 'a', qualityHeight: 1080, qualityLabel: '1080p', ttfbMs: 120, via: 'addon', meta: { hdr: 'HDR', cached: true } },
+      { ...metrics, url: 'https://cdn/4k-sdr.m3u8', type: 'hls', host: 'b', siteUrl: 'b', pageUrl: 'b', qualityHeight: 2160, qualityLabel: '4K', ttfbMs: 900, via: 'http' }
     ],
     profile
   );
@@ -1128,8 +1129,8 @@ test('wave2: sortStreamCandidatesBest ranks tier first and rankEntries ignores r
 
   const dvDemoted = sortStreamCandidatesBest(
     [
-      { url: 'https://cdn/4k-dv.m3u8', type: 'hls', host: 'a', siteUrl: 'a', pageUrl: 'a', qualityHeight: 2160, qualityLabel: '4K', ttfbMs: 100, via: 'addon', meta: { hdr: 'DV' } },
-      { url: 'https://cdn/4k-hdr10.m3u8', type: 'hls', host: 'b', siteUrl: 'b', pageUrl: 'b', qualityHeight: 2160, qualityLabel: '4K', ttfbMs: 500, via: 'addon', meta: { hdr: 'HDR10' } }
+      { ...metrics, url: 'https://cdn/4k-dv.m3u8', type: 'hls', host: 'a', siteUrl: 'a', pageUrl: 'a', qualityHeight: 2160, qualityLabel: '4K', ttfbMs: 100, via: 'addon', meta: { hdr: 'DV' } },
+      { ...metrics, url: 'https://cdn/4k-hdr10.m3u8', type: 'hls', host: 'b', siteUrl: 'b', pageUrl: 'b', qualityHeight: 2160, qualityLabel: '4K', ttfbMs: 500, via: 'addon', meta: { hdr: 'HDR' } }
     ],
     { ...profile, avoidDolbyVision: true }
   );
@@ -1137,8 +1138,8 @@ test('wave2: sortStreamCandidatesBest ranks tier first and rankEntries ignores r
 
   const capped = sortStreamCandidatesBest(
     [
-      { url: 'https://cdn/4k.m3u8', type: 'hls', host: 'a', siteUrl: 'a', pageUrl: 'a', qualityHeight: 2160, qualityLabel: '4K', ttfbMs: 600, via: 'addon' },
-      { url: 'https://cdn/1080.m3u8', type: 'hls', host: 'b', siteUrl: 'b', pageUrl: 'b', qualityHeight: 1080, qualityLabel: '1080p', ttfbMs: 100, via: 'addon' }
+      { ...metrics, url: 'https://cdn/4k.m3u8', type: 'hls', host: 'a', siteUrl: 'a', pageUrl: 'a', qualityHeight: 2160, qualityLabel: '4K', ttfbMs: 600, via: 'addon' },
+      { ...metrics, url: 'https://cdn/1080.m3u8', type: 'hls', host: 'b', siteUrl: 'b', pageUrl: 'b', qualityHeight: 1080, qualityLabel: '1080p', ttfbMs: 100, via: 'addon' }
     ],
     profile,
     1080
@@ -1161,7 +1162,7 @@ test('wave2: sortStreamCandidatesBest ranks tier first and rankEntries ignores r
 
   assert.equal(
     isAutoplayReady({
-      t: { id: 'tt1', type: 'movie', name: 'X', year: '', released: '', rating: '', poster: '', background: '', overview: '', runtime: '', genres: '', trailer: '', anime: false, episodes: [] },
+      t: { id: 'tt1', tmdb: '', type: 'movie', name: 'X', year: '', released: '', rating: '', poster: '', background: '', overview: '', runtime: '', genres: '', trailer: '', anime: false, episodes: [] },
       settingsLoaded: true,
       metaLoaded: false,
       resume: false,
@@ -1177,7 +1178,7 @@ test('wave2: sortStreamCandidatesBest ranks tier first and rankEntries ignores r
   );
 });
 
-test('standalone race re-races instead of returning cached 480p when a 1080p site is reachable', async () => {
+test('standalone upgrades cached 480p to delayed HD and declared UHD, with bounded fallback and caps', async () => {
   const g = globalThis as unknown as { fetch: typeof fetch; window?: unknown };
   const origFetch = g.fetch;
   const origWindow = g.window;
@@ -1204,44 +1205,64 @@ test('standalone race re-races instead of returning cached 480p when a 1080p sit
     if (url === 'https://cdn.cached-sd.example/480.m3u8') {
       return makeRes(200, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:1800.0,\nseg.ts\n#EXT-X-ENDLIST\n');
     }
-    if (url.includes('delay-hd.example/e')) {
+    if (url.includes('delay-hd.example/e') || url.includes('delay-uhd.example/e') || url.includes('hung-peer.example/e')) {
       return await new Promise<Response>((resolve) => {
-        const t = setTimeout(() => resolve(makeRes(200, '<html><video src="https://cdn.delay-hd.example/master.m3u8"></video></html>')), 600);
+        const h = url.includes('delay-hd') ? 1080 : 2160;
+        const delay = url.includes('hung-peer') ? 5000 : h === 1080 ? 600 : 900;
+        const t = setTimeout(() => resolve(makeRes(200, `<html><video src="https://cdn.delay.example/movie-${h}p.mp4"></video></html>`)), delay);
         (t as { unref?: () => void }).unref?.();
         timers.push(t);
         init?.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(makeRes(404, '')); }, { once: true });
       });
     }
-    if (url === 'https://cdn.delay-hd.example/master.m3u8') {
-      return makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080\n1080.m3u8\n');
-    }
-    if (url === 'https://cdn.delay-hd.example/1080.m3u8') {
-      return makeRes(200, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:1800.0,\nseg.ts\n#EXT-X-ENDLIST\n');
-    }
     return makeRes(404, '');
   }) as typeof fetch;
   try {
-    const first = (await handleRaceRoutes('/api/site/race', 'POST', {
-      cacheKey: 'sa-cached-sd-upgrade',
-      sites: [{ url: 'https://cached-sd.example/e', host: 'cached-sd.example' }]
-    })) as { ok: boolean; winner?: { host: string; qualityHeight: number } };
+    const sd = { url: 'https://cached-sd.example/e', host: 'cached-sd.example', maxHeight: 480 };
+    const hd = { url: 'https://delay-hd.example/e', host: 'delay-hd.example', maxHeight: 1080 };
+    const uhd = { url: 'https://delay-uhd.example/e', host: 'delay-uhd.example', maxHeight: 2100 };
+    const hung = { url: 'https://hung-peer.example/e', host: 'hung-peer.example', maxHeight: 2160 };
+    const race = (sites: typeof sd[], cacheKey = '', maxQuality = 0) => handleRaceRoutes('/api/site/race', 'POST', {
+      sites, cacheKey, maxQuality
+    }) as Promise<{ ok: boolean; raceId: string; elapsedMs: number; winner?: { host: string; qualityHeight: number; via: string } }>;
+    const warm = (sites: typeof sd[], cacheKey: string, maxQuality = 0) => handleRaceRoutes('/api/site/race/warm', 'POST', {
+      sites, cacheKey, maxQuality
+    }) as Promise<{ cached: boolean; raceId?: string }>;
+    const key = 'sa-cached-sd-upgrade';
+    const first = await race([sd], key);
     assert.equal(first.ok, true);
     assert.equal(first.winner?.qualityHeight, 480);
+    assert.equal((await warm([sd, uhd], key, 480)).cached, true);
+    assert.equal((await warm([sd, { ...hd, maxHeight: 480 }], key)).cached, true);
 
     const t2 = Date.now();
-    const second = (await handleRaceRoutes('/api/site/race', 'POST', {
-      cacheKey: 'sa-cached-sd-upgrade',
-      sites: [
-        { url: 'https://cached-sd.example/e', host: 'cached-sd.example' },
-        { url: 'https://delay-hd.example/e', host: 'delay-hd.example' }
-      ]
-    })) as { ok: boolean; winner?: { host: string; qualityHeight: number } };
+    const warming = await warm([sd, hd], key);
+    assert.equal(warming.cached, false);
+    const second = await race([sd, hd], key);
     const elapsed = Date.now() - t2;
+    assert.equal(second.raceId, warming.raceId);
     assert.equal(second.ok, true);
-    assert.notEqual(second.winner?.via, undefined);
+    assert.equal(second.winner?.via, 'http');
     assert.equal(second.winner?.qualityHeight, 1080, 'cached 480p must not short-circuit a reachable 1080p site');
     assert.equal(second.winner?.host, 'delay-hd.example');
     assert.ok(elapsed >= 450, `must wait for the delayed 1080p site, took ${elapsed}ms`);
+    assert.equal((await warm([hd, uhd], key, 1080)).cached, true);
+    assert.equal((await warm([hd, uhd], key)).cached, false);
+    const best = await race([hd, uhd], key);
+    assert.equal(best.winner?.qualityHeight, 2160);
+    assert.equal(best.winner?.host, uhd.host);
+    const sdKey = 'sa-cached-sd-to-uhd';
+    assert.equal((await race([sd], sdKey)).winner?.qualityHeight, 480);
+    const freshUhd = { url: 'https://fresh-delay-uhd.example/e', host: 'fresh-delay-uhd.example', maxHeight: 2160 };
+    assert.equal((await race([sd, freshUhd], sdKey)).winner?.qualityHeight, 2160);
+
+    for (const fallback of [await race([sd, hung], '', 480), await race([sd, { ...hung, maxHeight: 480 }])]) {
+      assert.equal(fallback.winner?.qualityHeight, 480);
+      assert.ok(fallback.elapsedMs < 500, `unnecessary SD wait: ${fallback.elapsedMs}ms`);
+    }
+    const bounded = await race([sd, hung]);
+    assert.equal(bounded.winner?.qualityHeight, 480);
+    assert.ok(bounded.elapsedMs >= 1000 && bounded.elapsedMs < 2900, `expected bounded UHD grace: ${bounded.elapsedMs}ms`);
   } finally {
     for (const t of timers) clearTimeout(t);
     g.fetch = origFetch;

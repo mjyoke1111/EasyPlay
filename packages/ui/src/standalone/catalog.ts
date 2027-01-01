@@ -195,20 +195,28 @@ async function saAnimePaged(catalog: string, skip: number, fromYear = 0, maxYear
   }
   const state = entry;
   const want = skip + 50;
+  // Safety budget for ONE call (see server animePaged): sparse filtered windows
+  // advance within the pass; state persists so the next call resumes the cursor.
+  const MAX_WINDOWS_PER_PASS = 40;
   const pump = async (): Promise<void> => {
     let pages = 0;
-    while (state.items.length < want && !state.exhausted && pages < 4) {
+    let lastSignature = '';
+    while (state.items.length < want && !state.exhausted && pages < MAX_WINDOWS_PER_PASS) {
       const windowStart = state.rawOffset;
       const text = await fetchExternalText(
         `${KITSU}/catalog/anime/${catalog}${windowStart ? (catalog.includes('/') ? '&skip=' : '/skip=') + windowStart : ''}.json`,
         { ttlMs: 1800_000 }
       );
-      state.rawOffset += 20;
+      if (!text) break; // transient failure: keep the cursor so the next call retries
       pages += 1;
-      if (!text) { state.exhausted = true; break; }
       let metas: Array<Record<string, unknown>> = [];
-      try { metas = (JSON.parse(text).metas ?? []) as Array<Record<string, unknown>>; } catch { metas = []; }
+      try { metas = (JSON.parse(text).metas ?? []) as Array<Record<string, unknown>>; } catch { break; }
+      if (metas.length === 0) { state.exhausted = true; break; }
       if (metas.length < 20) state.exhausted = true;
+      const signature = metas.map((o) => String(o.imdb_id ?? o.id ?? '')).join('\u0001');
+      state.rawOffset += metas.length;
+      if (signature === lastSignature) { state.exhausted = true; break; }
+      lastSignature = signature;
       for (const o of metas) {
         const imdb = String(o.imdb_id ?? '');
         if (!imdb.startsWith('tt')) continue;
@@ -221,7 +229,6 @@ async function saAnimePaged(catalog: string, skip: number, fromYear = 0, maxYear
         state.seen.add(imdb);
         state.items.push(t);
       }
-      if (state.rawOffset > 4000) state.exhausted = true;
     }
     state.at = Date.now();
   };
@@ -864,16 +871,21 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
   if (rest.startsWith('brand=')) {
     // Brand feeds are fixed 100-title windows served from BRAND_BASE_MIRRORS.
     // BYO builds ship zero external feed URLs, so this returns nothing there.
+    // Any skip is supported: derive the window and slice inside it; no cap.
     if (IS_BYO_SOURCES) return [];
     const brandPath = rest.slice(6);
-    if (!brandPath || skip % 100 !== 0 || skip >= 1000) return [];
+    if (!brandPath) return [];
     const pageNum = Math.floor(skip / 100) + 1;
+    const within = skip % 100;
     const text = await firstMirrorText(BRAND_BASE_MIRRORS.map((base) => `${base}${brandPath}-${pageNum}.json`), { ttlMs: 1800_000 });
     if (!text) return [];
     try {
       const parsed = JSON.parse(text) as unknown[] | { titles?: unknown[] };
       const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed.titles) ? parsed.titles : [];
-      return arr.map((x) => parseBrandTitle(x as Record<string, unknown>)).filter((t): t is CatalogTitle => t !== null);
+      return arr
+        .map((x) => parseBrandTitle(x as Record<string, unknown>))
+        .filter((t): t is CatalogTitle => t !== null)
+        .slice(within, within + 100);
     } catch {
       return [];
     }

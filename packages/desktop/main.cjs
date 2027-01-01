@@ -371,12 +371,12 @@ function registerIpc() {
   handleMain('easyplay:race-warm', async (_e, payload) => {
     const racer = handle?.ctx?.racer;
     if (!racer) return { started: false, cached: false };
-    const cacheKey = String(payload?.cacheKey ?? '');
-    const maxQuality = Number(payload?.maxQuality ?? handle?.ctx?.settings?.get()?.maxQuality ?? 0) || 0;
-    if (cacheKey) {
-      const hit = await racer.checkCache(cacheKey, maxQuality, Date.now()).catch(() => null);
-      if (hit) { racer.putCache(cacheKey, hit.winner, hit.backups); return { started: false, cached: true }; }
-    }
+    // Ask the server StreamRacer whether the cached winner is still the right
+    // answer for these sites (it knows declared 4K / higher-tier potential).
+    // Desktop races through its own browser session, so the racer must not
+    // launch anything here.
+    const decision = racer.peekWarm(payload && typeof payload === 'object' ? payload : {});
+    if (decision.hasCached && decision.cached) return { started: false, cached: true };
     const active = siteBrowser.getActiveRace();
     if (active && !active.aborted) return { started: false, cached: false };
     const prevWarm = siteBrowser.getWarmRaceHandle();

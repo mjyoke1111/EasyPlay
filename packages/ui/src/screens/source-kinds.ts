@@ -112,3 +112,40 @@ export function nextShowLimit(total: number, current: number): number {
   if (current >= total) return total;
   return Math.min(total, Math.max(SITES_SHOWN, current + SITES_SHOWN));
 }
+
+export interface ChainSite {
+  url: string;
+  host: string;
+  search?: boolean;
+  query?: string;
+}
+
+export interface ManualChainInput {
+  /** `search` marks a search-only provider (it has no deep link). */
+  chosen: { url: string; host: string; search?: boolean };
+  direct: readonly { url: string; host: string }[];
+  searchOnly?: readonly { url: string; host: string; name: string }[];
+  titleName: string;
+}
+
+/**
+ * Chain order for a manual provider tap: the tapped direct link is FIRST, then
+ * the remaining ranked direct links in their existing order, then the
+ * search-only sites. A tap can therefore never be displaced by re-ordering or
+ * by filtering the chip (the chain is built from the identity, not an index).
+ */
+export function manualChainOrder(input: ManualChainInput): ChainSite[] {
+  const chosen = input.chosen;
+  if (!chosen || !chosen.url) return [];
+  const seen = new Set<string>();
+  const out: ChainSite[] = [];
+  const push = (site: ChainSite): void => {
+    if (!site.url || seen.has(site.url)) return;
+    seen.add(site.url);
+    out.push(site);
+  };
+  push({ url: chosen.url, host: chosen.host, ...(chosen.search ? { search: true, query: input.titleName } : {}) });
+  for (const d of input.direct) push({ url: d.url, host: d.host });
+  for (const s of input.searchOnly ?? []) push({ url: s.url, host: s.name, search: true, query: input.titleName });
+  return out;
+}

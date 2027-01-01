@@ -504,6 +504,17 @@ test('standalone catalogCast enriches missing portraits cleanly and fast catalog
           { id: 'tt0000002', name: 'Brand Two', type: 'movie', year: '2002' }
         ]), { status: 200 });
       }
+      if (decoded.includes('/brands/disney/movie-2.json')) {
+        return new Response(JSON.stringify([
+          { id: 'tt0000101', name: 'Brand 101', type: 'movie', year: '2003' },
+          { id: 'tt0000102', name: 'Brand 102', type: 'movie', year: '2004' }
+        ]), { status: 200 });
+      }
+      if (decoded.includes('/brands/disney/movie-12.json')) {
+        return new Response(JSON.stringify([
+          { id: 'tt0001101', name: 'Brand 1101', type: 'movie', year: '2005' }
+        ]), { status: 200 });
+      }
       if (decoded.includes('v3-cinemeta.strem.io/catalog/movie/imdbRating.json')) {
         return new Response(JSON.stringify({
           metas: [
@@ -536,16 +547,21 @@ test('standalone catalogCast enriches missing portraits cleanly and fast catalog
     const classics = await handleCatalogRoutes('/api/catalog/movie/list', 'GET', new URLSearchParams('extra=classics'), {}, stubDeps) as Array<{ id: string }>;
     assert.ok(classics.some((t) => t.id === 'tt0068646'), 'classics catalog should include pre-2005 classic titles');
 
-    // Brand feed windows: brand=<id>/<kind> with skip%100 -> page N.
+    // Brand feed windows: brand=<id>/<kind> with skip/100 -> page N, sliced inside the window.
     const brandRes = await handleCatalogRoutes('/api/catalog/movie/list', 'GET', new URLSearchParams('extra=brand=disney/movie'), {}, stubDeps) as Array<{ id: string }>;
     assert.equal(brandRes.length, 2);
     assert.equal(brandRes[0]?.id, 'tt0000001');
 
-    const brandPage2 = await handleCatalogRoutes('/api/catalog/movie/list', 'GET', new URLSearchParams('extra=brand=disney/movie&skip=100'), {}, stubDeps) as Array<{ id: string }>;
-    assert.equal(brandPage2.length, 0, 'page 2 uses a different window and is empty here');
-
     const brandUnaligned = await handleCatalogRoutes('/api/catalog/movie/list', 'GET', new URLSearchParams('extra=brand=disney/movie&skip=50'), {}, stubDeps) as Array<{ id: string }>;
-    assert.equal(brandUnaligned.length, 0, 'unaligned skip returns nothing instead of repeating page 1');
+    assert.equal(brandUnaligned.length, 0, 'unaligned skip inside a short first window is empty, not a repeat');
+
+    const brandPage2 = await handleCatalogRoutes('/api/catalog/movie/list', 'GET', new URLSearchParams('extra=brand=disney/movie&skip=100'), {}, stubDeps) as Array<{ id: string }>;
+    assert.deepEqual(brandPage2.map((t) => t.id), ['tt0000101', 'tt0000102'], 'page 2 comes from window 2');
+
+    const brandPage3 = await handleCatalogRoutes('/api/catalog/movie/list', 'GET', new URLSearchParams('extra=brand=disney/movie&skip=200'), {}, stubDeps) as Array<{ id: string }>;
+    assert.equal(brandPage3.length, 0, 'past the last window the list ends');
+    const brandPastCap = await handleCatalogRoutes('/api/catalog/movie/list', 'GET', new URLSearchParams('extra=brand=disney/movie&skip=1100'), {}, stubDeps) as Array<{ id: string }>;
+    assert.deepEqual(brandPastCap.map((t) => t.id), ['tt0001101'], 'past the old 1000-row cap, window 12 is still served');
   } finally {
     if (prevFetchDesc) Object.defineProperty(globalThis, 'fetch', prevFetchDesc);
     else delete (globalThis as Record<string, unknown>).fetch;

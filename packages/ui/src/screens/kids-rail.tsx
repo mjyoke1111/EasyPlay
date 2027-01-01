@@ -1,9 +1,9 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useRef } from 'react';
 import { api } from '../api';
 import { isKidSafeTitle, type CatalogTitle } from '@easyplay/core';
 import { ScrollRow } from '../components/ScrollRow';
 import { PosterCard } from './catalog-cards';
-import { loadCatalogPage, mergeCatalogItems } from './catalog-paging';
+import { useCatalogFeed } from './catalog-feed';
 import { useInfiniteSentinel } from './shared';
 
 /**
@@ -29,62 +29,21 @@ export const KidsRail = memo(function KidsRail({
   allowAnimation?: boolean;
   id?: string;
 }): JSX.Element | null {
-  const [items, setItems] = useState<CatalogTitle[] | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [done, setDone] = useState(false);
-  const cursorRef = useRef(0);
-  const genRef = useRef(0);
-  const loadingRef = useRef(false);
+  const feed = useCatalogFeed<CatalogTitle>({
+    scope: `${type}|${extra}|${allowAnimation ? 1 : 0}`,
+    autoStart: true,
+    want: 20,
+    keyOf: (x) => `${x.type}:${x.id}`,
+    accept: (entry) => isKidSafeTitle(entry, allowAnimation),
+    fetchPage: (from) => api.catalog.list(type, extra, from, { compact: true })
+  });
+  const { items, loading, done, stalled, loadMore } = feed;
   const endRef = useRef<HTMLDivElement | null>(null);
-  const itemsRef = useRef<CatalogTitle[]>([]);
-  itemsRef.current = items ?? [];
+  useInfiniteSentinel(endRef, !done && !stalled && !loading, loadMore, '600px', items.length);
 
-  const loadMore = useCallback(() => {
-    if (loadingRef.current) return;
-    const gen = genRef.current;
-    loadingRef.current = true;
-    setLoading(true);
-    void loadCatalogPage<CatalogTitle>({
-      cursor: cursorRef.current,
-      existing: itemsRef.current,
-      keyOf: (x) => `${x.type}:${x.id}`,
-      want: 20,
-      accept: (entry) => isKidSafeTitle(entry, allowAnimation),
-      fetchPage: (from) => api.catalog.list(type, extra, from, { compact: true }),
-      isCancelled: () => gen !== genRef.current
-    })
-      .then((res) => {
-        if (gen !== genRef.current) return;
-        cursorRef.current = res.cursor;
-        if (res.items.length) setItems((prev) => mergeCatalogItems(prev ?? [], res.items, (x) => `${x.type}:${x.id}`));
-        else if (itemsRef.current.length === 0) setItems([]);
-        if (res.done || res.cursor === 0) setDone(true);
-      })
-      .catch(() => {
-        if (gen === genRef.current && itemsRef.current.length === 0) setItems([]);
-      })
-      .finally(() => {
-        if (gen === genRef.current) {
-          loadingRef.current = false;
-          setLoading(false);
-        }
-      });
-  }, [type, extra, allowAnimation]);
-
-  useEffect(() => {
-    genRef.current += 1;
-    cursorRef.current = 0;
-    loadingRef.current = false;
-    setItems(null);
-    setDone(false);
-    setLoading(false);
-    loadMore();
-    return () => { genRef.current += 1; };
-  }, [loadMore]);
-
-  useInfiniteSentinel(endRef, !done && items !== null, loadMore, '600px', items?.length ?? 0);
-
-  if (items && items.length === 0) return null;
+  // Keep the rail mounted while loading or after an error so a user can retry;
+  // only collapse it once the source actually ends with no eligible title.
+  if (done && items.length === 0) return null;
 
   return (
     <section className="rail-section kids-rail" id={id}>
@@ -95,12 +54,18 @@ export const KidsRail = memo(function KidsRail({
         </div>
       )}
       <ScrollRow className="poster-rail kids-poster-rail">
-        {items === null && Array.from({ length: 6 }, (_, i) => <div key={i} className="skel skel-poster" />)}
-        {items !== null && items.map((entry, idx) => (
+        {!items.length && loading && Array.from({ length: 6 }, (_, i) => <div key={i} className="skel skel-poster" />)}
+        {items.map((entry, idx) => (
           <PosterCard key={`${entry.type}:${entry.id}`} t={entry} rail eager={idx < 4} />
         ))}
-        {items !== null && loading && Array.from({ length: 3 }, (_, i) => <div key={`sk-${i}`} className="skel skel-poster" />)}
-        {items !== null && !done && <div ref={endRef} style={{ minWidth: 8 }} />}
+        {stalled && (
+          <div ref={endRef}>
+            <button type="button" data-nav className="chipbtn rail-retry" onClick={loadMore}>
+              {items.length ? 'Could not load more — retry' : 'Could not load this row — retry'}
+            </button>
+          </div>
+        )}
+        {!done && !stalled && !loading && items.length > 0 && <div ref={endRef} style={{ minWidth: 8 }} />}
       </ScrollRow>
     </section>
   );
