@@ -3,7 +3,10 @@ import { api, isStandaloneMode, type WarpStatus } from '../api';
 
 function statusText(s: WarpStatus | null): { text: string; ok: boolean } {
   if (!s) return { text: 'Checking WARP status…', ok: false };
-  if (s.running) return { text: `Connected — traffic routes through ${s.socksUrl}`, ok: true };
+  if (s.warpRegion && s.warpRegion !== 'auto') {
+    return { text: `${s.warpRegion} proxy: ${s.routeState} (no fallback) · WARP tunnel ${s.running ? 'on' : 'off'}`, ok: s.routeState === 'working' };
+  }
+  if (s.running) return { text: `Tunnel connected at ${s.socksUrl}`, ok: true };
   if (s.paired) return { text: 'Paired — WARP device ready, tap Connect to start the tunnel.', ok: false };
   return { text: 'Not paired yet — a WARP device is registered automatically on first connect.', ok: false };
 }
@@ -82,8 +85,8 @@ export function WarpSection(): JSX.Element {
         {message && <> — {message}</>}
       </p>
       <p className="muted small" style={{ margin: '10px 0 0', lineHeight: 1.5 }}>
-        After starting, enable “Use local Cloudflare WARP proxy” in Settings → Connection to route
-        the app&apos;s traffic through the tunnel — dispatchers and site windows hot-swap live with no restart.
+        In Connection, choose WARP default and clear the general proxy to use this tunnel for server requests.
+        The site browser has its own WARP setting.
       </p>
     </section>
   );

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="248" height="28" viewBox="0 0 248 28" role="img" aria-label="AM / AppMan: Review">
+  <title>AM / AppMan: Review</title>
+  <rect width="248" height="28" rx="4" fill="#FBBF24"/>
+  <rect width="112" height="28" rx="4" fill="#111118"/>
+  <path d="M112 0h6v28h-6z" fill="#FBBF24"/>
+  <g text-anchor="middle" dominant-baseline="central" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="10.2" font-weight="700" letter-spacing="0.5">
+    <text x="56" y="14" fill="#F8FAFC">AM / APPMAN</text>
+    <text x="180" y="14" fill="#422006">PR #3263 · REVIEW</text>
+  </g>
+</svg>

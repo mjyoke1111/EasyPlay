@@ -1,0 +1,269 @@
+name: publish-stores
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v3.11.0)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Preview only, with no store writes'
+        type: boolean
+        default: false
+    secrets:
+      STORE_SYNC_TOKEN:
+        required: false
+      TIZEN_MIRROR_TOKEN:
+        required: false
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
+      AUR_SSH_PRIVATE_KEY:
+        required: false
+      CHOCOLATEY_API_KEY:
+        required: false
+      GOOGLE_PLAY_SERVICE_ACCOUNT_JSON:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish across stores (e.g. v3.11.0)'
+        required: true
+        default: ''
+      dry_run:
+        description: 'Preview only, with no store writes'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-stores-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    # A manual run on a feature branch cannot publish even if no input is sent.
+    if: inputs.dry_run || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Plan distribution without store credentials
+        env:
+          TAG: ${{ inputs.tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/publish-stores.mjs --tag="$TAG" --dry-run
+      - name: Upload plan
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: store-plan-${{ inputs.tag }}
+          path: dist-stores/
+          if-no-files-found: warn
+
+  publish-direct:
+    if: ${{ !inputs.dry_run && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
+    name: Obtainium, Komi, Scoop, Homebrew, WinGet, AppImageHub & recipes
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Syntax check
+        run: node --check scripts/publish-stores.mjs
+
+      - name: Publish to stores & directories
+        env:
+          TAG: ${{ inputs.tag }}
+          STORE_SYNC_TOKEN: ${{ secrets.STORE_SYNC_TOKEN }}
+          TIZEN_MIRROR_TOKEN: ${{ secrets.TIZEN_MIRROR_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          HOMEBREW_UPSTREAM_PR: '0'
+        run: node scripts/publish-stores.mjs --tag="$TAG"
+
+      - name: Upload store publish report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: store-dist-${{ inputs.tag }}
+          path: dist-stores/
+          if-no-files-found: warn
+
+  dockerhub:
+    if: ${{ !inputs.dry_run && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
+    name: Mirror Docker image to Docker Hub
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check Docker Hub credentials
+        id: gate
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        shell: bash
+        run: |
+          if [ -n "${DOCKERHUB_TOKEN:-}" ] && [ -n "${DOCKERHUB_USERNAME:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Docker Hub credentials not configured; skipping Docker Hub mirror."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mirror GHCR multi-arch image to Docker Hub
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          echo "${DOCKERHUB_TOKEN}" | docker login docker.io -u "${DOCKERHUB_USERNAME}" --password-stdin
+          docker buildx imagetools create \
+            -t "docker.io/${DOCKERHUB_USERNAME}/easyplay:${TAG}" \
+            -t "docker.io/${DOCKERHUB_USERNAME}/easyplay:${VER}" \
+            -t "docker.io/${DOCKERHUB_USERNAME}/easyplay:latest" \
+            "ghcr.io/mjyoke1111/easyplay:${TAG}"
+
+  aur:
+    if: ${{ !inputs.dry_run && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
+    name: Publish easyplay-bin to AUR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: publish-direct
+    steps:
+      - name: Check AUR credentials
+        id: gate
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          if [ -n "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "AUR_SSH_PRIVATE_KEY not configured; skipping AUR publish."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v8
+        if: steps.gate.outputs.enabled == 'true'
+        with:
+          name: store-dist-${{ inputs.tag }}
+          path: dist-stores
+
+      - name: Push PKGBUILD to AUR
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s dist-stores/aur/PKGBUILD || { echo "PKGBUILD missing"; exit 1; }
+          mkdir -p ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur_key
+          chmod 600 ~/.ssh/aur_key
+          ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null || ssh-keyscan aur.archlinux.org >> ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur_key -o StrictHostKeyChecking=yes"
+          rm -rf /tmp/aur-easyplay-bin
+          git clone ssh://aur@aur.archlinux.org/easyplay-bin.git /tmp/aur-easyplay-bin
+          cp dist-stores/aur/PKGBUILD dist-stores/aur/.SRCINFO /tmp/aur-easyplay-bin/
+          cd /tmp/aur-easyplay-bin
+          git config user.name "mjyoke1111"
+          git config user.email "330227580+mjyoke1111@users.noreply.github.com"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR package already up to date"
+          else
+            git commit -m "release(${TAG}): update easyplay-bin to ${TAG#v}"
+            git push origin master
+          fi
+
+  chocolatey:
+    if: ${{ !inputs.dry_run && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
+    name: Publish easyplay to Chocolatey
+    runs-on: windows-latest
+    timeout-minutes: 20
+    needs: publish-direct
+    steps:
+      - name: Check Chocolatey API key
+        id: gate
+        env:
+          CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+        shell: pwsh
+        run: |
+          if ($env:CHOCOLATEY_API_KEY) {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            Write-Host "CHOCOLATEY_API_KEY not configured; skipping Chocolatey publish."
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - uses: actions/download-artifact@v8
+        if: steps.gate.outputs.enabled == 'true'
+        with:
+          name: store-dist-${{ inputs.tag }}
+          path: dist-stores
+
+      - name: Pack and push Chocolatey package
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+          TAG: ${{ inputs.tag }}
+        shell: pwsh
+        run: |
+          Set-Location dist-stores\chocolatey
+          choco pack easyplay.nuspec
+          $ver = "${{ inputs.tag }}".TrimStart('v')
+          choco push "easyplay.$ver.nupkg" --source https://push.chocolatey.org/ --api-key $env:CHOCOLATEY_API_KEY --force
+
+  google-play:
+    if: ${{ !inputs.dry_run && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
+    name: Publish Android APK to Google Play
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check Google Play service account secret
+        id: gate
+        env:
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+        shell: bash
+        run: |
+          if [ -n "${GOOGLE_PLAY_SERVICE_ACCOUNT_JSON:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "GOOGLE_PLAY_SERVICE_ACCOUNT_JSON not configured; skipping Google Play publish."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download EasyPlay.apk from release
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        shell: bash
+        run: gh release download "$TAG" --repo "${{ github.repository }}" --pattern EasyPlay.apk --dir google-play-upload
+
+      - name: Upload APK to Google Play
+        if: steps.gate.outputs.enabled == 'true'
+        uses: r0adkll/upload-google-play@v1.1.5
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: app.easyplay.mobile
+          releaseFiles: google-play-upload/EasyPlay.apk
+          track: production
+          status: completed

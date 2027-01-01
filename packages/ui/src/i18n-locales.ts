@@ -85,6 +85,7 @@ const EXTRA_KEY_ROWS: Array<[string, string, string, string, string, string, str
   ["nav.sports", "Sport", "Deportes", "Desporto", "Olahraga", "खेल", "رياضة"],
   ["nav.anime", "Anime", "Anime", "Anime", "Anime", "एनीमे", "أنيمي"],
   ["nav.iptv", "IPTV", "IPTV", "IPTV", "IPTV", "IPTV", "IPTV"],
+  ["nav.kids", "Kinder", "Infantil", "Infantil", "Anak-anak", "बच्चे", "الأطفال"],
   ["nav.downloads", "Downloads", "Descargas", "Transferências", "Unduhan", "डाउनलोड", "التنزيلات"],
   ["nav.settings", "Einstellungen", "Ajustes", "Definições", "Pengaturan", "सेटिंग्स", "الإعدادات"],
   ["nav.search", "Suche", "Buscar", "Pesquisar", "Cari", "खोज", "بحث"],

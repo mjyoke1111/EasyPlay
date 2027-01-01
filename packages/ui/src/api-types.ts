@@ -1,5 +1,5 @@
 import type {
-  AutoPlayProfile, CatalogTitle, ContinueEntry, DebridProvider, EpgProgram, FavoriteEntry,
+  AppSettings, AutoPlayProfile, CatalogTitle, ContinueEntry, DebridProvider, EpgProgram, FavoriteEntry,
   HomeRowConfig, IptvChannel, IptvPlaylist, MyListItem, PlatformService, RaceStreamCandidate,
   ResumeEntry, SanitizedDebridAccount, SiteSource, SiteSubtitle, SourceIndex, SportEvent,
   StreamMetaTags, StreamType, UserProfile, WatchedEntry
@@ -9,7 +9,10 @@ import type { IosNativeBridge } from './tv-native';
 export type { StreamType };
 
 export type NativeIosBridge = IosNativeBridge;
-export interface WarpStatus { running: boolean; paired: boolean; socksUrl: string; httpUrl?: string; enabled?: boolean; warpBrowser?: boolean; }
+export interface WarpStatus extends Pick<AppSettings, 'warpRegion' | 'warpRoutes' | 'proxyUrl' | 'warpBrowser'> {
+  running: boolean; paired: boolean; socksUrl: string; httpUrl?: string; enabled?: boolean;
+  routeState?: 'auto' | 'configured' | 'working' | 'failed' | 'unavailable';
+}
 
 export interface NativeAndroidBridge {
   isTv?: () => boolean;
@@ -46,6 +49,7 @@ export interface NativeAndroidBridge {
   exoSetSpeed?: (speed: number) => void;
   exoSetVolume?: (vol: number, boostPct: number) => void;
   exoSetZoom?: (mode: string) => void;
+  exoSetPinch?: (scale: number, panX: number, panY: number) => void;
   exoSetViewportInsets?: (top: number, right: number, bottom: number, left: number) => void;
   exoSetQuality?: (maxHeight: number, trackIdx: number) => void;
   exoSetAudioTrack?: (trackIdx: number) => void;

@@ -8,9 +8,11 @@ import {
   AddIndexCard, BackHeader, FilterSortBar, IS_BYO_SOURCES, ScrollTopButton,
   channelToPlayerReq, filterSortItems, lsGet, openSite, useInfiniteSentinel, useScrollTop, type SortKey
 } from './shared';
-import type { CatalogTitle, Brand, SportEvent, IptvChannel } from '@easyplay/core';
+import { ANIME_GENRES, type CatalogTitle, type Brand, type SportEvent, type IptvChannel } from '@easyplay/core';
 import { PosterCard, formatEventTime, openSportLink, SportEventCard, SportLinkModal } from './catalog-cards';
 import { BrandLogo, brandHubStyle } from '../brand-logos';
+import { SeriesRail } from './series-rail';
+import { useCatalogFeed } from './catalog-feed';
 export { PosterCard, formatEventTime, openSportLink, SportEventCard, SportLinkModal };
 
 const TABS = [
@@ -32,21 +34,26 @@ export function Catalog({ type }: { type: string }): JSX.Element {
     : null;
   const [sites, setSites] = useState<SiteEntry[]>(() => (peekCache<{ rows?: Record<string, SiteEntry[]> }>('/api/sources/sites', true)?.rows?.[tab.row] ?? []));
   const [rows, setRows] = useState<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(initRows);
+  const [showAdult, setShowAdult] = useState(false);
+  const [animeGenre, setAnimeGenre] = useState('');
   const [row, setRow] = useState('');
-  const [items, setItems] = useState<CatalogTitle[] | null>(initFirstItems);
-  const [loading, setLoading] = useState(false);
   const [tick, setTick] = useState(0);
-  const [failed, setFailed] = useState(false);
-  const [skip, setSkip] = useState(0);
-  const [exhausted, setExhausted] = useState(false);
   const [sortBy, setSortBy] = useState<SortKey>('default');
   const [filterText, setFilterText] = useState('');
   const deferredFilter = useDeferredValue(filterText);
   const deferredSort = useDeferredValue(sortBy);
   const showTop = useScrollTop();
   const sentinelRef = useRef<HTMLDivElement | null>(null);
-  const genRef = useRef(0);
   const desktop = useMemo(() => (isDesktop() ? desktopBridge() : null), []);
+
+  useEffect(() => {
+    let alive = true;
+    if (type !== 'movie') return () => { alive = false; };
+    void api.settings.get()
+      .then((s) => { if (alive) setShowAdult(Boolean((s as { showAdult?: boolean }).showAdult)); })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [type]);
 
   useEffect(() => {
     let alive = true;
@@ -54,16 +61,10 @@ export function Catalog({ type }: { type: string }): JSX.Element {
     const cachedRows = peekCache<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(catalogRowsCachePath(type, cc), true) ?? [];
     setRow('');
     setRows(cachedRows);
-    const firstCached = cachedRows[0]
-      ? peekCache<CatalogTitle[]>(catalogListCachePath(type, cachedRows[0].extra, 0), true) ?? null
-      : null;
-    setItems(firstCached);
-    setSkip(0);
-    setExhausted(false);
     setSortBy('default');
     setFilterText('');
     void api.catalog.rows(type, cc)
-      .then((list) => { if (alive) { setRows(list); setFailed(false); } })
+      .then((list) => { if (alive) setRows(list); })
       .catch(() => { if (alive && !cachedRows.length) setRows([]); });
     return () => { alive = false; };
   }, [type, tick]);
@@ -79,69 +80,39 @@ export function Catalog({ type }: { type: string }): JSX.Element {
   const activeRow = useMemo(() => rows.find((r) => r.key === (row || rows[0]?.key || '')) ?? null, [rows, row]);
   useEffect(() => { setLangGenre(''); }, [activeRow?.key]);
 
-  useEffect(() => {
-    if (!activeRow) return;
-    const gen = ++genRef.current;
-    const cached = tick === 0
-      ? peekCache<CatalogTitle[]>(catalogListCachePath(type, activeRow.extra, 0), true)
-      : undefined;
-    const hasSeed = Boolean(cached && cached.length > 0);
-    setLoading(!hasSeed);
-    setItems(hasSeed ? cached! : null);
-    setExhausted(false);
-    setSkip(0);
-    setFailed(false);
-    void api.catalog.list(type, activeRow.extra)
-      .then((list) => {
-        if (gen !== genRef.current) return;
-        setItems(list);
-        if (!list.length) setExhausted(true);
-      })
-      .catch((err) => {
-        if (gen !== genRef.current) return;
-        if (!hasSeed) setFailed(true);
-        toast((err as Error).message, 'error');
-      })
-      .finally(() => { if (gen === genRef.current) setLoading(false); });
-  }, [type, activeRow, tick]);
+  const langRow = activeRow?.key.startsWith('lang:') ? activeRow : null;
+  const cachedRowSeed = useMemo<CatalogTitle[] | undefined>(() => {
+    if (tick !== 0 || !activeRow || activeRow.key.startsWith('lang:')) return undefined;
+    // Coarse cache key fallback: the feed can seed from whatever page-0 cache exists.
+    const hit = peekCache<CatalogTitle[]>(catalogListCachePath(type, activeRow.extra, 0), true);
+    return Array.isArray(hit) && hit.length ? hit : undefined;
+  }, [activeRow, type, tick]);
+  const feed = useCatalogFeed<CatalogTitle>({
+    scope: `${type}|${activeRow?.extra ?? ''}|${tick}`,
+    initialItems: cachedRowSeed,
+    autoStart: Boolean(activeRow && !activeRow.key.startsWith('lang:')),
+    want: 20,
+    keyOf: (x) => `${x.type}:${x.id}`,
+    fetchPage: (from) => api.catalog.list(type, activeRow?.extra ?? '', from),
+    // Stale-response guard lives inside the hook; failures surface as `stalled`.
+  });
+  const { items, loading, done, stalled: feedStalled, loadMore, retry } = feed;
+  const failed = Boolean(activeRow && !activeRow.key.startsWith('lang:') && feedStalled && items.length === 0);
+  const exhausted = done;
 
   useEffect(() => {
-    if (!rows.length || !items?.length) return;
+    if (!rows.length || !items.length) return;
     const candidates = rows.filter((r) => r.key !== activeRow?.key && !r.key.startsWith('lang:')).slice(0, 3);
     if (!candidates.length) return;
     const tmr = window.setTimeout(() => {
       for (const r of candidates) prefetchCatalogRow(type, r.extra);
     }, 300);
     return () => window.clearTimeout(tmr);
-  }, [type, rows, activeRow?.key, items?.length]);
+  }, [type, rows, activeRow?.key, items.length]);
 
-  const loadMore = useCallback((): void => {
-    if (!activeRow || loading || exhausted || !items) return;
-    const gen = genRef.current;
-    const next = skip + 50;
-    setLoading(true);
-    void api.catalog.list(type, activeRow.extra, next)
-      .then((more) => {
-        if (gen !== genRef.current) return;
-        const seen = new Set(items.map((x) => x.id));
-        const fresh = more.filter((m) => !seen.has(m.id));
-        if (!more.length || !fresh.length) setExhausted(true);
-        else {
-          setItems((prev) => {
-            if (!prev) return fresh;
-            const prevIds = new Set(prev.map((x) => x.id));
-            return [...prev, ...fresh.filter((m) => !prevIds.has(m.id))];
-          });
-          setSkip(next);
-        }
-      })
-      .catch(() => { if (gen === genRef.current) setExhausted(true); })
-      .finally(() => { if (gen === genRef.current) setLoading(false); });
-  }, [activeRow, loading, exhausted, items, skip, type]);
+  const gridSentinelActive = Boolean(activeRow && !activeRow.key.startsWith('lang:')) && !done && !feedStalled && !loading && items.length > 0;
+  useInfiniteSentinel(sentinelRef, gridSentinelActive, loadMore, '600px', items.length);
 
-  useInfiniteSentinel(sentinelRef, items !== null && !exhausted, loadMore, '600px', items?.length ?? 0);
-
-  const langRow = activeRow?.key.startsWith('lang:') ? activeRow : null;
   const displayedItems = useMemo(() => (items ? filterSortItems(items, deferredFilter, deferredSort) : null), [items, deferredFilter, deferredSort]);
   const cleanSites = useMemo(() => sites.filter((s) => !s.index), [sites]);
   const showAllSites = cleanSites.length > 16;
@@ -164,6 +135,33 @@ export function Catalog({ type }: { type: string }): JSX.Element {
   return (
     <div className="screen">
       <h1>{tab.label}</h1>
+      {type === 'anime' && (
+        <>
+          <div className="chip-row" style={{ marginBottom: 10 }}>
+            <button type="button" data-nav className={animeGenre === '' ? 'chipbtn on' : 'chipbtn'} onClick={() => setAnimeGenre('')}>All genres</button>
+            {ANIME_GENRES.map((g) => (
+              <button key={g} type="button" data-nav className={animeGenre === g ? 'chipbtn on' : 'chipbtn'} onClick={() => setAnimeGenre(animeGenre === g ? '' : g)}>{g}</button>
+            ))}
+          </div>
+          {animeGenre && (
+            <div className="anime-genre-rails">
+              <Rail title={`${animeGenre} · New`} type="anime" extra={`animegenre=${encodeURIComponent(animeGenre)}&sort=new`} />
+              <Rail title={`${animeGenre} · Top rated`} type="anime" extra={`animegenre=${encodeURIComponent(animeGenre)}&sort=rated`} />
+              <Rail title={`${animeGenre} · Classics`} type="anime" extra={`animegenre=${encodeURIComponent(animeGenre)}&sort=classics`} />
+              <Rail title={`${animeGenre} · Popular`} type="anime" extra={`animegenre=${encodeURIComponent(animeGenre)}&sort=popular`} />
+            </div>
+          )}
+        </>
+      )}
+
+      {type === 'movie' && (
+        <div className="film-series-rails">
+          <SeriesRail platform="filmseries" title="Film series" />
+          <SeriesRail platform="filmseries" title="Dark & Twisted" genre="Dark & Twisted" limit={12} />
+          {showAdult && <SeriesRail platform="matureseries" title="18+ Film series" limit={12} />}
+        </div>
+      )}
+
       <div className="chip-row cat-pills">
         {rows.map((r) => (
           <button
@@ -204,7 +202,7 @@ export function Catalog({ type }: { type: string }): JSX.Element {
       ) : (
         <>
           <FilterSortBar filter={filterText} onFilter={setFilterText} sortBy={sortBy} onSort={setSortBy} />
-          {items === null && loading && (
+          {items.length === 0 && loading && (
             <div className="poster-grid">
               {Array.from({ length: 12 }, (_, i) => <div key={i} className="skel skel-poster" style={{ width: '100%' }} />)}
             </div>
@@ -212,20 +210,27 @@ export function Catalog({ type }: { type: string }): JSX.Element {
           {failed && (
             <div className="empty-state">
               <p>Can&apos;t reach the catalog right now.</p>
-              <button data-nav className="chipbtn" onClick={() => setTick((n) => n + 1)}>Retry</button>
+              <button data-nav className="chipbtn" onClick={retry}>Retry</button>
             </div>
           )}
-          {displayedItems !== null && (
+          {displayedItems !== null && displayedItems.length > 0 && (
             <div className="poster-grid">
               {displayedItems.map((t, idx) => <PosterCard key={t.id + t.type} t={t} eager={idx < 8} />)}
             </div>
           )}
-          {items !== null && !exhausted && (
+          {!exhausted && !feedStalled && items.length > 0 && (
             <div ref={sentinelRef} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
-              {loading ? 'Loading more…' : ''}
+              {loading ? 'Loading more…' : (
+                <button type="button" data-nav className="chipbtn" onClick={loadMore}>Load more</button>
+              )}
             </div>
           )}
-          {displayedItems !== null && !displayedItems.length && <div className="muted">Nothing here right now.</div>}
+          {feedStalled && items.length > 0 && (
+            <div className="loadmore">
+              <button type="button" data-nav className="chipbtn" onClick={retry}>Could not load more — retry</button>
+            </div>
+          )}
+          {displayedItems !== null && !displayedItems.length && !loading && !failed && <div className="muted">Nothing here right now.</div>}
         </>
       )}
 
@@ -259,45 +264,60 @@ export function Catalog({ type }: { type: string }): JSX.Element {
 }
 
 export function Platform({ id }: { id: string }): JSX.Element {
-  const [movies, setMovies] = useState<CatalogTitle[]>([]);
-  const [series, setSeries] = useState<CatalogTitle[]>([]);
   const [brands, setBrands] = useState<Brand[]>([]);
   const [brand, setBrand] = useState('');
   const [group, setGroup] = useState('');
-  const [loading, setLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [skip, setSkip] = useState(0);
-  const [done, setDone] = useState(false);
   const [name, setName] = useState(id);
+  const [brandsLoading, setBrandsLoading] = useState(true);
+  const [brandsFailed, setBrandsFailed] = useState(false);
+  const [brandsTick, setBrandsTick] = useState(0);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
-  const genRef = useRef(0);
+
+  const isSeriesList = id === 'filmseries' || id === 'kidseries' || id === 'matureseries';
+  const seriesListTitle = id === 'filmseries' ? 'Film series' : id === 'kidseries' ? 'Kids film series' : '18+ Film series';
 
   useEffect(() => {
-    const gen = ++genRef.current;
-    void api.catalog.platforms(lsGet('easyplay.country'))
-      .then((list) => { if (gen === genRef.current) setName(list.find((p) => p.id === id)?.name ?? id); })
-      .catch(() => undefined);
-    setLoading(true);
-    setSkip(0);
-    setDone(false);
+    let alive = true;
     setBrand('');
     setGroup('');
-    void Promise.all([
-      api.catalog.platformList(id, 'movie', 0),
-      api.catalog.platformList(id, 'series', 0),
-      api.catalog.brands(id).catch(() => [])
-    ])
-      .then(([m, s, b]) => {
-        if (gen !== genRef.current) return;
-        setMovies(m);
-        setSeries(s);
-        setBrands(b);
-        setSkip(20);
-        if (!m.length && !s.length) setDone(true);
-      })
-      .catch((err) => { if (gen === genRef.current) toast((err as Error).message, 'error'); })
-      .finally(() => { if (gen === genRef.current) setLoading(false); });
-  }, [id]);
+    if (isSeriesList) {
+      setName(seriesListTitle);
+      return () => { alive = false; };
+    }
+    void api.catalog.platforms(lsGet('easyplay.country'))
+      .then((list) => { if (alive) setName(list.find((p) => p.id === id)?.name ?? id); })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [id, isSeriesList, seriesListTitle]);
+
+  useEffect(() => {
+    let alive = true;
+    setBrandsLoading(true);
+    setBrandsFailed(false);
+    void api.catalog.brands(id)
+      .then((list) => { if (alive) setBrands(Array.isArray(list) ? list : []); })
+      .catch(() => { if (alive) { setBrands([]); setBrandsFailed(true); } })
+      .finally(() => { if (alive) setBrandsLoading(false); });
+    return () => { alive = false; };
+  }, [id, brandsTick]);
+
+  // Two raw-cursor feeds (movies, series) run in parallel; filters apply at render.
+  const movieFeed = useCatalogFeed<CatalogTitle>({
+    scope: `${id}|movie`,
+    autoStart: !isSeriesList,
+    want: 20,
+    keyOf: (x) => `${x.type}:${x.id}`,
+    fetchPage: (from) => api.catalog.platformList(id, 'movie', from)
+  });
+  const seriesFeed = useCatalogFeed<CatalogTitle>({
+    scope: `${id}|series`,
+    autoStart: !isSeriesList,
+    want: 20,
+    keyOf: (x) => `${x.type}:${x.id}`,
+    fetchPage: (from) => api.catalog.platformList(id, 'series', from)
+  });
+  const movies = movieFeed.items;
+  const series = seriesFeed.items;
 
   const activeBrand = useMemo(() => (brand ? brands.find((x) => x.id === brand) ?? null : null), [brand, brands]);
   const all = useMemo(() => {
@@ -307,7 +327,7 @@ export function Platform({ id }: { id: string }): JSX.Element {
     }
     const seen = new Set<string>();
     const out: CatalogTitle[] = [];
-    const src: CatalogTitle[] = movies.length || series.length ? [...movies, ...series] : [];
+    const src: CatalogTitle[] = [...movies, ...series];
     if (!src.length) {
       for (const b of brands) {
         for (const item of b.titles ?? []) src.push(item);
@@ -322,30 +342,67 @@ export function Platform({ id }: { id: string }): JSX.Element {
     return out;
   }, [movies, series, activeBrand, brands, group]);
 
-  const loadMore = useCallback((): void => {
-    if (brand || loading || loadingMore || done || all.length >= 1000) return;
-    const gen = genRef.current;
-    setLoadingMore(true);
-    void Promise.all([
-      api.catalog.platformList(id, 'movie', skip).catch(() => []),
-      api.catalog.platformList(id, 'series', skip).catch(() => [])
-    ])
-      .then(([m, s]) => {
-        if (gen !== genRef.current) return;
-        const seenM = new Set(movies.map((p) => p.id));
-        const seenS = new Set(series.map((p) => p.id));
-        const freshM = m.filter((x) => !seenM.has(x.id));
-        const freshS = s.filter((x) => !seenS.has(x.id));
-        if (!freshM.length && !freshS.length) { setDone(true); return; }
-        if (freshM.length) setMovies((prev) => [...prev, ...freshM]);
-        if (freshS.length) setSeries((prev) => [...prev, ...freshS]);
-        setSkip((prev) => prev + 20);
-      })
-      .catch(() => { if (gen === genRef.current) setDone(true); })
-      .finally(() => { if (gen === genRef.current) setLoadingMore(false); });
-  }, [brand, loading, loadingMore, done, all.length, id, skip, movies, series]);
+  const canLoadMore = !activeBrand && (!movieFeed.done || !seriesFeed.done);
+  const stalled = !activeBrand && (movieFeed.stalled || seriesFeed.stalled);
+  const loadingMore = movieFeed.loading || seriesFeed.loading;
+  const initialLoading = !isSeriesList && movies.length === 0 && series.length === 0 && loadingMore;
+  const failed = !isSeriesList && movies.length === 0 && series.length === 0 && stalled && !loadingMore;
 
-  useInfiniteSentinel(sentinelRef, !brand && !done && all.length > 0 && all.length < 1000, loadMore);
+  const loadMore = useCallback((): void => {
+    if (activeBrand || loadingMore || !canLoadMore || stalled) return;
+    if (!movieFeed.done) movieFeed.loadMore();
+    if (!seriesFeed.done) seriesFeed.loadMore();
+  }, [activeBrand, loadingMore, canLoadMore, stalled, movieFeed.done, seriesFeed.done, movieFeed.loadMore, seriesFeed.loadMore]);
+
+  const retryStalled = (): void => {
+    if (movieFeed.stalled && !movieFeed.done) movieFeed.retry();
+    if (seriesFeed.stalled && !seriesFeed.done) seriesFeed.retry();
+  };
+
+  useInfiniteSentinel(
+    sentinelRef,
+    canLoadMore && !loadingMore && !stalled,
+    loadMore,
+    '600px',
+    `${movies.length}|${series.length}|${brand}|${group}`
+  );
+
+  if (isSeriesList) {
+    return (
+      <div className="screen">
+        <BackHeader title={seriesListTitle} count={brands.length} />
+        {brandsLoading && <div className="muted">Loading…</div>}
+        {!brandsLoading && brandsFailed && (
+          <div className="empty-state">
+            <p>Could not load film series.</p>
+            <button data-nav className="chipbtn" onClick={() => setBrandsTick((n) => n + 1)}>Retry</button>
+          </div>
+        )}
+        {!brandsLoading && !brandsFailed && brands.length === 0 && <div className="empty-state"><p>No film series available right now.</p></div>}
+        {!brandsLoading && brands.length > 0 && (
+          <div className="film-series-grid">
+            {brands.map((b) => (
+              <button
+                key={b.id}
+                type="button"
+                className="brand-hub-card film-series-card"
+                style={brandHubStyle(b.id, b.color)}
+                aria-label={b.name}
+                title={b.name}
+                data-nav
+                onClick={() => navigate(`/brand/${id}/${encodeURIComponent(b.id)}`)}
+              >
+                {b.image
+                  ? <img src={b.image} alt="" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
+                  : <span className="film-series-fallback">{b.name.slice(0, 1).toUpperCase()}</span>}
+                <span className="film-series-name">{b.name}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="screen">
@@ -379,20 +436,32 @@ export function Platform({ id }: { id: string }): JSX.Element {
           ))}
         </div>
       )}
-      {loading && (
-        <div className="poster-grid">
+      {initialLoading && (
+        <div className="poster-grid" aria-busy="true">
           {Array.from({ length: 12 }, (_, i) => <div key={i} className="skel skel-poster" style={{ width: '100%' }} />)}
         </div>
       )}
-      <div className="poster-grid">
-        {all.map((t) => <PosterCard key={t.id + t.type} t={t} />)}
-      </div>
-      {!brand && !done && all.length > 0 && all.length < 1000 && (
-        <div ref={sentinelRef} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
-          {loadingMore ? 'Loading more…' : ''}
+      {!initialLoading && (
+        <div className="poster-grid">
+          {all.map((t) => <PosterCard key={t.id + t.type} t={t} />)}
         </div>
       )}
-      {!loading && !all.length && (
+      {failed && all.length === 0 && (
+        <div className="empty-state">
+          <p>Could not load this catalog.</p>
+          <button data-nav className="chipbtn" onClick={retryStalled}>Retry</button>
+        </div>
+      )}
+      {!activeBrand && all.length > 0 && canLoadMore && (
+        <div ref={sentinelRef} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
+          {loadingMore ? 'Loading more…' : stalled ? (
+            <button type="button" data-nav className="chipbtn" onClick={retryStalled}>Could not load more — retry</button>
+          ) : (
+            <button type="button" data-nav className="chipbtn" onClick={loadMore}>Load more</button>
+          )}
+        </div>
+      )}
+      {!initialLoading && !failed && !all.length && !(activeBrand && all.length === 0 && canLoadMore) && (
         IS_BYO_SOURCES ? (
           <div className="empty-state">
             <p className="muted">Add your AIOMetadata manifest in Settings to browse {name} catalogs directly on this TV, or connect to your easyPLAY server.</p>
@@ -401,6 +470,8 @@ export function Platform({ id }: { id: string }): JSX.Element {
               <button data-nav onClick={() => navigate('/settings?open=connection')}>Connect server</button>
             </div>
           </div>
+        ) : activeBrand && all.length === 0 ? (
+          <div className="muted">No titles match this filter.</div>
         ) : (
           <div className="muted">Nothing here right now.</div>
         )

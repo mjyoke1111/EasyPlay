@@ -348,7 +348,7 @@ export function createEngineController(ctx: EngineCtx): EngineController {
           }));
           if (!hlsAudioAutoSelected && data.audioTracks.length > 0) {
             hlsAudioAutoSelected = true;
-            const want = ctx.lsGet('easyplay.audioLang') || ctx.prefAudioLangRef.current;
+            const want = ctx.prefAudioLangRef.current || ctx.lsGet('easyplay.audioLang');
             if (want) {
               const hit = data.audioTracks.findIndex((tr) => ctx.matchesAudioPref(want, tr.lang, tr.name));
               if (hit >= 0 && hls.audioTrack !== hit) hls.audioTrack = hit;
@@ -505,7 +505,7 @@ export function createEngineController(ctx: EngineCtx): EngineController {
           if (selIdx < 0) selIdx = 0;
           if (!dashAudioAutoSelected) {
             dashAudioAutoSelected = true;
-            const want = ctx.lsGet('easyplay.audioLang') || ctx.prefAudioLangRef.current;
+            const want = ctx.prefAudioLangRef.current || ctx.lsGet('easyplay.audioLang');
             if (want) {
               const hit = mappedAudio.findIndex((tr) => ctx.matchesAudioPref(want, tr.lang, tr.name));
               if (hit >= 0 && tracks[hit] && hit !== selIdx) {

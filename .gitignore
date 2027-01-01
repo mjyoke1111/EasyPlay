@@ -21,6 +21,7 @@ SHA256SUMS.txt
 SHA256SUMS-*.txt
 release-notes.md
 badging.txt
+dist-stores/
 EasyPlay.tizen/
 EasyPlay-BYO.tizen/
 easyplay-webos/

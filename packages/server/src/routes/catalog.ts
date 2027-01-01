@@ -41,7 +41,7 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
     const country = String(req.query.country ?? '');
     const compact = req.query.compact === '1' || req.query.compact === 'true';
     const fastOnly = req.query.fast === '1' || req.query.fast === 'true';
-    const rawSkip = Math.max(0, Math.min(10000, Number(req.query.skip ?? 0) || 0));
+    const rawSkip = Math.max(0, Math.min(1_000_000, Math.floor(Number(req.query.skip ?? 0) || 0)));
     const isSearch = extra.startsWith('search=');
     const catRev = deps.getCatalogRev();
     const catKey = `list:${req.params.type}|${extra}|${country}|${compact ? 1 : 0}|${rawSkip}|${fastOnly ? 1 : 0}`;
@@ -50,6 +50,14 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
       if (hit) { sendPrecompressed(req, res, hit, 'public, max-age=180, stale-while-revalidate=900'); return; }
     }
     if (req.params.type === 'anime') {
+      if (extra.startsWith('animegenre=')) {
+        const [rawGenre, ...rest] = extra.slice('animegenre='.length).split('&');
+        const sort = rest.find((x) => x.startsWith('sort='))?.slice(5) ?? 'popular';
+        const rows = await ctx.catalog.animeGenre(decodeURIComponent(rawGenre), sort, rawSkip ? `skip=${rawSkip}` : '');
+        const out = compact ? rows.map(compactCard) : rows;
+        sendPrecompressed(req, res, catalogResponseCache.set(catKey, out, { rev: catRev }), 'public, max-age=180, stale-while-revalidate=900');
+        return;
+      }
       const key = extra === 'new' ? 'animeNew'
         : extra === 'popular' ? 'animePopular'
         : extra === 'rated' ? 'animeRated'
@@ -61,7 +69,7 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
       return;
     }
     const type = asType(req.params.type) ?? fail(400, 'bad type');
-    const withSkip = rawSkip > 0 && !isSearch ? (extra ? `${extra}&skip=${rawSkip}` : `skip=${rawSkip}`) : extra;
+    const withSkip = rawSkip > 0 ? (extra ? `${extra}&skip=${rawSkip}` : `skip=${rawSkip}`) : extra;
     const rows = (await ctx.catalog.list(type, withSkip, country, { fastOnly })) ?? [];
     const out = compact ? rows.map(compactCard) : rows;
     const isPerson = extra.startsWith('person=');
@@ -126,6 +134,7 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
   r.get('/api/catalog/search', catalogCache, wrap(async (req, res) => {
     const q = String(req.query.q ?? '').trim();
     if (!q) { res.json([]); return; }
+    const rawSkip = Math.max(0, Math.min(1_000_000, Math.floor(Number(req.query.skip ?? 0) || 0)));
     const country = String(req.query.country ?? '');
     const enc = encodeURIComponent(q);
     const allowLoopback = allowLoopbackProxy(req);
@@ -157,14 +166,16 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
       if (seen.has(k)) continue;
       seen.add(k);
       merged.push(item);
-      if (merged.length >= 50) break;
     }
-    res.json(merged);
+    // Combined search is resumable: the merged list is bounded but larger than
+    // one page, and skip + 50 slices it so the UI can keep revealing results.
+    const all = merged.slice(0, 500);
+    res.json(all.slice(rawSkip, rawSkip + 50));
   }));
   r.get('/api/catalog/platforms', catalogCache, (req, res) => res.json(platformsForCountry(String(req.query.country ?? ''))));
   r.get('/api/catalog/platform/:id/list', catalogCache, wrap(async (req, res) => {
     const type = asType(String(req.query.type ?? 'movie')) ?? 'movie';
-    const skip = Math.max(0, Math.min(1000, Number(req.query.skip ?? 0) || 0));
+    const skip = Math.max(0, Math.min(1_000_000, Math.floor(Number(req.query.skip ?? 0) || 0)));
     const genre = String(req.query.genre ?? '');
     const country = String(req.query.country ?? '');
     const key = `plat:${req.params.id}:${type}:${skip}:${genre}:${country}`;

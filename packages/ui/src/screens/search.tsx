@@ -3,12 +3,12 @@ import { api, desktopBridge, isDesktop, peekCache, serverBase, type LocalMediaIt
 import { toast, navigate, openPlayer } from '../store';
 import { PosterCard } from './catalog-cards';
 import { SiteCard, LanguageCard, hostOfSite, type SiteItem } from '../components/SiteCard';
-import { BackHeader, ChipBar, channelToPlayerReq, lsJson, lsSet, lsSetJson, openSite } from './shared';
+import { BackHeader, ChipBar, channelToPlayerReq, lsJson, lsSet, lsSetJson, openSite, useInfiniteSentinel } from './shared';
 import { t, tt } from '../i18n';
 import { IconSearch, IconMic } from '../icons';
 import {
   DEBRID_PROVIDERS, detectStreamType, episodeLabel, localMediaStreamType, parseStreamMetaTags,
-  type CatalogTitle, type ContinueEntry, type DebridCloudItem, type IptvChannel, type SiteSource
+  type Brand, type CatalogTitle, type ContinueEntry, type DebridCloudItem, type IptvChannel, type SiteSource
 } from '@easyplay/core';
 import { matchLibraryQuery } from '../ux-helpers';
 
@@ -41,11 +41,21 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   const [sites, setSites] = useState<SiteItem[]>([]);
   const [matchedLangs, setMatchedLangs] = useState<Array<{ name: string; count: number }>>([]);
   const [continueMatches, setContinueMatches] = useState<ContinueEntry[]>([]);
+  const [seriesMatches, setSeriesMatches] = useState<Array<{ platform: 'filmseries' | 'kidseries'; brand: Brand }>>([]);
   const [cloudPool, setCloudPool] = useState<DebridCloudItem[]>([]);
   const [localPool, setLocalPool] = useState<LocalMediaItem[]>([]);
   const [playingCloudId, setPlayingCloudId] = useState('');
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState<TabKey>('all');
+  const [reveal, setReveal] = useState<Record<string, number>>({ movies: 24, series: 24, channels: 24, sites: 24 });
+  const moviesEndRef = useRef<HTMLDivElement | null>(null);
+  const seriesEndRef = useRef<HTMLDivElement | null>(null);
+  const channelsEndRef = useRef<HTMLDivElement | null>(null);
+  const sitesEndRef = useRef<HTMLDivElement | null>(null);
+  // Raw-cursor paging for title search results (server slices the combined list at skip).
+  const [moreTitles, setMoreTitles] = useState<{ active: boolean; busy: boolean; done: boolean }>({ active: false, busy: false, done: false });
+  const titlesQRef = useRef('');
+  useEffect(() => { titlesQRef.current = ''; setMoreTitles({ active: false, busy: false, done: false }); }, [initial]);
   const [recents, setRecents] = useState<string[]>(loadRecents);
   const reqIdRef = useRef(0);
   const desktop = useMemo(() => (isDesktop() ? desktopBridge() : null), []);
@@ -53,6 +63,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   const allSourcesRef = useRef<SiteSource[]>([]);
   const siteDirRef = useRef<{ rows: Record<string, SiteItem[]>; languages?: Record<string, SiteItem[]> }>({ rows: {}, languages: {} });
   const contListRef = useRef<ContinueEntry[]>([]);
+  const filmSeriesRef = useRef<Array<{ platform: 'filmseries' | 'kidseries'; brand: Brand }>>([]);
   const [staticTick, setStaticTick] = useState(0);
 
   useEffect(() => {
@@ -69,6 +80,17 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
       allSourcesRef.current = src;
       siteDirRef.current = dir;
       contListRef.current = cont;
+      setStaticTick((n) => n + 1);
+    });
+    void Promise.all([
+      api.catalog.brands('filmseries').catch(() => [] as Brand[]),
+      api.catalog.brands('kidseries').catch(() => [] as Brand[])
+    ]).then(([films, kids]) => {
+      if (!alive) return;
+      filmSeriesRef.current = [
+        ...films.map((brand) => ({ platform: 'filmseries' as const, brand })),
+        ...kids.map((brand) => ({ platform: 'kidseries' as const, brand }))
+      ];
       setStaticTick((n) => n + 1);
     });
     return () => { alive = false; };
@@ -99,44 +121,77 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
     for (const list of [...Object.values(siteDir.rows ?? {}), ...Object.values(siteDir.languages ?? {})]) {
       for (const s of list ?? []) consider(s);
     }
-    setSites([...byHost.values()].slice(0, 24));
+    setSites([...byHost.values()]);
     setMatchedLangs(
       Object.entries(siteDir.languages ?? {})
         .filter(([name, list]) => name.toLowerCase().includes(needle) && list.length > 0)
         .map(([name, list]) => ({ name, count: list.length }))
     );
-    setContinueMatches(contList.filter((c) => c.name.toLowerCase().includes(needle)).slice(0, 12));
+    setContinueMatches(contList.filter((c) => c.name.toLowerCase().includes(needle)));
+    setSeriesMatches(
+      filmSeriesRef.current.filter(({ brand }) =>
+        brand.name.toLowerCase().includes(needle) ||
+        (brand.titles ?? []).some((t) => t.name.toLowerCase().includes(needle))
+      )
+    );
   }, []);
 
   const run = useCallback((text: string): void => {
     const term = text.trim();
     const myReq = ++reqIdRef.current;
+    setReveal({ movies: 24, series: 24, channels: 24, sites: 24 });
     if (term.length < 2) {
       setTitles([]);
       setChannels([]);
       setSites([]);
       setMatchedLangs([]);
       setContinueMatches([]);
+      setSeriesMatches([]);
       setBusy(false);
       return;
     }
     const cachedTitles = peekCache<CatalogTitle[]>(`/api/catalog/search?q=${encodeURIComponent(term)}`, true);
     if (cachedTitles) setTitles(cachedTitles);
     setBusy(!cachedTitles);
+    setMoreTitles({ active: true, busy: false, done: false });
+    titlesQRef.current = term;
     let pending = 2;
     const done = (): void => { if (--pending <= 0 && myReq === reqIdRef.current) setBusy(false); };
     filterStatic(term);
 
     void api.iptv.channels('', { q: term })
-      .then((r) => { if (myReq === reqIdRef.current) setChannels(r.channels.slice(0, 24)); })
+      .then((r) => { if (myReq === reqIdRef.current) setChannels(r.channels); })
       .catch(() => { if (myReq === reqIdRef.current) setChannels([]); })
       .finally(done);
 
     void api.catalog.search(term)
-      .then((found) => { if (myReq === reqIdRef.current) setTitles(found); })
+      .then((found) => {
+        if (myReq !== reqIdRef.current) return;
+        setTitles(found);
+        setMoreTitles({ active: true, busy: false, done: found.length < 24 });
+      })
       .catch(() => { if (myReq === reqIdRef.current) setTitles([]); })
       .finally(done);
   }, [filterStatic]);
+
+  // Fetch the next raw page of title results (skip = raw offset into the server's merged list).
+  const loadMoreTitles = useCallback((): void => {
+    const term = titlesQRef.current;
+    if (!term || moreTitles.busy || moreTitles.done) return;
+    const myReq = reqIdRef.current;
+    setMoreTitles((m) => ({ ...m, busy: true }));
+    api.catalog.search(term, titles.length)
+      .then((more) => {
+        if (myReq !== reqIdRef.current) return;
+        setTitles((prev) => {
+          const seen = new Set(prev.map((x) => `${x.type}:${x.id}`));
+          const added = (more ?? []).filter((x) => !seen.has(`${x.type}:${x.id}`));
+          return [...prev, ...added];
+        });
+        setMoreTitles({ active: true, busy: false, done: (more ?? []).length === 0 });
+      })
+      .catch(() => { if (myReq === reqIdRef.current) setMoreTitles((m) => ({ ...m, busy: false })); });
+  }, [titles.length, moreTitles.busy, moreTitles.done]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => run(q), 90);
@@ -238,7 +293,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   const series = useMemo(() => titles.filter((item) => item.type !== 'movie'), [titles]);
   const cloudMatches = useMemo(() => (q.trim().length >= 2 ? matchLibraryQuery(cloudPool, q, (it) => `${it.name} ${it.provider}`, 16) : []), [cloudPool, q]);
   const localMatches = useMemo(() => (q.trim().length >= 2 ? matchLibraryQuery(localPool, q, (it) => `${it.title || ''} ${it.name}`, 16) : []), [localPool, q]);
-  const hasResults = movies.length > 0 || series.length > 0 || cloudMatches.length > 0 || localMatches.length > 0 || channels.length > 0 || sites.length > 0;
+  const hasResults = movies.length > 0 || series.length > 0 || seriesMatches.length > 0 || cloudMatches.length > 0 || localMatches.length > 0 || channels.length > 0 || sites.length > 0;
 
   useEffect(() => {
     if ((tab === 'cloud' && cloudMatches.length === 0) || (tab === 'local' && localMatches.length === 0)) {
@@ -246,6 +301,38 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
     }
   }, [tab, cloudMatches.length, localMatches.length]);
   const nothing = !busy && q.trim().length >= 2 && !hasResults && !matchedLangs.length && !continueMatches.length;
+
+  // Title lists page from the server by raw cursor (skip = raw count fetched).
+  // Each list gets its own sentinel so tab=all movie hits never block series.
+  const titlesPagingActive = tab === 'all' || tab === 'movies' || tab === 'series';
+  useInfiniteSentinel(
+    moviesEndRef,
+    titlesPagingActive && (tab !== 'series') && !moreTitles.busy && !moreTitles.done && titles.length > 0,
+    loadMoreTitles,
+    '400px',
+    `${tab}|${titles.length}|${moreTitles.busy}|${moreTitles.done}`
+  );
+  useInfiniteSentinel(
+    seriesEndRef,
+    titlesPagingActive && (tab !== 'movies') && !moreTitles.busy && !moreTitles.done && titles.length > 0,
+    loadMoreTitles,
+    '400px',
+    `${tab}|${titles.length}|${moreTitles.busy}|${moreTitles.done}`
+  );
+  useInfiniteSentinel(
+    channelsEndRef,
+    (tab === 'all' || tab === 'channels') && (reveal.channels ?? 24) < channels.length,
+    () => setReveal((prev) => ({ ...prev, channels: Math.min(channels.length, (prev.channels ?? 24) + 24) })),
+    '400px',
+    `${tab}|${channels.length}|${reveal.channels}`
+  );
+  useInfiniteSentinel(
+    sitesEndRef,
+    (tab === 'all' || tab === 'sites') && (reveal.sites ?? 24) < sites.length,
+    () => setReveal((prev) => ({ ...prev, sites: Math.min(sites.length, (prev.sites ?? 24) + 24) })),
+    '400px',
+    `${tab}|${sites.length}|${reveal.sites}`
+  );
 
   return (
     <div className="screen">
@@ -296,7 +383,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
             active={tab}
             onSelect={setTab}
             items={[
-              ['all', `All (${titles.length + cloudMatches.length + localMatches.length + channels.length + sites.length})`],
+              ['all', `All (${titles.length + seriesMatches.length + cloudMatches.length + localMatches.length + channels.length + sites.length})`],
               ['movies', `Movies (${movies.length})`],
               ['series', `Series (${series.length})`],
               ...(cloudMatches.length > 0 ? [['cloud', `Debrid (${cloudMatches.length})`] as [TabKey, string]] : []),
@@ -338,6 +425,28 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
         </>
       )}
 
+      {tab === 'all' && seriesMatches.length > 0 && (
+        <>
+          <div className="row-title"><h2>Film series</h2><span className="muted">{seriesMatches.length}</span></div>
+          <div className="row">
+            {seriesMatches.map(({ platform, brand }) => (
+              <button
+                key={`${platform}:${brand.id}`}
+                type="button"
+                className="brand-hub-card film-series-card"
+                style={{ minWidth: 196, width: 196, height: 86 }}
+                data-nav
+                title={brand.name}
+                onClick={() => navigate(`/brand/${platform}/${encodeURIComponent(brand.id)}`)}
+              >
+                {brand.image && <img src={brand.image} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none'; }} />}
+                <span className="film-series-name">{brand.name}</span>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+
       {([
         ['movies', 'Movies', movies],
         ['series', 'Series', series]
@@ -346,8 +455,14 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
           <div key={key}>
             <div className="row-title"><h2>{heading}</h2><span className="muted">{list.length}</span></div>
             <div className="poster-grid">
-              {list.slice(0, 24).map((item) => <PosterCard key={item.id + item.type} t={item} />)}
+              {list.map((item) => <PosterCard key={item.id + item.type} t={item} />)}
             </div>
+            {moreTitles.busy && <div className="loadmore"><span className="muted small">Loading more…</span></div>}
+            {!moreTitles.done && !moreTitles.busy && (
+              <div className="loadmore" ref={key === 'series' ? seriesEndRef : moviesEndRef}>
+                <button data-nav className="chipbtn" onClick={loadMoreTitles}>Load more</button>
+              </div>
+            )}
           </div>
         ) : null
       )}
@@ -409,7 +524,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
         <>
           <div className="row-title"><h2>{t('search.channels')}</h2><span className="muted">{channels.length}</span></div>
           <div className="grid tight">
-            {channels.map((c) => (
+            {channels.slice(0, reveal.channels ?? 24).map((c) => (
               <button key={c.id} className="card channel" data-nav onClick={() => void playChannel(c)}>
                 {c.logo && <img src={c.logo} alt="" loading="lazy" onError={(e) => (e.currentTarget.style.display = 'none')} />}
                 <div className="card-title">{c.name}</div>
@@ -417,6 +532,13 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
               </button>
             ))}
           </div>
+          {(reveal.channels ?? 24) < channels.length && (
+            <div className="loadmore" ref={channelsEndRef}>
+              <button data-nav className="chipbtn" onClick={() => setReveal((prev) => ({ ...prev, channels: (prev.channels ?? 24) + 24 }))}>
+                Show more ({(channels.length - (reveal.channels ?? 24))} left)
+              </button>
+            </div>
+          )}
         </>
       )}
 
@@ -424,7 +546,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
         <>
           <div className="row-title"><h2>{t('search.sites')}</h2><span className="muted">{sites.length}</span></div>
           <div className="row">
-            {sites.map((s) => (
+            {sites.slice(0, reveal.sites ?? 24).map((s) => (
               <SiteCard
                 key={s.url}
                 s={s}
@@ -433,6 +555,13 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
               />
             ))}
           </div>
+          {(reveal.sites ?? 24) < sites.length && (
+            <div className="loadmore" ref={sitesEndRef}>
+              <button data-nav className="chipbtn" onClick={() => setReveal((prev) => ({ ...prev, sites: (prev.sites ?? 24) + 24 }))}>
+                Show more ({(sites.length - (reveal.sites ?? 24))} left)
+              </button>
+            </div>
+          )}
         </>
       )}
 

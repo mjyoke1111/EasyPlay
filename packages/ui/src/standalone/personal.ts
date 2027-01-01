@@ -6,7 +6,7 @@ import type {
 import type { NativeAndroidBridge, UpdateCheckResult } from '../api-types';
 import {
   K, SA_STARTED_AT, SA_UNHANDLED, dispatchSaEvent, fetchExternalText, getSettings, healthPayload, isSafeKey, localCrud,
-  lsDel, memTextCache, mergeTimestampedList, nativeAndroidBridge, readJson, saListWatched, saProfilesState,
+  lsDel, memTextCache, mergeTimestampedList, nativeAndroidBridge, proxyBase, readJson, saListWatched, saProfilesState,
   saReadWatched, saWatchedKey, setSettings, uid, writeJson
 } from './store';
 import { warmStandaloneAddons } from './racer';
@@ -157,19 +157,24 @@ export async function checkStandaloneUpdate(force: boolean, nat: NativeAndroidBr
     }
   }
 
-  const pageHtml = await fetchExternalText(SA_UPDATE_PAGE, { timeoutMs: 8000, ttlMs: SA_UPDATE_CACHE_MS, force: true });
-  const htmlTag = parseReleaseTagFromHtml(pageHtml || '');
-  if (htmlTag) {
-    const info: UpdateCheckResult = {
-      current: APP_VERSION,
-      latest: htmlTag,
-      url: SA_UPDATE_PAGE.replace(/\/releases\/latest$/i, `/releases/tag/v${htmlTag}`),
-      available: compareSemver(htmlTag, APP_VERSION) > 0,
-      checkedAt
-    };
-    lastSaUpdateFailAt = 0;
-    writeJson(K.updateCache, { at: Date.now(), info });
-    return mergeNativeUpdateFlags(info, nativeSt);
+  // The release page is github.com HTML, which carries no CORS header, so a direct browser fetch can never read it -
+  // the request is refused before the body is seen and every check leaves a console error. It only works when the
+  // request goes out through a native proxy, so skip it in a zero-server browser PWA and report the failure instead.
+  if (proxyBase()) {
+    const pageHtml = await fetchExternalText(SA_UPDATE_PAGE, { timeoutMs: 8000, ttlMs: SA_UPDATE_CACHE_MS, force: true });
+    const htmlTag = parseReleaseTagFromHtml(pageHtml || '');
+    if (htmlTag) {
+      const info: UpdateCheckResult = {
+        current: APP_VERSION,
+        latest: htmlTag,
+        url: SA_UPDATE_PAGE.replace(/\/releases\/latest$/i, `/releases/tag/v${htmlTag}`),
+        available: compareSemver(htmlTag, APP_VERSION) > 0,
+        checkedAt
+      };
+      lastSaUpdateFailAt = 0;
+      writeJson(K.updateCache, { at: Date.now(), info });
+      return mergeNativeUpdateFlags(info, nativeSt);
+    }
   }
 
   lastSaUpdateFailAt = Date.now();

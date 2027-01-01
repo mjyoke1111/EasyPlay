@@ -107,6 +107,7 @@ jobs:
         run: |
           npm run check:versions
           npm run check:docs
+          npm run check:byo-feeds
           npm run audit:deps
 
       - name: Desktop & scripts syntax check

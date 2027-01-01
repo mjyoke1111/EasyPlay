@@ -99,6 +99,7 @@ test('defaultHomeRows returns canonical list and fresh copies each call', () => 
     { id: 'mylist', label: 'My List', enabled: true },
     { id: 'debrid', label: 'Debrid Cloud', enabled: true },
     { id: 'hubs', label: 'Streaming Hubs', enabled: true },
+    { id: 'kids', label: 'Kids & Family', enabled: true },
     { id: 'trending', label: 'Trending & Popular', enabled: true },
     { id: 'genres', label: 'Genres & Curated', enabled: true },
     { id: 'addons', label: 'Catalog Addons & MDBList', enabled: true },
@@ -109,7 +110,7 @@ test('defaultHomeRows returns canonical list and fresh copies each call', () => 
   rows[0].enabled = false;
   rows.pop();
   const fresh = defaultHomeRows();
-  assert.equal(fresh.length, 9);
+  assert.equal(fresh.length, 10);
   assert.equal(fresh[0].enabled, true);
 });
 
@@ -128,10 +129,10 @@ test('normalizeHomeRows preserves user order and enabled flags, drops invalid/du
   ];
 
   const normalized = normalizeHomeRows(custom);
-  assert.equal(normalized.length, 9);
+  assert.equal(normalized.length, 10);
   assert.deepEqual(
     normalized.map((r) => r.id),
-    ['debrid', 'iptv', 'continue', 'mylist', 'hubs', 'trending', 'genres', 'addons', 'local']
+    ['debrid', 'iptv', 'continue', 'mylist', 'hubs', 'kids', 'trending', 'genres', 'addons', 'local']
   );
   assert.equal(normalized[0].enabled, true);
   assert.equal(normalized[1].enabled, false);
@@ -153,7 +154,7 @@ test('defaultAutoPlayProfile returns sensible defaults and AppSettings accepts b
     autoPlayProfile: profile,
     homeRows: defaultHomeRows()
   };
-  assert.equal(settings.homeRows?.length, 9);
+  assert.equal(settings.homeRows?.length, 10);
   assert.equal(settings.autoPlayProfile?.maxResolution, 2160);
 });
 
@@ -458,7 +459,7 @@ test('DEFAULT_AUTO_PLAY_PROFILE is frozen and debrid helpers resist malformed in
 
   const protoRows = JSON.parse('[{"id":"__proto__","enabled":true},{"id":"constructor","enabled":false},{"id":"prototype","enabled":true}]');
   const norm = normalizeHomeRows(protoRows);
-  assert.equal(norm.length, 9);
+  assert.equal(norm.length, 10);
   assert.equal(norm.some((r) => r.id === '__proto__' || r.id === 'constructor' || r.id === 'prototype'), false);
 
   // Malformed scoreStreamForProfile & matchDebridCloudTitle inputs never throw or return NaN

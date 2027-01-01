@@ -7,6 +7,7 @@ export const EASYPLAY_SITES_URL = `${EP}/sites.json`;
 export const EASYPLAY_EVENTS_URL = `${EP}/events.json`;
 export const EASYPLAY_DEEPLINKS_URL = `${EP}/deeplinks.json`;
 export const EASYPLAY_COLLECTIONS_URL = `${EP}/collections.json`;
+export const EASYPLAY_FILM_SERIES_URL = `${EP}/film-series.json`;
 export const EASYPLAY_LANGUAGES_BASE = `${EP}/languages/`;
 export const EASYPLAY_BRANDS_BASE = `${EP}/brands/`;
 
@@ -16,6 +17,7 @@ export const INDEX_MIRRORS: readonly string[] = [
 ];
 export const DEEPLINK_MIRRORS: readonly string[] = [EASYPLAY_DEEPLINKS_URL];
 export const COLLECTION_MIRRORS: readonly string[] = [EASYPLAY_COLLECTIONS_URL];
+export const FILM_SERIES_MIRRORS: readonly string[] = [EASYPLAY_FILM_SERIES_URL];
 export const LANGUAGE_BASE_MIRRORS: readonly string[] = [EASYPLAY_LANGUAGES_BASE];
 export const BRAND_BASE_MIRRORS: readonly string[] = [EASYPLAY_BRANDS_BASE];
 
