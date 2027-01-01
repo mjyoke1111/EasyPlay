@@ -45,13 +45,23 @@ export const saReadWatched = (): Record<string, WatchedEntry> => readJsonLs<Reco
 export const saListWatched = (): WatchedEntry[] =>
   Object.values(saReadWatched()).sort((a, b) => b.watchedAt.localeCompare(a.watchedAt));
 
-export const getSettings = (): AppSettings => ({
+const SETTINGS_BASE = {
   ...DEFAULT_SETTINGS,
   smartAutoPlay: true,
   adblock: true,
-  ...(import.meta.env.VITE_BYO_SOURCES === '1' ? { streamAddons: [] } : {}),
-  ...readJsonLs<Partial<AppSettings>>(K.settings, {})
-}) as AppSettings;
+  ...(import.meta.env.VITE_BYO_SOURCES === '1' ? { streamAddons: [] } : {})
+} as AppSettings;
+let settingsRawMemo: string | null = null;
+let settingsMemo: AppSettings | null = null;
+export const getSettings = (): AppSettings => {
+  const raw = lsGet(K.settings);
+  if (settingsMemo && raw === settingsRawMemo) return settingsMemo;
+  let stored: Partial<AppSettings> = {};
+  if (raw) { try { stored = JSON.parse(raw) as Partial<AppSettings>; } catch { stored = {}; } }
+  settingsMemo = { ...SETTINGS_BASE, ...stored } as AppSettings;
+  settingsRawMemo = raw;
+  return settingsMemo;
+};
 
 export const setSettings = (patch: Partial<AppSettings>): AppSettings => {
   const next = { ...getSettings(), ...patch };
@@ -121,12 +131,33 @@ function setMemTextCache(url: string, at: number, text: string): void {
   memTextBytes += text.length;
 }
 
+// ponytail: in-memory SWR index; keys added by other tabs after the first scan only enter eviction on next boot.
+const saSwrIndex = new Map<string, { at: number; len: number }>();
+let saSwrIndexReady = false;
+function ensureSaSwrIndex(): void {
+  if (saSwrIndexReady) return;
+  saSwrIndexReady = true;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(SA_SWR_PREFIX) || saSwrIndex.has(key)) continue;
+      const val = localStorage.getItem(key) ?? '';
+      let at = 0;
+      try { at = Number((JSON.parse(val) as { at?: number })?.at) || 0; } catch { /* ignore */ }
+      saSwrIndex.set(key, { at, len: val.length });
+    }
+  } catch { /* ignore */ }
+}
+
 function readSaSwr(url: string): { at: number; text: string } | null {
   try {
-    const raw = localStorage.getItem(SA_SWR_PREFIX + url);
+    const key = SA_SWR_PREFIX + url;
+    const raw = localStorage.getItem(key);
     if (!raw) return null;
     const p = JSON.parse(raw) as { at?: number; text?: string };
-    return typeof p?.at === 'number' && typeof p.text === 'string' ? { at: p.at, text: p.text } : null;
+    if (typeof p?.at !== 'number' || typeof p.text !== 'string') return null;
+    saSwrIndex.set(key, { at: p.at, len: raw.length });
+    return { at: p.at, text: p.text };
   } catch { return null; }
 }
 
@@ -134,27 +165,24 @@ function writeSaSwr(url: string, text: string): void {
   const perEntryMax = IS_TV_CLASSIC ? 140_000 : 450_000;
   if (!text || text.length > perEntryMax) return;
   try {
+    ensureSaSwrIndex();
     const k = SA_SWR_PREFIX + url;
-    const payload = JSON.stringify({ at: Date.now(), text });
+    const at = Date.now();
+    const payload = JSON.stringify({ at, text });
     const entries: Array<{ key: string; len: number; at: number }> = [];
     let totalBytes = 0;
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (key?.startsWith(SA_SWR_PREFIX) && key !== k) {
-        const val = localStorage.getItem(key) ?? '';
-        let at = 0;
-        try { at = Number((JSON.parse(val) as { at?: number })?.at) || 0; } catch { /* ignore */ }
-        entries.push({ key, len: val.length, at });
-        totalBytes += val.length;
-      }
-    }
+    saSwrIndex.forEach((meta, key) => {
+      if (key !== k) { entries.push({ key, len: meta.len, at: meta.at }); totalBytes += meta.len; }
+    });
     entries.sort((a, b) => a.at - b.at);
     while (entries.length > 0 && (entries.length >= SA_SWR_MAX_KEYS || totalBytes + payload.length > SA_SWR_MAX_BYTES)) {
       const rm = entries.shift()!;
       localStorage.removeItem(rm.key);
+      saSwrIndex.delete(rm.key);
       totalBytes = Math.max(0, totalBytes - rm.len);
     }
     localStorage.setItem(k, payload);
+    saSwrIndex.set(k, { at, len: payload.length });
   } catch { /* quota */ }
 }
 

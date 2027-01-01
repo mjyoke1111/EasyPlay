@@ -9,10 +9,8 @@ export class Store<T extends object> {
   }
   get = (): T => this.state;
   set = (patch: Partial<T>): void => {
-    const keys = Object.keys(patch) as Array<keyof T>;
     let changed = false;
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i];
+    for (const k in patch) {
       if (!Object.is(this.state[k], patch[k])) {
         changed = true;
         break;
@@ -94,11 +92,8 @@ export function requestEpisode(season: number, episode: number): void {
 export const navigate = (hash: string): void => { location.hash = hash; };
 export const currentRoute = (): string =>
   typeof location !== 'undefined' ? (location.hash.replace(/^#/, '') || '/home') : '/home';
-export const useRoute = (): string =>
-  useSyncExternalStore(
-    (cb) => {
-      window.addEventListener('hashchange', cb);
-      return () => window.removeEventListener('hashchange', cb);
-    },
-    currentRoute
-  );
+const subscribeHash = (cb: () => void): (() => void) => {
+  window.addEventListener('hashchange', cb);
+  return () => window.removeEventListener('hashchange', cb);
+};
+export const useRoute = (): string => useSyncExternalStore(subscribeHash, currentRoute);

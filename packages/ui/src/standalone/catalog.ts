@@ -1274,8 +1274,16 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
     } catch {
       return null;
     }
-    if (!parsed || typeof parsed !== 'object' || !Array.isArray((parsed as { metas?: unknown }).metas)) return null;
-    return parseCinemetaList(text, type);
+    const metas = parsed && typeof parsed === 'object' ? (parsed as { metas?: unknown }).metas : null;
+    if (!Array.isArray(metas)) return null;
+    const out: CatalogTitle[] = [];
+    for (let i = 0; i < metas.length; i++) {
+      const m = metas[i];
+      if (!m || typeof m !== 'object') continue;
+      const t = parseCinemetaMeta(m as Record<string, unknown>, type);
+      if (t.id && t.name) out.push(t);
+    }
+    return out;
   };
   let text = await fetchExternalText(url, { ttlMs: 1800_000 });
   if (text === null) throw new Error('Catalog temporarily unavailable');
@@ -1683,6 +1691,65 @@ export function buildStandaloneDeeplinks(
   return out;
 }
 
+let memoDeeplinkMirrorText = '';
+let memoDeeplinkMirrorParsed: Record<string, unknown> = {};
+function parseDeeplinkMirror(text: string): Record<string, unknown> {
+  if (text === memoDeeplinkMirrorText && text) return memoDeeplinkMirrorParsed;
+  let next: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) next = parsed as Record<string, unknown>;
+  } catch { next = {}; }
+  memoDeeplinkMirrorText = text;
+  memoDeeplinkMirrorParsed = next;
+  return next;
+}
+let memoDlBaseKey = '';
+let memoDlBaseTable: Record<string, DeeplinkTemplateEntry> = {};
+function deeplinkBaseTable(mirrorText: string | null): Record<string, DeeplinkTemplateEntry> {
+  const key = IS_BYO_SOURCES ? '1' : (mirrorText ?? '');
+  if (key === memoDlBaseKey) return memoDlBaseTable;
+  const table: Record<string, DeeplinkTemplateEntry> = {};
+  const merge = (raw: Record<string, unknown>): void => {
+    for (const [k, v] of Object.entries(raw)) if (!k.startsWith('@') && v && typeof v === 'object' && !Array.isArray(v)) table[k] = { ...(table[k] ?? {}), ...(v as Record<string, unknown>) };
+  };
+  if (!IS_BYO_SOURCES) merge(BUNDLED_FALLBACK_DEEPLINKS as Record<string, unknown>);
+  if (!IS_BYO_SOURCES && mirrorText) merge(parseDeeplinkMirror(mirrorText));
+  memoDlBaseKey = key;
+  memoDlBaseTable = table;
+  return table;
+}
+
+type SaAddonCatalogTp = 'movie' | 'series' | 'anime' | 'tv' | 'channel';
+interface SaAddonManifest {
+  name?: string;
+  catalogs?: Array<{ type?: string; id?: string; name?: string; extra?: Array<{ name?: string; isRequired?: boolean; options?: unknown[] }> }>;
+}
+function addonCatalogs(
+  manifest: SaAddonManifest,
+  root: string,
+  addonName: string,
+  limit: number
+): Array<{ addonUrl: string; addonName: string; type: SaAddonCatalogTp; id: string; name: string; defaultExtra?: string }> {
+  const rows: Array<{ addonUrl: string; addonName: string; type: SaAddonCatalogTp; id: string; name: string; defaultExtra?: string }> = [];
+  for (const c of Array.isArray(manifest.catalogs) ? manifest.catalogs : []) {
+    const rawTp = String(c.type ?? '').toLowerCase();
+    const tp: SaAddonCatalogTp | null = (rawTp === 'movie' || rawTp === 'series' || rawTp === 'anime' || rawTp === 'tv' || rawTp === 'channel') ? rawTp : null;
+    if (!tp || !c.id) continue;
+    const reqEx = Array.isArray(c.extra) ? c.extra.filter((e) => e?.isRequired) : [];
+    if (reqEx.length > 1 || (reqEx.length === 1 && reqEx[0].name === 'search')) continue;
+    let defaultExtra: string | undefined;
+    if (reqEx.length === 1) {
+      const opt = Array.isArray(reqEx[0].options) ? reqEx[0].options.find((o) => typeof o === 'string' && o.trim()) : undefined;
+      if (typeof opt !== 'string' || !reqEx[0].name) continue;
+      defaultExtra = `${encodeURIComponent(reqEx[0].name)}=${encodeURIComponent(opt.trim())}`;
+    }
+    rows.push({ addonUrl: root, addonName, type: tp, id: String(c.id), name: String(c.name || c.id), ...(defaultExtra ? { defaultExtra } : {}) });
+    if (rows.length >= limit) break;
+  }
+  return rows;
+}
+
 export async function handleCatalogRoutes(
   pathname: string,
   m: string,
@@ -1815,25 +1882,9 @@ export async function handleCatalogRoutes(
     const txt = await fetchExternalText(`${root}/manifest.json`, { timeoutMs: 8000, force: true });
     if (!txt) return { ok: false, error: 'Could not reach addon manifest.json' };
     try {
-      const manifest = JSON.parse(txt) as { name?: string; catalogs?: Array<{ type?: string; id?: string; name?: string; extra?: Array<{ name?: string; isRequired?: boolean; options?: unknown[] }> }> };
+      const manifest = JSON.parse(txt) as SaAddonManifest;
       const addonName = String(manifest.name ?? '').trim() || hostOf(root, 'Addon');
-      const catalogs: Array<{ addonUrl: string; addonName: string; type: 'movie' | 'series' | 'anime' | 'tv' | 'channel'; id: string; name: string; defaultExtra?: string }> = [];
-      for (const c of Array.isArray(manifest.catalogs) ? manifest.catalogs : []) {
-        const rawTp = String(c.type ?? '').toLowerCase();
-        const tp = (rawTp === 'movie' || rawTp === 'series' || rawTp === 'anime' || rawTp === 'tv' || rawTp === 'channel') ? rawTp : null;
-        if (!tp || !c.id) continue;
-        const reqEx = Array.isArray(c.extra) ? c.extra.filter((e) => e?.isRequired) : [];
-        if (reqEx.length > 1 || (reqEx.length === 1 && reqEx[0].name === 'search')) continue;
-        let defaultExtra: string | undefined;
-        if (reqEx.length === 1) {
-          const opt = Array.isArray(reqEx[0].options) ? reqEx[0].options.find((o) => typeof o === 'string' && o.trim()) : undefined;
-          if (typeof opt !== 'string' || !reqEx[0].name) continue;
-          defaultExtra = `${encodeURIComponent(reqEx[0].name)}=${encodeURIComponent(opt.trim())}`;
-        }
-        catalogs.push({ addonUrl: root, addonName, type: tp, id: String(c.id), name: String(c.name || c.id), ...(defaultExtra ? { defaultExtra } : {}) });
-        if (catalogs.length >= 16) break;
-      }
-      return { ok: true, root, name: addonName, catalogs };
+      return { ok: true, root, name: addonName, catalogs: addonCatalogs(manifest, root, addonName, 16) };
     } catch { return { ok: false, error: 'Invalid addon manifest JSON' }; }
   }
   if (pathname === '/api/addons/catalogs') {
@@ -1844,25 +1895,9 @@ export async function handleCatalogRoutes(
       const root = cleanAddonUrl(a.url), txt = await fetchExternalText(`${root}/manifest.json`, { timeoutMs: 7000, ttlMs: 900_000 });
       if (!txt) return [] as typeof out;
       try {
-        const manifest = JSON.parse(txt) as { name?: string; catalogs?: Array<{ type?: string; id?: string; name?: string; extra?: Array<{ name?: string; isRequired?: boolean; options?: unknown[] }> }> };
+        const manifest = JSON.parse(txt) as SaAddonManifest;
         const addonName = String(manifest.name ?? '').trim() || a.name || hostOf(root, 'Addon');
-        const rows: typeof out = [];
-        for (const c of Array.isArray(manifest.catalogs) ? manifest.catalogs : []) {
-          const rawTp = String(c.type ?? '').toLowerCase();
-          const tp = (rawTp === 'movie' || rawTp === 'series' || rawTp === 'anime' || rawTp === 'tv' || rawTp === 'channel') ? rawTp : null;
-          if (!tp || !c.id) continue;
-          const reqEx = Array.isArray(c.extra) ? c.extra.filter((e) => e?.isRequired) : [];
-          if (reqEx.length > 1 || (reqEx.length === 1 && reqEx[0].name === 'search')) continue;
-          let defaultExtra: string | undefined;
-          if (reqEx.length === 1) {
-            const opt = Array.isArray(reqEx[0].options) ? reqEx[0].options.find((o) => typeof o === 'string' && o.trim()) : undefined;
-            if (typeof opt !== 'string' || !reqEx[0].name) continue;
-            defaultExtra = `${encodeURIComponent(reqEx[0].name)}=${encodeURIComponent(opt.trim())}`;
-          }
-          rows.push({ addonUrl: root, addonName, type: tp, id: String(c.id), name: String(c.name || c.id), ...(defaultExtra ? { defaultExtra } : {}) });
-          if (rows.length >= 16) break;
-        }
-        return rows;
+        return addonCatalogs(manifest, root, addonName, 16);
       } catch { return [] as typeof out; }
     }));
     for (const r of results) for (const c of r) out.push(c);
@@ -2162,9 +2197,6 @@ export async function handleCatalogRoutes(
     const sources = readJson<SiteSource[]>(K.sources, []);
     const dlUrls = sources.filter((s) => s.enabled !== false && s.type === 'deeplinks' && /^https?:\/\//i.test(s.url)).map((s) => s.url);
     if (IS_BYO_SOURCES && dlUrls.length === 0) return [];
-    const table: Record<string, DeeplinkTemplateEntry> = {};
-    const mergeObj = (raw: Record<string, unknown>): void => { for (const [k, v] of Object.entries(raw)) if (!k.startsWith('@') && v && typeof v === 'object' && !Array.isArray(v)) table[k] = { ...(table[k] ?? {}), ...(v as Record<string, unknown>) }; };
-    if (!IS_BYO_SOURCES) mergeObj(BUNDLED_FALLBACK_DEEPLINKS as Record<string, unknown>);
     const sitesSrc = sources.find((s) => s.type === 'sites' && s.enabled !== false);
     const customDlUrls = [...new Set(dlUrls.filter((u) => IS_BYO_SOURCES || !DEEPLINK_MIRRORS.includes(u)))];
     const [mirrorText, customTexts, sText] = await Promise.all([
@@ -2172,7 +2204,8 @@ export async function handleCatalogRoutes(
       Promise.all(customDlUrls.map((u) => fetchExternalText(u, { ttlMs: 3600_000, timeoutMs: 4000 }).catch(() => null))),
       sitesSrc ? fetchExternalText(sitesSrc.url, { ttlMs: 1800_000, timeoutMs: 4000 }).catch(() => null) : Promise.resolve(null)
     ]);
-    if (mirrorText) try { mergeObj(JSON.parse(mirrorText) as Record<string, unknown>); } catch { /* ignore */ }
+    const table: Record<string, DeeplinkTemplateEntry> = { ...deeplinkBaseTable(mirrorText) };
+    const mergeObj = (raw: Record<string, unknown>): void => { for (const [k, v] of Object.entries(raw)) if (!k.startsWith('@') && v && typeof v === 'object' && !Array.isArray(v)) table[k] = { ...(table[k] ?? {}), ...(v as Record<string, unknown>) }; };
     for (const text of customTexts) if (text) try { mergeObj(JSON.parse(text) as Record<string, unknown>); } catch { /* ignore */ }
     const sitesMeta = parseSitesMetaMemoized(sText);
     const out = buildStandaloneDeeplinks(table, { tmdb, type, season, episode, anime, imdb, sitesMeta });

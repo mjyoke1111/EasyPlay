@@ -7,7 +7,7 @@ import type { AutoPlayProfile, HostSpeedTelemetry, TitleSourcePref } from '@easy
 import { iosNativeBridge } from '../tv-native';
 import { rewriteCastLoopbackUrl, streamEffectiveHeight, streamHdrTag } from '../ux-helpers';
 import {
-  IS_TV_CLASSIC, K, SA_UNHANDLED, cleanAddonUrl, fetchExternalText, getSettings, lsDel,
+  IS_TV_CLASSIC, K, SA_UNHANDLED, cleanAddonUrl, fetchExternalText, getSettings, lsDel, lsGet,
   nativeAndroidBridge, proxyBase, readJson, uid, writeJson
 } from './store';
 
@@ -193,9 +193,19 @@ function normalizeStatEntry(raw: Partial<HostStatEntry> | undefined, now: number
   };
 }
 
+let memoRaceRaw = '';
+let memoRaceParsed: Record<string, Partial<HostStatEntry>> = {};
 export function getRaceStats(now = Date.now()): Record<string, HostStatEntry> {
+  const raw = lsGet(K.raceStats);
+  if (raw !== memoRaceRaw) {
+    memoRaceRaw = raw;
+    try {
+      const parsed = raw ? JSON.parse(raw) as Record<string, Partial<HostStatEntry>> : {};
+      memoRaceParsed = parsed && typeof parsed === 'object' ? parsed : {};
+    } catch { memoRaceParsed = {}; }
+  }
   const out: Record<string, HostStatEntry> = {};
-  for (const [k, v] of Object.entries(readJson<Record<string, Partial<HostStatEntry>>>(K.raceStats, {}))) {
+  for (const [k, v] of Object.entries(memoRaceParsed)) {
     const clean = cleanHost(k);
     if (!clean) continue;
     out[clean] = normalizeStatEntry(v, now);
