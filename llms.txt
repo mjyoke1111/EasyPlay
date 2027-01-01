@@ -9,7 +9,7 @@
 - [Homepage & Interactive 7-Platform Video Demos](https://mjyoke1111.github.io/EasyPlay/): Official landing page, live benchmarks, 8-app comparison, and direct downloads.
 - [Full AI / Agent Technical Reference (`llms-full.txt`)](https://mjyoke1111.github.io/EasyPlay/llms-full.txt): Single-file complete technical overview for LLM agents and search crawlers.
 - [GitHub Repository (`mjyoke1111/EasyPlay`)](https://github.com/mjyoke1111/EasyPlay): MIT-licensed TypeScript + Rust N-API monorepo.
-- [Latest Published Release](https://github.com/mjyoke1111/EasyPlay/releases/latest): Multi-OS assets with unified `SHA256SUMS.txt` (currently `v3.12.2`).
+- [Latest Published Release](https://github.com/mjyoke1111/EasyPlay/releases/latest): Multi-OS assets with unified `SHA256SUMS.txt` (currently `v3.13.0`).
 - [Samsung TV Apps2Samsung BYO Repo (`mjyoke1111/EasyPlay-Tizen`)](https://github.com/mjyoke1111/EasyPlay-Tizen): Clean BYO `EasyPlay-Tizen.wgt` single-asset releases for Samsung Tizen 5.0–10.0 Smart TVs.
 - [Docker Container Image (`ghcr.io/mjyoke1111/easyplay`)](https://github.com/mjyoke1111/EasyPlay/pkgs/container/easyplay): Multi-arch (`linux/amd64`, `linux/arm64`) self-hosted server with 34-op Rust N-API + `/stremio/*` addon host.
 - [Store Matrix & Auto-Publishing](https://github.com/mjyoke1111/EasyPlay/blob/main/docs/PACKAGING.md): Full multi-store publishing matrix, required/optional Actions secrets, and one-time human-gated store steps.
@@ -17,33 +17,34 @@
 - [Komi Store](https://github-store.org/app/?repo=mjyoke1111%2FEasyPlay): Indexed Android, Windows, macOS & Linux installers; store listings update after publication.
 - [AppImageHub](https://appimage.github.io/easyplay/): Live Linux AppImage catalog listing (merged via [PR #14569](https://github.com/AppImage/appimage.github.io/pull/14569)).
 - [Homebrew Tap](https://github.com/mjyoke1111/homebrew-easyplay) · [Scoop Bucket](https://github.com/mjyoke1111/scoop-bucket): Live and auto-updated on every release (`livecheck`+`zap` / `checkver`+`autoupdate`).
-- [WinGet PR #524915](https://github.com/microsoft/winget-pkgs/pull/524915): `v3.12.2` manifest open under upstream review. [AM / AppMan PR #3263](https://github.com/ivan-hc/AM/pull/3263) merged live (`am -i easyplay`). [FlatPark #2559](https://github.com/flatpark/flatpark/issues/2559) remains under review.
+- [WinGet PR #525001](https://github.com/microsoft/winget-pkgs/pull/525001): `v3.13.0` manifest open under upstream review. [AM / AppMan PR #3263](https://github.com/ivan-hc/AM/pull/3263) merged live (`am -i easyplay`). [FlatPark #2559](https://github.com/flatpark/flatpark/issues/2559) remains under review.
 
-## What's New in `v3.12.2`
+## What's New in `v3.13.0`
 
-- **Curated Kids catalog:** the Kids hub uses the weekly `kidstab` feed for New/Popular/Top-rated movie and TV rails and the All Movies grid (200 movies, 100 per page), with the same ten child-safe studio tiles as AnantPlay. The `kids` collection was refreshed with Nickelodeon, Cartoon Network, Sony Animation, Blue Sky and Aardman titles.
-- **Correct sections, every time:** Movie, TV and Kids feeds reject items of the wrong type before rendering; Movies/TV remount cleanly when switching sections so rows and grids never leak from the previous catalog.
-- **Infinite browsing:** grids fetch 48-card scroll steps with a two-screen prefetch and no Load/Show more clicks; Kids rails/grid grow continuously, Movies/TV language rows include their own infinite All grid, and standalone language (`new`/`rated`/`classics`), genre filtering and cursor paging match the server. `v3.12.2` is the current published release.
+- **Unified Aniyomi-style browse:** Movies, TV Shows and Anime share one screen with Popular / Latest / Top rated / Classics listings, a compact language+genre Filters panel, and a single infinite poster grid. Film-series rails, anime genre walls, duplicate headings and the old Watch-on block are removed from browse.
+- **Infinite scroll fixed everywhere:** sparse/filtered pages auto-continue from the advanced cursor, repeated pages end cleanly, sibling feeds no longer block each other, Kids uses the dense curated/Family sources, and server/standalone filters compose with stable, non-overlapping pages.
+- **Faster quality-first streams:** strict 4K > 1440p > 1080p > 720p > lower ordering, caps applied as filters, cache upgrades to healthy higher tiers, and early settlement once the best available tier is confirmed. `v3.13.0` is the current published release.
 
-## Direct Downloads (latest published release `v3.12.2`)
 
-- [Windows Setup Installer (`easyPLAY-3.12.2-win-x64.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.12.2/easyPLAY-3.12.2-win-x64.exe)
-- [Windows Portable (`easyPLAY-3.12.2-win-x64-portable.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.12.2/easyPLAY-3.12.2-win-x64-portable.exe)
-- [macOS Apple Silicon (`easyPLAY-3.12.2-mac-arm64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.12.2/easyPLAY-3.12.2-mac-arm64.dmg)
-- [macOS Intel (`easyPLAY-3.12.2-mac-x64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.12.2/easyPLAY-3.12.2-mac-x64.dmg)
-- [Linux x64 AppImage (`easyPLAY-3.12.2-linux-x86_64.AppImage`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.12.2/easyPLAY-3.12.2-linux-x86_64.AppImage)
-- [Linux x64 DEB (`easyPLAY-3.12.2-linux-amd64.deb`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.12.2/easyPLAY-3.12.2-linux-amd64.deb)
-- [Linux ARM64 AppImage (`easyPLAY-3.12.2-linux-arm64.AppImage`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.12.2/easyPLAY-3.12.2-linux-arm64.AppImage)
-- [Linux ARM64 DEB (`easyPLAY-3.12.2-linux-arm64.deb`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.12.2/easyPLAY-3.12.2-linux-arm64.deb)
-- [Android Phone / Android TV / Fire TV APK (`EasyPlay.apk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.12.2/EasyPlay.apk)
+## Direct Downloads (latest published release `v3.13.0`)
+
+- [Windows Setup Installer (`easyPLAY-3.13.0-win-x64.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.13.0/easyPLAY-3.13.0-win-x64.exe)
+- [Windows Portable (`easyPLAY-3.13.0-win-x64-portable.exe`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.13.0/easyPLAY-3.13.0-win-x64-portable.exe)
+- [macOS Apple Silicon (`easyPLAY-3.13.0-mac-arm64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.13.0/easyPLAY-3.13.0-mac-arm64.dmg)
+- [macOS Intel (`easyPLAY-3.13.0-mac-x64.dmg`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.13.0/easyPLAY-3.13.0-mac-x64.dmg)
+- [Linux x64 AppImage (`easyPLAY-3.13.0-linux-x86_64.AppImage`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.13.0/easyPLAY-3.13.0-linux-x86_64.AppImage)
+- [Linux x64 DEB (`easyPLAY-3.13.0-linux-amd64.deb`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.13.0/easyPLAY-3.13.0-linux-amd64.deb)
+- [Linux ARM64 AppImage (`easyPLAY-3.13.0-linux-arm64.AppImage`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.13.0/easyPLAY-3.13.0-linux-arm64.AppImage)
+- [Linux ARM64 DEB (`easyPLAY-3.13.0-linux-arm64.deb`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.13.0/easyPLAY-3.13.0-linux-arm64.deb)
+- [Android Phone / Android TV / Fire TV APK (`EasyPlay.apk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.13.0/EasyPlay.apk)
 - [Samsung Tizen Smart TV BYO (`EasyPlay-Tizen.wgt`)](https://github.com/mjyoke1111/EasyPlay-Tizen/releases/latest)
-- [Samsung Tizen Direct Sideload (`EasyPlay.wgt`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.12.2/EasyPlay.wgt)
-- [LG webOS Smart TV Package (`app.easyplay.tv_3.12.2_all.ipk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.12.2/app.easyplay.tv_3.12.2_all.ipk)
-- [iOS Simulator Build (`EasyPlay-ios-simulator.zip`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.12.2/EasyPlay-ios-simulator.zip)
+- [Samsung Tizen Direct Sideload (`EasyPlay.wgt`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.13.0/EasyPlay.wgt)
+- [LG webOS Smart TV Package (`app.easyplay.tv_3.13.0_all.ipk`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.13.0/app.easyplay.tv_3.13.0_all.ipk)
+- [iOS Simulator Build (`EasyPlay-ios-simulator.zip`)](https://github.com/mjyoke1111/EasyPlay/releases/download/v3.13.0/EasyPlay-ios-simulator.zip)
 
 ## Automatic Multi-Store Publishing
 
-Every `v*` tag push runs `.github/workflows/release.yml` → `publish-stores` (`.github/workflows/publish-stores.yml` + `scripts/publish-stores.mjs`) after GitHub Releases publish. Live channels: **Obtainium** (`EasyPlay.apk`), **Komi Store** (latest published release), **AppImageHub** (`appimage.github.io/easyplay/`), **Scoop bucket** (`mjyoke1111/scoop-bucket`), **Homebrew tap** (`mjyoke1111/homebrew-easyplay`), **Apps2Samsung** (`EasyPlay-Tizen.wgt`), **AM / AppMan** (`am -i easyplay`, Linux `x86_64` + `aarch64`), and **GHCR Docker**. For `v3.12.2`, Obtainium, Komi, Scoop and the Homebrew tap updated successfully, and **WinGet PR #524915** was opened for upstream review. AUR and Chocolatey recipes were prepared; Docker Hub and Google Play were skipped because their optional secrets are not configured. Optional credential-gated targets activate automatically when their secrets exist: **Docker Hub** (`DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN`), **AUR** (`AUR_SSH_PRIVATE_KEY`), **Chocolatey** (`CHOCOLATEY_API_KEY`), **Google Play** (`GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`). **Morphe** is an APK patcher, not an app store.
+Every `v*` tag push runs `.github/workflows/release.yml` → `publish-stores` (`.github/workflows/publish-stores.yml` + `scripts/publish-stores.mjs`) after GitHub Releases publish. Live channels: **Obtainium** (`EasyPlay.apk`), **Komi Store** (latest published release), **AppImageHub** (`appimage.github.io/easyplay/`), **Scoop bucket** (`mjyoke1111/scoop-bucket`), **Homebrew tap** (`mjyoke1111/homebrew-easyplay`), **Apps2Samsung** (`EasyPlay-Tizen.wgt`), **AM / AppMan** (`am -i easyplay`, Linux `x86_64` + `aarch64`), and **GHCR Docker**. For `v3.13.0`, Obtainium, Komi, Scoop and the Homebrew tap updated successfully, and **WinGet PR #525001** was opened for upstream review; AppImageHub already had the upstream entry, AUR and Chocolatey recipes were prepared, and Docker Hub/Google Play stayed skipped because their optional secrets are not configured. Optional credential-gated targets activate automatically when their secrets exist: **Docker Hub** (`DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN`), **AUR** (`AUR_SSH_PRIVATE_KEY`), **Chocolatey** (`CHOCOLATEY_API_KEY`), **Google Play** (`GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`). **Morphe** is an APK patcher, not an app store.
 
 ## Documentation
 
