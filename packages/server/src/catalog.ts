@@ -1141,6 +1141,7 @@ export class CatalogService {
     // without holding the request forever. State is kept, so the UI's next
     // incremental request resumes exactly where this one stopped.
     const MAX_WINDOWS_PER_PASS = 40;
+    let stoppedEarly = false;
     const pump = async (): Promise<void> => {
       let pages = 0;
       let lastSignature = '';
@@ -1173,6 +1174,9 @@ export class CatalogService {
           state.items.push(t);
         }
       }
+      // Budget cap reached with rows still missing: not an end. The cursor is
+      // saved, so the next request resumes here instead of returning [].
+      stoppedEarly = !state.exhausted && !state.transientFailed && state.items.length < want;
       state.at = Date.now();
     };
     // Serialize pumps per cache entry so concurrent callers share work and never
@@ -1186,6 +1190,7 @@ export class CatalogService {
     // Nothing to show and the upstream call failed: throw so the response is an
     // error the client can retry instead of a cached empty "finished" list.
     if (state.transientFailed && page.length === 0) throw new Error('Anime catalog temporarily unavailable');
+    if (stoppedEarly && page.length === 0 && !state.exhausted) throw new Error('Anime catalog page not ready; retry');
     return page;
   }
 

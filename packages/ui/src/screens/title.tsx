@@ -646,7 +646,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     setKindFilter('best');
     setShowLimit(SITES_SHOWN);
     setPickedSource('');
-  }, [id, t?.id]);
+  }, [id, t?.id, season, episode]);
 
   const commitMove = useCallback(async (orderToSave?: string[]): Promise<void> => {
     const order = orderToSave ?? draftOrder;
@@ -1247,7 +1247,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     if (!t || !desktop) return;
     // Manual picks pass the already-ordered list; automatic Play keeps the
     // ranked chain from index 0.
-    const list = override ?? (i === 0 ? chainSites : chainSites.slice(i));
+    const list = override ?? chainSites;
     if (!list.length) { toast(tt('No supported sites in your catalog for this title — add sources'), 'info'); return; }
     desktop.openSiteChain(list, t.name, (t.year || '').split('–')[0], buildMeta(season, episode ?? 1));
     toast(list.length === 1
@@ -1788,7 +1788,20 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                         if (desktop) startChainFrom(0, manualFull);
                         else void startWebChain(0, undefined, undefined, false, undefined, manualFull);
                       }}
-                      onOpenMirror={(mUrl) => void watchOn({ host: l.host, url: mUrl })}
+                      onOpenMirror={(mUrl) => {
+                        // Mirror tap: the mirror opens first, then the remaining
+                        // ranked direct links (original + chosen excluded), then
+                        // the search-only providers.
+                        setPickedSource(entry.key);
+                        const manualFull = manualChainOrder({
+                          chosen: { url: mUrl, host: l.host },
+                          direct: rankedLinks.filter((x) => x.url !== l.url && x.url !== mUrl),
+                          searchOnly: rankedMore.map((s) => ({ url: s.url, host: s.name, name: s.name })),
+                          titleName: t.name
+                        });
+                        if (desktop) startChainFrom(0, manualFull);
+                        else void startWebChain(0, undefined, undefined, false, undefined, manualFull);
+                      }}
                     />
                   );
                 }
@@ -1815,7 +1828,19 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                       if (desktop) startChainFrom(0, manualFull);
                       else void startWebChain(0, undefined, undefined, false, undefined, manualFull);
                     }}
-                    onOpenMirror={(mUrl, mName) => searchOnSite({ ...sm, url: mUrl, name: mName })}
+                    onOpenMirror={(mUrl, mName) => {
+                      // Search-card mirror: keep the search query for this title,
+                      // with the mirror URL first.
+                      setPickedSource(entry.key);
+                      const manualFull = manualChainOrder({
+                        chosen: { url: mUrl, host: mName, search: true },
+                        direct: rankedLinks.filter((x) => x.url !== sm.url && x.url !== mUrl),
+                        searchOnly: rankedMore.filter((x) => x !== sm && x.url !== mUrl).map((s) => ({ url: s.url, host: s.name, name: s.name })),
+                        titleName: t.name
+                      });
+                      if (desktop) startChainFrom(0, manualFull);
+                      else void startWebChain(0, undefined, undefined, false, undefined, manualFull);
+                    }}
                   />
                 );
               })}
@@ -1998,5 +2023,4 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     </div>
   );
 }
-
 

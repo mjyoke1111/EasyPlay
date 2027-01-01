@@ -239,10 +239,7 @@ export function ListGrid(): JSX.Element {
   const retryLoad = useCallback((): void => {
     if (loading) return;
     setStalled(false);
-    if (scopedItems.length === 0) {
-      setSkip(0);
-      fetchPage(0, []);
-    } else fetchPage(skip, scopedItems);
+    fetchPage(skip, scopedItems);
   }, [loading, scopedItems, skip, fetchPage]);
 
   const hasItems = scopedItems.length > 0;

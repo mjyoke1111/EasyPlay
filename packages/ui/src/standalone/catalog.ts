@@ -181,7 +181,7 @@ export async function ensureBootstrapped(): Promise<void> {
  * concurrent callers share the in-flight pump.
  */
 const saAnimePageCache = new Map<string, {
-  at: number; items: CatalogTitle[]; seen: Set<string>; rawOffset: number; exhausted: boolean; inflight: Promise<void> | null; transientFailed: boolean;
+  at: number; items: CatalogTitle[]; seen: Set<string>; rawOffset: number; exhausted: boolean; inflight: Promise<void> | null; transientFailed: boolean; budgetStopped: boolean;
 }>();
 const saAnimeClassicsCache = new Map<string, { at: number; items: CatalogTitle[] }>();
 const saFreshCache = new Map<string, { at: number; items: CatalogTitle[] }>();
@@ -191,7 +191,7 @@ async function saAnimePaged(catalog: string, skip: number, fromYear = 0, maxYear
   const now = Date.now();
   let entry = saAnimePageCache.get(key);
   if (!entry || now - entry.at > 600_000) {
-    entry = { at: now, items: [], seen: new Set(), rawOffset: 0, exhausted: false, inflight: null, transientFailed: false };
+    entry = { at: now, items: [], seen: new Set(), rawOffset: 0, exhausted: false, inflight: null, transientFailed: false, budgetStopped: false };
     saAnimePageCache.set(key, entry);
     if (saAnimePageCache.size > 64) saAnimePageCache.delete(saAnimePageCache.keys().next().value as string);
   }
@@ -204,6 +204,7 @@ async function saAnimePaged(catalog: string, skip: number, fromYear = 0, maxYear
     let pages = 0;
     let lastSignature = '';
     state.transientFailed = false;
+    state.budgetStopped = false;
     while (state.items.length < want && !state.exhausted && pages < MAX_WINDOWS_PER_PASS) {
       const windowStart = state.rawOffset;
       const text = await fetchExternalText(
@@ -235,6 +236,9 @@ async function saAnimePaged(catalog: string, skip: number, fromYear = 0, maxYear
         state.items.push(t);
       }
     }
+    // The budget cut this pass short before the requested offset had rows:
+    // the cursor is preserved, so the caller can retry instead of seeing EOF.
+    state.budgetStopped = pages >= MAX_WINDOWS_PER_PASS && state.items.length < want && !state.exhausted;
     state.at = Date.now();
   };
   while (state.inflight) await state.inflight;
@@ -243,7 +247,7 @@ async function saAnimePaged(catalog: string, skip: number, fromYear = 0, maxYear
     try { await state.inflight; } finally { state.inflight = null; }
   }
   const page = state.items.slice(skip, skip + 50);
-  if (state.transientFailed && page.length === 0) throw new Error('Anime catalog temporarily unavailable');
+  if (page.length === 0 && (state.transientFailed || state.budgetStopped)) throw new Error('Anime catalog temporarily unavailable');
   return page;
 }
 
@@ -963,7 +967,7 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
     return sortNew ? [...list].sort((a, b) => b.released.localeCompare(a.released)) : list;
   }
   if (rest === 'new' || rest === 'genre=New') {
-    const fKey = `${type}|${skip === 0 ? 'new' : 'new'}`;
+    const fKey = `${type}|new`;
     const hitNew = saFreshCache.get(fKey);
     let sorted = hitNew && Date.now() - hitNew.at < 90_000 ? hitNew.items : null;
     if (!sorted) {
@@ -1805,8 +1809,7 @@ export async function handleCatalogRoutes(
       }));
       for (const list of addonHits) for (const item of list) if (item.id && !seenIds.has(item.id)) { seenIds.add(item.id); merged.push(item); }
     }
-    const allSearch = merged.slice(0, 500);
-    return allSearch.slice(skipSearch, skipSearch + 50);
+    return skipSearch > 0 ? merged.slice(skipSearch, skipSearch + 50) : merged;
   }
   if (pathname === '/api/catalog/people/photos') {
     const rawNames = String(query.get('names') ?? '');

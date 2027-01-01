@@ -167,10 +167,9 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
       seen.add(k);
       merged.push(item);
     }
-    // Combined search is resumable: the merged list is bounded but larger than
-    // one page, and skip + 50 slices it so the UI can keep revealing results.
-    const all = merged.slice(0, 500);
-    res.json(all.slice(rawSkip, rawSkip + 50));
+    // Full finite merged list when skip is absent/0; skip > 0 keeps the legacy
+    // 50-row slice for old raw-cursor callers.
+    res.json(rawSkip > 0 ? merged.slice(rawSkip, rawSkip + 50) : merged);
   }));
   r.get('/api/catalog/platforms', catalogCache, (req, res) => res.json(platformsForCountry(String(req.query.country ?? ''))));
   r.get('/api/catalog/platform/:id/list', catalogCache, wrap(async (req, res) => {

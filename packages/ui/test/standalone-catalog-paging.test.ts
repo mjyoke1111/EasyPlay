@@ -4,7 +4,7 @@ import { memTextCache } from '../src/standalone/store';
 
 type Entry = { id: string; name: string; released: string; type: string };
 
-function metaPage(list: Entry[]): string {
+function metaPage<T>(list: T[]): string {
   return JSON.stringify({ metas: list });
 }
 
@@ -149,6 +149,88 @@ test('standalone Kitsu paging: a failed window is retryable, not a cached empty 
     assert.ok(recovered.length >= 20, 'after recovery the next window is delivered');
     assert.equal(recovered[0].id, 'tt30', 'cursor continued at raw 20 (imdb 10+20)');
     assert.equal(recovered[1].id, 'tt31', 'second row continues contiguously');
+  } finally {
+    restore();
+  }
+});
+
+test('standalone combined search returns the full deduplicated list (no 500 cap)', async () => {
+  const movies = Array.from({ length: 600 }, (_, i) => ({
+    id: `tt${String(i).padStart(7, '0')}`,
+    name: `Result ${i}`,
+    releaseInfo: '2020',
+    type: 'movie'
+  }));
+  // Duplicates must be removed from the merged list.
+  const withDupes = [...movies, ...movies.slice(0, 5)];
+  const restore = installHarness((url) => {
+    if (url.includes('/catalog/movie/top/search=')) return new Response(metaPage(withDupes), { status: 200 });
+    if (url.includes('/catalog/series/top/search=')) return new Response(metaPage([]), { status: 200 });
+    if (url.includes('anime-kitsu.strem.fun/catalog/anime/')) return new Response(metaPage([]), { status: 200 });
+    return new Response('', { status: 404 });
+  });
+  try {
+    const { handleCatalogRoutes } = await import('../src/standalone/catalog');
+    const search = async (skip?: number): Promise<Array<{ id: string }>> =>
+      await handleCatalogRoutes(
+        '/api/catalog/search',
+        'GET',
+        new URLSearchParams(`q=result${skip === undefined ? '' : `&skip=${skip}`}`),
+        {},
+        deps
+      ) as Array<{ id: string }>;
+    const full = await search();
+    assert.equal(full.length, 600, 'full merged list is returned without a 500 cap');
+    assert.equal(new Set(full.map((x) => x.id)).size, 600, 'merged list is deduplicated');
+    const explicitZero = await search(0);
+    assert.equal(explicitZero.length, 600, 'skip=0 also returns the full list');
+    const sliced = await search(550);
+    assert.equal(sliced.length, 50, 'skip>0 keeps the legacy 50-row slice');
+    assert.equal(sliced[0].id, full[550].id, 'slice starts at the requested offset');
+  } finally {
+    restore();
+  }
+});
+
+test('standalone Kitsu sparse budget: empty pass throws, next call resumes the raw cursor', async () => {
+  const yr = new Date().getFullYear();
+  const window = (skip: number, year: string): Response => new Response(metaPage(Array.from({ length: 20 }, (_, i) => {
+    const id = skip + i;
+    return {
+      id: `tt${id}`,
+      imdb_id: `tt${id}`,
+      name: `Anime ${id}`,
+      releaseInfo: year,
+      type: 'series'
+    };
+  })), { status: 200 });
+  let fetches = 0;
+  const restore = installHarness((url) => {
+    if (!url.includes('anime-kitsu.strem.fun/catalog/anime/kitsu-anime-airing')) return new Response('', { status: 404 });
+    fetches += 1;
+    const m = /skip=(\d+)/.exec(url);
+    const skip = m ? Number(m[1]) : 0;
+    // The first 40 windows (0..780) are sparse: every row is filtered out by fromYear.
+    return skip < 800 ? window(skip, '2000') : window(skip, String(yr));
+  });
+  try {
+    const { handleCatalogRoutes } = await import('../src/standalone/catalog');
+    const page = async (): Promise<Array<{ id: string }>> =>
+      await handleCatalogRoutes('/api/catalog/anime/list', 'GET', new URLSearchParams('extra=new'), {}, deps) as Array<{ id: string }>;
+    let threw = false;
+    try {
+      await page();
+    } catch {
+      threw = true;
+    }
+    assert.equal(threw, true, 'budget-limited empty pass throws a retryable error instead of EOF');
+    assert.equal(fetches, 40, 'one pass stops at the 40-window budget');
+
+    const recovered = await page();
+    assert.equal(recovered.length, 50, 'retry resumes from raw offset 800 and fills the page');
+    assert.equal(recovered[0].id, 'tt800', 'the raw cursor was preserved, not restarted');
+    assert.equal(recovered[1].id, 'tt801', 'rows continue contiguously');
+    assert.equal(fetches, 43, 'retry fetched the next windows from skip=800');
   } finally {
     restore();
   }

@@ -291,6 +291,17 @@ function initSingleInstanceBootstrap() {
 // ---- IPC handlers ----
 const onMain = (ch, fn) => ipcMain.on(ch, (e, ...a) => { if (windowTray.isMainSender(e)) fn(e, ...a); });
 const handleMain = (ch, fn, fallback) => ipcMain.handle(ch, (e, ...a) => (windowTray.isMainSender(e) ? fn(e, ...a) : fallback));
+// Mirror buildRaceReq's settings fallback so peekWarm sees the same effective
+// maxQuality / autoPlayProfile as the warm race itself.
+function mergeWarmSettings(payload, settingsNow) {
+  const req = payload && typeof payload === 'object' ? payload : {};
+  const settings = settingsNow && typeof settingsNow === 'object' ? settingsNow : {};
+  const maxQuality = Number(req.maxQuality ?? settings.maxQuality ?? 0) || 0;
+  const autoPlayProfile = (req.autoPlayProfile && typeof req.autoPlayProfile === 'object')
+    ? req.autoPlayProfile
+    : (settings.autoPlayProfile && typeof settings.autoPlayProfile === 'object' ? settings.autoPlayProfile : undefined);
+  return { ...req, maxQuality, ...(autoPlayProfile ? { autoPlayProfile } : {}) };
+}
 const onSite = (ch, fn) => ipcMain.on(ch, (e, msg) => {
   const senderId = e && e.sender && typeof e.sender.id === 'number' ? e.sender.id : null;
   if (senderId === null) return;
@@ -375,13 +386,14 @@ function registerIpc() {
     // answer for these sites (it knows declared 4K / higher-tier potential).
     // Desktop races through its own browser session, so the racer must not
     // launch anything here.
-    const decision = racer.peekWarm(payload && typeof payload === 'object' ? payload : {});
+    const warmPayload = mergeWarmSettings(payload, handle?.ctx?.settings?.get?.() ?? {});
+    const decision = racer.peekWarm(warmPayload);
     if (decision.hasCached && decision.cached) return { started: false, cached: true };
     const active = siteBrowser.getActiveRace();
     if (active && !active.aborted) return { started: false, cached: false };
     const prevWarm = siteBrowser.getWarmRaceHandle();
     if (prevWarm) { prevWarm.cancel(); siteBrowser.setWarmRaceHandle(null); }
-    const nextWarm = siteBrowser.startDesktopRace(payload, { warm: true });
+    const nextWarm = siteBrowser.startDesktopRace(warmPayload, { warm: true });
     siteBrowser.setWarmRaceHandle(nextWarm);
     return nextWarm.warmResult ?? { started: true, cached: false, raceId: nextWarm.id };
   }, { started: false, cached: false });
@@ -704,6 +716,7 @@ module.exports = {
   launchExternalPlayer,
   compareSemver,
   resolveUpdateAvailability,
+  mergeWarmSettings,
   isSmokeMode,
   smokeReport,
   startDesktopRace: siteBrowser.startDesktopRace,

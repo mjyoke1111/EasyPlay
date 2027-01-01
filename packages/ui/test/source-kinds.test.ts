@@ -100,3 +100,31 @@ test('manual provider tap for a search-only provider keeps its URL first (no ind
   assert.deepEqual(chain.map((c) => c.url), ['https://search.example/', 'https://a.example/1', 'https://other.example/']);
   assert.equal(chain[0].search, true);
 });
+
+test('mirror tap: chosen mirror URL first, remaining direct links follow, no duplicate fallback', () => {
+  const { manualChainOrder } = require('../src/screens/source-kinds') as typeof import('../src/screens/source-kinds');
+  const direct = [
+    { url: 'https://a.example/1', host: 'A' },
+    { url: 'https://b.example/2', host: 'B' },
+    { url: 'https://c.example/3', host: 'C' }
+  ];
+  const mirrorUrl = 'https://mirror-b.example/2';
+  const chain = manualChainOrder({
+    chosen: { url: mirrorUrl, host: 'B' },
+    direct: direct.filter((d) => d.url !== 'https://b.example/2' && d.url !== mirrorUrl),
+    searchOnly: [{ url: 'https://s.example/', host: 'Search Site', name: 'Search Site' }],
+    titleName: 'Some Title'
+  });
+  assert.equal(chain[0].url, mirrorUrl);
+  assert.deepEqual(chain.map((c) => c.host), ['B', 'A', 'C', 'Search Site']);
+  assert.equal(chain[3].search, true);
+  assert.equal(chain[3].query, 'Some Title');
+  // A mirror URL that is also present in the ranked direct list never repeats.
+  const dup = manualChainOrder({
+    chosen: { url: 'https://a.example/1', host: 'A' },
+    direct,
+    searchOnly: [],
+    titleName: 'Some Title'
+  });
+  assert.deepEqual(dup.map((c) => c.url), ['https://a.example/1', 'https://b.example/2', 'https://c.example/3']);
+});

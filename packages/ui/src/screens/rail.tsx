@@ -15,7 +15,7 @@ function cachedRailSeed(type: string, extra: string): CatalogTitle[] {
   const compactKey = `/api/catalog/${type}/list?extra=${encodeURIComponent(extra)}&compact=1${cSuf}`;
   const fullKey = `/api/catalog/${type}/list?extra=${encodeURIComponent(extra)}${cSuf}`;
   const hit = peekCache<CatalogTitle[]>(compactKey, true) ?? peekCache<CatalogTitle[]>(fullKey, true);
-  return Array.isArray(hit) ? hit.slice(0, 24) : [];
+  return Array.isArray(hit) ? hit : [];
 }
 
 const keyOf = (x: CatalogTitle): string => `${x.type}:${x.id}`;
@@ -38,8 +38,8 @@ export const Rail = memo(function Rail({
   eagerFirst?: boolean;
 }): JSX.Element {
   // Seed from the bootstrap list or the cached page 0 of this exact query.
-  // The feed's raw cursor equals the number of rows already held, so a 24-row
-  // Home seed continues at 24 instead of skipping to 50.
+  // The feed's raw cursor equals the number of rows already held, so any seed
+  // continues at its own length instead of skipping ahead.
   const seed = initialItems?.length ? initialItems : cachedRailSeed(type, extra);
   const feed = useCatalogFeed<CatalogTitle>({
     // Scope is the query identity only: a changing cache/seed must not reset
@@ -55,8 +55,7 @@ export const Rail = memo(function Rail({
 
   // Reveal already-loaded rows locally before fetching another page.
   const [visibleCount, setVisibleCount] = useState(RAIL_PAGE_SIZE);
-  const revealAllRef = useRef(false);
-  useEffect(() => { setVisibleCount(RAIL_PAGE_SIZE); revealAllRef.current = false; }, [type, extra]);
+  useEffect(() => { setVisibleCount(RAIL_PAGE_SIZE); }, [type, extra]);
   const revealMore = (): void => {
     if (visibleCount < items.length) {
       setVisibleCount((n) => Math.min(items.length, n + RAIL_PAGE_SIZE));
@@ -81,8 +80,8 @@ export const Rail = memo(function Rail({
   // Auto-paging only while near and healthy. Once the network ends or stalls,
   // the already-loaded local tail still reveals through the Show more button.
   const hasHiddenLocal = visibleCount < items.length;
-  const canFetch = near && !done && !stalled && !loading;
-  useInfiniteSentinel(endRef, (canFetch || (hasHiddenLocal && !stalled)) && near, revealMore, '600px', `${visibleCount}:${items.length}:${done}:${stalled}`);
+  const canFetch = near && !deferLoad && !done && !stalled && !loading;
+  useInfiniteSentinel(endRef, near && (hasHiddenLocal || canFetch), revealMore, '600px', `${visibleCount}:${items.length}:${done}:${stalled}:${deferLoad}`);
 
   return (
     <section ref={railRef} className="rail-section">
@@ -104,20 +103,18 @@ export const Rail = memo(function Rail({
         {items.slice(0, visibleCount).map((item, idx) => (
           <PosterCard key={`${item.type}:${item.id}`} t={item} rail eager={eagerFirst && idx < 6} />
         ))}
-        {stalled && (
-          <div ref={endRef}>
-            <button type="button" data-nav className="chipbtn rail-retry" onClick={retry}>
-              Could not load more — retry
-            </button>
+        {near && (hasHiddenLocal || stalled || (!done && !loading)) && (
+          <div ref={endRef} style={hasHiddenLocal || stalled ? undefined : { minWidth: 8 }}>
+            {hasHiddenLocal && (
+              <button type="button" data-nav className="chipbtn rail-reveal" onClick={revealMore}>Show more</button>
+            )}
+            {stalled && (
+              <button type="button" data-nav className="chipbtn rail-retry" onClick={retry}>
+                Could not load more — retry
+              </button>
+            )}
           </div>
         )}
-        {near && !stalled && (hasHiddenLocal ? (
-          <div ref={endRef}>
-            <button type="button" data-nav className="chipbtn rail-reveal" onClick={revealMore}>Show more</button>
-          </div>
-        ) : !done && !loading ? (
-          <div ref={endRef} style={{ minWidth: 8 }} />
-        ) : null)}
       </ScrollRow>
     </section>
   );

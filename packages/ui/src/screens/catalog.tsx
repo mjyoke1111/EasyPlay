@@ -8,7 +8,7 @@ import {
   AddIndexCard, BackHeader, FilterSortBar, IS_BYO_SOURCES, ScrollTopButton,
   channelToPlayerReq, filterSortItems, lsGet, openSite, useInfiniteSentinel, useScrollTop, type SortKey
 } from './shared';
-import { ANIME_GENRES, type CatalogTitle, type Brand, type SportEvent, type IptvChannel } from '@easyplay/core';
+import { ANIME_GENRES, isKidSafeTitle, type CatalogTitle, type Brand, type SportEvent, type IptvChannel } from '@easyplay/core';
 import { PosterCard, formatEventTime, openSportLink, SportEventCard, SportLinkModal } from './catalog-cards';
 import { BrandLogo, brandHubStyle } from '../brand-logos';
 import { SeriesRail } from './series-rail';
@@ -28,16 +28,11 @@ export function Catalog({ type }: { type: string }): JSX.Element {
   const tab = TABS.find((t) => t.type === type) ?? TABS[0];
   const initCountry = lsGet('easyplay.country');
   const initRows = peekCache<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(catalogRowsCachePath(type, initCountry), true) ?? [];
-  const initFirstExtra = initRows[0]?.extra;
-  const initFirstItems = initFirstExtra !== undefined
-    ? peekCache<CatalogTitle[]>(catalogListCachePath(type, initFirstExtra, 0), true) ?? null
-    : null;
   const [sites, setSites] = useState<SiteEntry[]>(() => (peekCache<{ rows?: Record<string, SiteEntry[]> }>('/api/sources/sites', true)?.rows?.[tab.row] ?? []));
   const [rows, setRows] = useState<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(initRows);
   const [showAdult, setShowAdult] = useState(false);
   const [animeGenre, setAnimeGenre] = useState('');
   const [row, setRow] = useState('');
-  const [tick, setTick] = useState(0);
   const [sortBy, setSortBy] = useState<SortKey>('default');
   const [filterText, setFilterText] = useState('');
   const deferredFilter = useDeferredValue(filterText);
@@ -67,7 +62,7 @@ export function Catalog({ type }: { type: string }): JSX.Element {
       .then((list) => { if (alive) setRows(list); })
       .catch(() => { if (alive && !cachedRows.length) setRows([]); });
     return () => { alive = false; };
-  }, [type, tick]);
+  }, [type]);
 
   useEffect(() => {
     let alive = true;
@@ -82,13 +77,13 @@ export function Catalog({ type }: { type: string }): JSX.Element {
 
   const langRow = activeRow?.key.startsWith('lang:') ? activeRow : null;
   const cachedRowSeed = useMemo<CatalogTitle[] | undefined>(() => {
-    if (tick !== 0 || !activeRow || activeRow.key.startsWith('lang:')) return undefined;
+    if (!activeRow || activeRow.key.startsWith('lang:')) return undefined;
     // Coarse cache key fallback: the feed can seed from whatever page-0 cache exists.
     const hit = peekCache<CatalogTitle[]>(catalogListCachePath(type, activeRow.extra, 0), true);
     return Array.isArray(hit) && hit.length ? hit : undefined;
-  }, [activeRow, type, tick]);
+  }, [activeRow, type]);
   const feed = useCatalogFeed<CatalogTitle>({
-    scope: `${type}|${activeRow?.extra ?? ''}|${tick}`,
+    scope: `${type}|${activeRow?.extra ?? ''}`,
     initialItems: cachedRowSeed,
     autoStart: Boolean(activeRow && !activeRow.key.startsWith('lang:')),
     want: 20,
@@ -321,8 +316,9 @@ export function Platform({ id }: { id: string }): JSX.Element {
 
   const activeBrand = useMemo(() => (brand ? brands.find((x) => x.id === brand) ?? null : null), [brand, brands]);
   const all = useMemo(() => {
+    const kidsOnly = id === 'kids' ? isKidSafeTitle : null;
     if (activeBrand) {
-      const list = activeBrand.titles ?? [];
+      const list = kidsOnly ? (activeBrand.titles ?? []).filter((t) => kidsOnly(t)) : (activeBrand.titles ?? []);
       return group ? list.filter((t) => (t.tags ?? []).includes(group)) : list;
     }
     const seen = new Set<string>();
@@ -334,13 +330,14 @@ export function Platform({ id }: { id: string }): JSX.Element {
       }
     }
     for (const item of src) {
+      if (kidsOnly && !kidsOnly(item)) continue;
       if (!seen.has(item.id)) {
         seen.add(item.id);
         out.push(item);
       }
     }
     return out;
-  }, [movies, series, activeBrand, brands, group]);
+  }, [movies, series, activeBrand, brands, group, id]);
 
   const canLoadMore = !activeBrand && (!movieFeed.done || !seriesFeed.done);
   const stalled = !activeBrand && (movieFeed.stalled || seriesFeed.stalled);

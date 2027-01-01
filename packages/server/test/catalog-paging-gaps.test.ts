@@ -80,7 +80,11 @@ test('server New catalog resumes across raw skip pages (24-seed continuation is 
 
     // skip=50 returns the tail of the cached list, not an empty "finished" page.
     const tail = (await cat.list('movie', 'new&skip=50', ''))!;
-    assert.ok(tail.length > 0 || first.length === 50, 'tail present when the fresh list is longer than 50');
+    // Fixture: current year (50 + 30) plus prior year (40, only 10 new ids) = 90 unique rows.
+    assert.equal(tail.length, 40, 'tail holds the remaining 40 rows of the 90-item fresh list');
+    const combined = [...first, ...tail];
+    assert.equal(combined.length, 90, 'first page + tail cover the whole fresh list');
+    assert.equal(new Set(combined.map((t) => t.id)).size, 90, 'tail rows continue the list without overlap');
 
     const callsAfterWarm = calls.length;
     await cat.list('movie', 'new&skip=30', '');
@@ -185,6 +189,40 @@ test('server Kitsu anime paging surfaces a transient failure instead of caching 
     const recovered = await cat.animeTrending('skip=20');
     assert.equal(recovered.length, 20, 'after recovery the next window is delivered from the saved cursor');
     assert.equal(recovered[0].id, 'tt100020');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('server Kitsu anime paging treats a 40-window budget stop as retryable and resumes at the saved raw offset', async () => {
+  const { cat, tmp, calls } = makeCat();
+  try {
+    (cat as unknown as { get: (u: string, keep?: boolean) => Promise<string | null> }).get = async (fullUrl: string) => {
+      if (!fullUrl.includes('anime-kitsu.strem.fun/catalog/anime/kitsu-anime-trending')) return null;
+      const skip = Number(/\/skip=(\d+)/.exec(fullUrl)?.[1] ?? 0);
+      calls.push(fullUrl);
+      if (skip < 800) {
+        // 40 full windows whose ids are not IMDb titles: every entry gets filtered out.
+        return JSON.stringify({
+          metas: Array.from({ length: 20 }, (_, i) => ({
+            imdb_id: `bad-${skip + i}`,
+            name: `Filtered ${skip + i}`,
+            releaseInfo: '2024-06-01',
+            type: 'series'
+          }))
+        });
+      }
+      return kitsuList(20, skip);
+    };
+
+    await assert.rejects(cat.animeTrending(), /retry/i, 'a budget stop with an empty page must throw, not return []');
+    assert.equal(calls.length, 40, 'one pass stops at the 40-window budget');
+    assert.ok(calls[39].includes('/skip=780'), 'the pass consumed raw windows 0..780');
+
+    const resumed = await cat.animeTrending();
+    assert.equal(resumed.length, 50, 'the next call resumes and returns accepted rows');
+    assert.equal(resumed[0].id, 'tt100800');
+    assert.ok(calls[40].includes('/skip=800'), 'the resume starts at the saved raw offset, not 0');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

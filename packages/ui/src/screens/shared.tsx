@@ -198,6 +198,10 @@ export function useInfiniteSentinel(
     }
 
     const near = (): boolean => {
+      const rect = el.getBoundingClientRect();
+      const viewH = window.innerHeight || document.documentElement.clientHeight || 0;
+      const verticalOk = rect.top <= viewH + marginPx && rect.bottom >= -marginPx;
+      if (!verticalOk) return false;
       if (horizontal && scrollerEl) {
         // A row that does not fill its viewport yet still needs more items.
         if (scrollerEl.scrollWidth <= scrollerEl.clientWidth + 4) return true;
@@ -205,9 +209,7 @@ export function useInfiniteSentinel(
         const pos = Math.abs(scrollerEl.scrollLeft);
         return pos + scrollerEl.clientWidth >= scrollerEl.scrollWidth - marginPx;
       }
-      const rect = el.getBoundingClientRect();
-      const viewH = window.innerHeight || document.documentElement.clientHeight || 0;
-      return rect.top <= viewH + marginPx && rect.bottom >= -marginPx;
+      return true;
     };
 
     let tick = 0;
@@ -216,8 +218,10 @@ export function useInfiniteSentinel(
       if (tick) return;
       tick = window.setTimeout(() => { tick = 0; check(); }, 120);
     };
-    const target: HTMLElement | Window = horizontal && scrollerEl ? scrollerEl : window;
-    target.addEventListener('scroll', schedule, { passive: true });
+    // Horizontal rails watch their scroller AND the page/vertical scroller,
+    // so scrolling the rail into view re-evaluates near().
+    window.addEventListener('scroll', schedule, { passive: true });
+    if (horizontal && scrollerEl) scrollerEl.addEventListener('scroll', schedule, { passive: true });
     window.addEventListener('resize', schedule, { passive: true });
     document.addEventListener('focusin', schedule, true);
     // Old TVs without IntersectionObserver and horizontal rails both need an
@@ -225,7 +229,8 @@ export function useInfiniteSentinel(
     schedule();
     return () => {
       if (tick) window.clearTimeout(tick);
-      target.removeEventListener('scroll', schedule);
+      window.removeEventListener('scroll', schedule);
+      if (horizontal && scrollerEl) scrollerEl.removeEventListener('scroll', schedule);
       window.removeEventListener('resize', schedule);
       document.removeEventListener('focusin', schedule, true);
     };
