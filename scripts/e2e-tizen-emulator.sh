@@ -169,14 +169,25 @@ AUTHOR_P12=$(find "${HOME}/tizen-studio-data" -name 'EasyPlayCI.p12' | head -1)
 make_author_cert() {
   local dist_p12="${DIST_BASE}/sdk-public/tizen-distributor-signer-new.p12"
   local dist_ca="${DIST_BASE}/sdk-public/tizen-distributor-ca-new.cer"
-  local work
+  local work flags
   work="$(mktemp -d)"
-  openssl pkcs12 -in "$dist_p12" -passin "pass:${DIST_PASS}" -nocerts -nodes \
-    -out "$work/dist.key" >/dev/null 2>&1 || true
-  openssl pkcs12 -in "$dist_p12" -passin "pass:${DIST_PASS}" -nokeys -clcerts \
-    -out "$work/dist.crt" >/dev/null 2>&1 || true
+  # Tizen ships the distributor keystore with its old RC2/3DES PKCS12 encryption,
+  # which OpenSSL 3 only opens with -legacy. Try that first, then plain.
+  for flags in "-legacy" ""; do
+    # shellcheck disable=SC2086
+    openssl pkcs12 $flags -in "$dist_p12" -passin "pass:${DIST_PASS}" -nocerts -nodes \
+      -out "$work/dist.key" >"$work/key.err" 2>&1 || true
+    # shellcheck disable=SC2086
+    openssl pkcs12 $flags -in "$dist_p12" -passin "pass:${DIST_PASS}" -nokeys -clcerts \
+      -out "$work/dist.crt" >"$work/crt.err" 2>&1 || true
+    if [ -s "$work/dist.key" ] && [ -s "$work/dist.crt" ]; then
+      break
+    fi
+  done
   if [ ! -s "$work/dist.key" ] || [ ! -s "$work/dist.crt" ]; then
     echo "[tizen-10] ERROR: could not read the public distributor key from $dist_p12" >&2
+    echo "[tizen-10] --- openssl key extraction ---"; cat "$work/key.err" || true
+    echo "[tizen-10] --- openssl cert extraction ---"; cat "$work/crt.err" || true
     rm -rf "$work"
     return 1
   fi
