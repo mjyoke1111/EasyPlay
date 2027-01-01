@@ -97,6 +97,12 @@ export function buildSearchUrl(source: SiteSource, query: string): string {
   catch { return source.url; }
 }
 
+export const ANIME_GENRES = [
+  'Action', 'Adventure', 'Comedy', 'Drama', 'Fantasy', 'Romance', 'Slice of Life', 'Sports', 'School',
+  'Sci-Fi', 'Supernatural', 'Super Power', 'Magic', 'Mystery', 'Psychological', 'Thriller', 'Horror',
+  'Martial Arts', 'Mecha', 'Military', 'Historical', 'Samurai', 'Vampire', 'Harem', 'Ecchi', 'Music', 'Space'
+];
+
 export const MOVIE_GENRES = [
   'Action', 'Comedy', 'Drama', 'Thriller', 'Sci-Fi', 'Horror', 'Romance',
   'Adventure', 'Crime', 'Animation', 'Fantasy', 'Mystery', 'Documentary', 'Family'
@@ -106,6 +112,39 @@ export const TV_GENRES = [
   'Drama', 'Comedy', 'Action & Adventure', 'Sci-Fi & Fantasy', 'Crime',
   'Mystery', 'Thriller', 'Animation', 'Documentary', 'Reality', 'Kids', 'Family'
 ];
+
+const KID_SAFE_RATINGS = new Set([
+  'g', 'pg', 'tv-g', 'tv-pg', 'tv-y', 'tv-y7', 'tv-y7-fv', 'u',
+  'all', 'all ages', 'general', 'kids', 'fsk 0', 'fsk 6', '0+', '6+', '7+'
+]);
+// Numeric-plus ratings ("18+", "MA15+", "R18+") have no trailing word boundary
+// after "+", so they need their own branch instead of a trailing \b.
+const KID_BLOCKED_RATINGS = /\b(?:r|nc-17|x|tv-ma|mature|adult|erotic)\b|\b(?:r18|ma15|18|16|15|17|21|13|14|12)\+|\bpg-13\b|\btv-14\b/i;
+const KID_BLOCKED_GENRES = /\b(?:horror|thriller|crime|erotic|adult|mature|war)\b/i;
+const KID_SAFE_GENRES = /\b(?:kids?|family|children|preschool|animation)\b/i;
+
+/**
+ * True when a catalog title is safe for the dedicated Kids hub.
+ * Ratings are authoritative; when a provider has no rating yet, only titles
+ * explicitly tagged Family/Kids/Animation are admitted (adult genres still win).
+ */
+export function isKidSafeTitle(
+  title: Pick<CatalogTitle, 'ageRating' | 'genres'> & { anime?: boolean },
+  allowAnimation = false
+): boolean {
+  const rawRating = String(title.ageRating ?? '').trim().toLowerCase();
+  const rating = rawRating.replace(/\s+/g, ' ');
+  const genres = String(title.genres ?? '').toLowerCase();
+  // Blocked genres win over a safe rating: a provider mapping an adult
+  // horror/crime/erotic/anime title to "PG"/"TV-PG" must not leak into Kids.
+  if (KID_BLOCKED_GENRES.test(genres)) return false;
+  if (rating) {
+    if (KID_BLOCKED_RATINGS.test(rating)) return false;
+    if (KID_SAFE_RATINGS.has(rating)) return true;
+  }
+  if (/\b(?:kids?|family|children|preschool)\b/.test(genres)) return true;
+  return allowAnimation && /\banimation\b/.test(genres) && !title.anime;
+}
 
 const CINEMETA_TV_GENRE_MAP: Record<string, string> = {
   'Action & Adventure': 'Action', 'Sci-Fi & Fantasy': 'Sci-Fi', Reality: 'Reality-TV',
@@ -153,7 +192,7 @@ const PLATFORM_SERVICES: Array<[string, string, string, string]> = [
   ['nfx', 'Netflix', '#E50914', ''], ['amp', 'Prime Video', '#1A98FF', ''], ['dnp', 'Disney+', '#4E8DFF', '!IN'],
   ['jhs', 'Hotstar+', '#E6399B', 'IN'], ['hbm', 'HBO Max', '#9B6BFF', ''], ['atp', 'Apple TV+', '#FFFFFF', ''],
   ['zee', 'Zee5', '#B36BFF', 'IN'], ['hlu', 'Hulu', '#1CE783', 'US'], ['pcp', 'Peacock', '#FFD21F', 'US'],
-  ['pmp', 'Paramount+', '#3D8BFF', ''], ['cru', 'Crunchyroll', '#F47521', '']
+  ['pmp', 'Paramount+', '#3D8BFF', ''], ['cru', 'Crunchyroll', '#F47521', ''], ['mbi', 'MUBI', '#6F9BFF', '']
 ];
 
 export function platformsForCountry(country: string): PlatformService[] {

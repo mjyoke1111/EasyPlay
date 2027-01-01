@@ -147,9 +147,21 @@
   .resume-card { min-width: 200px; }
   .toolbar { gap: 8px; }
   .toolbar input { flex: 1 1 100%; }
-  .t-inner { flex-direction: column; align-items: flex-start; gap: 16px; }
-  .t-poster { width: 120px; }
-  .t-hero { height: auto; padding: 64px 16px 18px; padding: calc(64px + env(safe-area-inset-top)) 16px 18px; }
+  .t-inner { flex-direction: row; align-items: flex-start; gap: 12px; padding: 104px 14px 8px; }
+  .t-hero-detail { padding: 0 14px 16px; }
+  .t-poster { width: 100px; min-width: 100px; }
+  .t-info h1 { font-size: 1.28rem; margin-bottom: 8px; }
+  .t-logo { max-width: 58vw; max-height: 52px; margin-bottom: 8px; }
+  .t-pills { gap: 5px; margin-bottom: 6px; }
+  .t-pills .t-pill, .t-pills .imdb-badge, .t-pills .age-badge { font-size: 0.72rem; padding: 3px 8px; }
+  .t-genres .t-pill { font-size: 0.72rem; padding: 2px 8px; }
+  .t-credits { font-size: 0.78rem; gap: 3px 12px; }
+  .t-ov { font-size: 0.88rem; }
+  .t-actions { gap: 6px; margin-top: 10px; }
+  .t-actions .t-listbtn { padding: 7px 11px; font-size: 0.8rem; }
+  .t-listbtn.t-play-btn { padding: 8px 16px; }
+  .t-body { padding: 6px 14px 80px; }
+  .t-hero { height: auto; padding: 0 0 12px; }
   .t-back { top: 60px; top: calc(60px + env(safe-area-inset-top)); left: 12px; }
   .browse-top { flex-wrap: wrap; }
   .browse-addr { flex: 1 1 100%; order: 9; }

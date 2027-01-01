@@ -124,6 +124,8 @@ export function buildRouter(ctx: ServerCtx): Router {
       catSig,
       Boolean(s.adblock),
       s.proxyUrl ?? '',
+      s.warpRegion ?? 'auto',
+      s.warpRoutes ?? {},
       Boolean(s.warpCli),
       Boolean(s.warpBrowser),
       s.debrid ?? null,
@@ -348,4 +350,3 @@ export function buildRouter(ctx: ServerCtx): Router {
 
   return r;
 }
-

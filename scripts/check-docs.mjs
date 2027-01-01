@@ -96,6 +96,13 @@ for (const doc of docs) {
     }
   }
 
+  // 2b. Dedicated Markdown image pass so nested badge images [![alt](src)](href) are never skipped
+  for (const m of text.matchAll(/!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
+    const target = m[1];
+    if (/^(?:https?:|mailto:|data:|#)/i.test(target)) continue;
+    checkLocalRef(doc, target, 'image');
+  }
+
   // 3. HTML <img src="..."> tags pointing to local files
   for (const m of text.matchAll(/<img\b[^>]*\bsrc=["']([^"']+)["']/gi)) {
     checkLocalRef(doc, m[1], 'img src');

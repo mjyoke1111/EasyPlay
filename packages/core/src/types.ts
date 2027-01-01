@@ -58,6 +58,9 @@ export interface TitleSourcePref {
   host: string; siteUrl?: string; pageUrl?: string; qualityHeight?: number; qualityLabel?: string; updatedAt: string;
 }
 
+export const WARP_REGIONS = ['europe', 'americas', 'asia'] as const;
+export type WarpRegion = typeof WARP_REGIONS[number];
+
 export interface AppSettings {
   port: number;
   adblock: boolean;
@@ -76,6 +79,7 @@ export interface AppSettings {
   introAutoskip: boolean;
   introWindowStart: number;
   introWindowEnd: number;
+  autoplayNextEpisode?: boolean;
   showAdult?: boolean;
   hideOffline?: boolean;
   downloadConnections?: number;
@@ -86,6 +90,7 @@ export interface AppSettings {
   warpBrowser?: boolean;
   maxQuality?: number;
   siteRules?: Record<string, { adblock?: boolean; nativePlayer?: boolean; warp?: boolean; challenged?: boolean; wins?: number; fails?: number; lastOutcomeAt?: number }>;
+  sitePlayerMode?: 'auto' | 'manual' | 'off';
   traktClientId?: string;
   traktClientSecret?: string;
   traktToken?: string;
@@ -110,6 +115,9 @@ export interface AppSettings {
   profiles?: UserProfile[];
   activeProfileId?: string;
   warpDns?: string;
+  /** Regional proxies replace the server dispatcher, not Cloudflare's anycast peer. */
+  warpRegion?: 'auto' | WarpRegion;
+  warpRoutes?: Partial<Record<WarpRegion, string>>;
   eventsOffered?: boolean;
   accessPin?: string;
   loadingStyle?: 'spinner' | 'cats';
@@ -315,7 +323,7 @@ export interface RaceStreamCandidate {
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  port: 8085, adblock: true, warpCli: false, introAutoskip: false,
+  port: 8085, adblock: true, warpCli: false, warpRegion: 'auto', warpRoutes: {}, introAutoskip: false,
   introWindowStart: 20, introWindowEnd: 95, hideOffline: true, downloadConnections: 4
 };
 
@@ -346,7 +354,7 @@ export interface DeeplinkSite {
 
 export interface PlatformService { id: string; name: string; color: string; }
 
-export interface Brand { id: string; name: string; color: string; groups: Array<{ id: string; name: string }>; titles: CatalogTitle[]; }
+export interface Brand { id: string; name: string; color: string; genre?: string; image?: string; groups: Array<{ id: string; name: string }>; titles: CatalogTitle[]; }
 
 export interface CatalogSourceEntry {
   id: string; name: string; description?: string; type: string; url: string;

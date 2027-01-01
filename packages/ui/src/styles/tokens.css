@@ -220,12 +220,12 @@ button.primary {
   background: var(--accent);
   color: #fff;
   font-weight: 600;
-  box-shadow: 0 6px 22px var(--accent-glow), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
 button.primary:hover {
   background: var(--accent2);
   border-color: transparent;
-  box-shadow: 0 8px 26px var(--accent-glow), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
 }
 input, select {
   font: inherit;

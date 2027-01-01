@@ -188,6 +188,12 @@ export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router
     opts.racer?.resetHostStats();
     res.status(204).end();
   });
+  // Same loopback policy the proxy routes use: a direct loopback caller, or an install that
+  // opted in with EASYPLAY_ALLOW_LOOPBACK_PROXY=1 (the end-user QA harness runs its fixture
+  // addon on 127.0.0.1). Without this the racer silently drops loopback addons.
+  const raceAllowLoopback = (req: Request): boolean =>
+    isDirectLoopbackRequest(req) || process.env.EASYPLAY_ALLOW_LOOPBACK_PROXY === '1';
+
   r.post('/api/site/race/probe', ah(async (req, res) => {
     if (!opts.racer) {
       res.status(503).json({ error: 'Stream racer unavailable' });
@@ -195,7 +201,7 @@ export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router
     }
     const body = (req.body ?? {}) as { sites?: unknown; force?: unknown };
     const rawSites = Array.isArray(body.sites) ? body.sites : [];
-    const allowLoopback = isDirectLoopbackRequest(req);
+    const allowLoopback = raceAllowLoopback(req);
     const parsedSites: Array<{ url?: string; host?: string }> = [];
     for (const raw of rawSites) {
       if (!raw || typeof raw !== 'object') continue;
@@ -217,13 +223,16 @@ export function siteRoutes(site: SiteManager, opts: SiteRoutesOpts = {}): Router
       res.status(503).json({ error: 'Stream racer unavailable' });
       return null;
     }
-    const allowLoopback = isDirectLoopbackRequest(req);
+    const allowLoopback = raceAllowLoopback(req);
     const { parsed, blockedError } = parseRaceRequestBody(req.body, opts, allowLoopback);
     if (!parsed) {
       res.status(blockedError ? 403 : 400).json({ error: blockedError ?? 'sites array with http(s) URLs required' });
       return null;
     }
-    return parsed;
+    // Carry the same loopback policy the body was validated with into the race itself, so
+    // tryStreamAddons does not re-filter a loopback addon that was just accepted (the local
+    // fixture addon used by the end-user QA harness lives on 127.0.0.1).
+    return allowLoopback ? { ...parsed, allowLoopback: true } : parsed;
   };
 
   const withDebridResolver = (parsed: RaceRequest): RaceRequest => {

@@ -614,6 +614,9 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
     private var desiredVolume: Float = 1.0
     private var desiredBoostPct: Float = 100.0
     private var currentZoomMode: String = "fit"
+    private var pinchScale: CGFloat = 1
+    private var pinchPanX: CGFloat = 0
+    private var pinchPanY: CGFloat = 0
     private var viewportInsets: UIEdgeInsets = .zero
     private var currentVideoGravity: AVLayerVideoGravity = .resizeAspect
     private var pendingSeekSec: Double = 0.0
@@ -735,6 +738,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
             avSetRate: function(rate) { post('avSetRate', Number(rate) || 1); },
             avSetVolume: function(vol, boostPct) { post('avSetVolume', { vol: Number(vol), boost: Number(boostPct) || 100 }); },
             avSetZoom: function(mode) { post('avSetZoom', mode === undefined ? 'fit' : String(mode)); },
+            avSetPinch: function(scale, panX, panY) { post('avSetPinch', { scale: Number(scale) || 1, panX: Number(panX) || 0, panY: Number(panY) || 0 }); },
             avSetViewportInsets: function(t, r, b, l) { post('avSetViewportInsets', { top: Number(t) || 0, right: Number(r) || 0, bottom: Number(b) || 0, left: Number(l) || 0 }); },
             avSetQuality: function(idx) { post('avSetQuality', Number(idx)); },
             avSetAudioTrack: function(idx) { post('avSetAudioTrack', Number(idx)); },
@@ -800,6 +804,13 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
                 }
             case "avSetZoom":
                 self.setZoom(mode: (payload as? String) ?? "fit")
+            case "avSetPinch":
+                if let dict = payload as? [String: Any] {
+                    let scale = (dict["scale"] as? NSNumber)?.floatValue ?? 1.0
+                    let panX = (dict["panX"] as? NSNumber)?.floatValue ?? 0.0
+                    let panY = (dict["panY"] as? NSNumber)?.floatValue ?? 0.0
+                    self.setPinch(scale: scale, panX: panX, panY: panY)
+                }
             case "avSetViewportInsets":
                 if let dict = payload as? [String: Any] {
                     let top = (dict["top"] as? NSNumber)?.doubleValue ?? 0.0
@@ -1243,6 +1254,13 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         applyZoomLayout()
     }
 
+    func setPinch(scale: Float, panX: Float, panY: Float) {
+        pinchScale = CGFloat(max(0.5, min(3.0, Double(scale))))
+        pinchPanX = CGFloat(max(-1.0, min(1.0, Double(panX))))
+        pinchPanY = CGFloat(max(-1.0, min(1.0, Double(panY))))
+        applyZoomLayout()
+    }
+
     func setViewportInsets(top: CGFloat, right: CGFloat, bottom: CGFloat, left: CGFloat) {
         viewportInsets = UIEdgeInsets(
             top: max(0.0, top),
@@ -1330,7 +1348,15 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         }
         let targetBounds = CGRect(origin: .zero, size: frame.size)
         let targetCenter = CGPoint(x: frame.midX, y: frame.midY)
-        let tf = scale > 1.01 ? CGAffineTransform(scaleX: scale, y: scale) : .identity
+        let totalScale = scale * pinchScale
+        let tx = pinchPanX * rawBounds.width
+        let ty = pinchPanY * rawBounds.height
+        let tf: CGAffineTransform
+        if abs(totalScale - 1.0) > 0.01 || abs(tx) > 0.5 || abs(ty) > 0.5 {
+            tf = CGAffineTransform(translationX: tx, y: ty).scaledBy(x: totalScale, y: totalScale)
+        } else {
+            tf = .identity
+        }
         let applyToView: (UIView) -> Void = { v in
             if v.bounds != targetBounds { v.bounds = targetBounds }
             if v.center != targetCenter { v.center = targetCenter }

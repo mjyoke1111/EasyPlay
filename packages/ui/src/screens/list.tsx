@@ -3,9 +3,9 @@ import { api, catalogListCachePath, getPlatformInfo, hydrateCache, peekCache, pe
 import { navigate, toast, useRoute } from '../store';
 import { PosterCard } from './catalog-cards';
 import { BackHeader, FilterSortBar, ScrollTopButton, filterSortItems, useInfiniteSentinel, useScrollTop, type SortKey } from './shared';
-import type { CatalogTitle } from '@easyplay/core';
+import { isKidSafeTitle, type CatalogTitle } from '@easyplay/core';
+import { loadCatalogPage, mergeCatalogItems } from './catalog-paging';
 
-const MAX_ITEMS = 1000;
 const peekListInitial = (t: string, ex: string): CatalogTitle[] | undefined =>
   peekCache<CatalogTitle[]>(catalogListCachePath(t, ex, 0), true) ??
   (ex.startsWith('person=') ? peekCache<CatalogTitle[]>(catalogListCachePath(t, ex, 0, false, true), true) : undefined);
@@ -16,6 +16,7 @@ export function ListGrid(): JSX.Element {
   const type = params.get('type') ?? 'movie';
   const extra = params.get('extra') ?? '';
   const label = params.get('label') ?? 'All';
+  const kidsOnly = params.get('kids') === '1';
   const isPerson = extra.startsWith('person=');
   const personName = useMemo(() => {
     if (!isPerson) return '';
@@ -29,6 +30,7 @@ export function ListGrid(): JSX.Element {
   const [skip, setSkip] = useState(() => initialCached?.length ?? 0);
   const [loading, setLoading] = useState(() => !(initialCached?.length));
   const [done, setDone] = useState(false);
+  const [stalled, setStalled] = useState(false);
   const [sortBy, setSortBy] = useState<SortKey>('default');
   const [filterText, setFilterText] = useState('');
   const [personPhoto, setPersonPhoto] = useState(() => (isPerson && personName ? peekPersonPhoto(personName) : ''));
@@ -43,7 +45,10 @@ export function ListGrid(): JSX.Element {
 
   const isPendingScope = loadedScope !== scopeKey;
   const scopedItems = isPendingScope ? [] : items;
-  const displayedItems = useMemo(() => filterSortItems(scopedItems, deferredFilter, deferredSort), [scopedItems, deferredFilter, deferredSort]);
+  const displayedItems = useMemo(() => {
+    const base = kidsOnly ? scopedItems.filter((t) => isKidSafeTitle(t)) : scopedItems;
+    return filterSortItems(base, deferredFilter, deferredSort);
+  }, [scopedItems, deferredFilter, deferredSort, kidsOnly]);
   const showSkeleton = (loading || isPendingScope) && !scopedItems.length;
 
   useEffect(() => {
@@ -116,18 +121,22 @@ export function ListGrid(): JSX.Element {
   }, [scopeKey]);
 
   const fetchPage = useCallback((from: number, curItems: CatalogTitle[]): void => {
-    if (from >= MAX_ITEMS) {
-      setDone(true);
-      setLoading(false);
-      return;
-    }
     const gen = genRef.current;
     const reqScope = scopeKey;
     setLoading(true);
-    void api.catalog.list(type, extra, from)
-      .then((more): Promise<void> | void => {
+    setStalled(false);
+    void loadCatalogPage<CatalogTitle>({
+      cursor: from,
+      existing: curItems,
+      keyOf: (x) => `${x.type}:${x.id}`,
+      accept: kidsOnly ? (x) => isKidSafeTitle(x) : undefined,
+      want: 50,
+      fetchPage: (skip) => api.catalog.list(type, extra, skip),
+      isCancelled: () => gen !== genRef.current
+    })
+      .then((res): Promise<void> | void => {
         if (gen !== genRef.current) return;
-        if (!more.length) {
+        if (res.loadedPages === 0 || (res.cursor === from && !res.items.length && from === 0)) {
           if (
             from === 0 &&
             isPerson &&
@@ -163,21 +172,27 @@ export function ListGrid(): JSX.Element {
           return;
         }
         setLoadedScope(reqScope);
-        const seen = new Set(curItems.map((x) => x.id));
-        const fresh = more.filter((m) => !seen.has(m.id));
-        const merged = [...curItems, ...fresh].slice(0, MAX_ITEMS);
-        setItems(merged);
-        if (!fresh.length || merged.length >= MAX_ITEMS) setDone(true);
-        setSkip(from + more.length);
+        if (res.items.length) {
+          setItems((prev) => mergeCatalogItems(prev, res.items, (x) => `${x.type}:${x.id}`));
+          setSkip(res.cursor);
+        } else {
+          setSkip(res.cursor);
+          if (res.done) setDone(true);
+        }
+        if (res.done) setDone(true);
+        else if (res.stoppedEarly) setStalled(true);
       })
       .catch((err) => {
         if (gen !== genRef.current) return;
-        setLoadedScope(reqScope);
         toast((err as Error).message, 'error');
-        setDone(true);
+        // Mark the scope loaded so the first-fetch skeleton ends, then let the
+        // explicit retry button drive the next attempt (starting at 0).
+        setLoadedScope(reqScope);
+        // No auto retry loop: show an explicit retry button instead.
+        setStalled(true);
       })
       .finally(() => { if (gen === genRef.current) setLoading(false); });
-  }, [type, extra, scopeKey]);
+  }, [type, extra, scopeKey, kidsOnly, isPerson, label]);
 
   useEffect(() => {
     genRef.current += 1;
@@ -188,11 +203,13 @@ export function ListGrid(): JSX.Element {
       setSkip(cached.length);
       setLoading(false);
       setDone(false);
+      setStalled(false);
     } else {
       setItems([]);
       setLoadedScope('');
       setSkip(0);
       setDone(false);
+      setStalled(false);
     }
     setSortBy('default');
     setFilterText('');
@@ -203,8 +220,10 @@ export function ListGrid(): JSX.Element {
         .then((more) => {
           if (gen !== genRef.current || !more.length) return;
           setLoadedScope(scopeKey);
-          setItems(more.slice(0, MAX_ITEMS));
-          setSkip(more.length);
+          // Refresh page 0 by merging into whatever is shown: rows the user has
+          // already appended stay, refreshed copies of page 0 update in place.
+          setItems((prev) => mergeCatalogItems(more, prev, (x) => `${x.type}:${x.id}`));
+          setSkip((cur) => Math.max(cur, more.length));
         })
         .catch(() => undefined);
       return;
@@ -216,6 +235,15 @@ export function ListGrid(): JSX.Element {
     if (loading || done || isPendingScope || scopedItems.length === 0) return;
     fetchPage(skip, scopedItems);
   }, [loading, done, isPendingScope, scopedItems, skip, fetchPage]);
+
+  const retryLoad = useCallback((): void => {
+    if (loading) return;
+    setStalled(false);
+    if (scopedItems.length === 0) {
+      setSkip(0);
+      fetchPage(0, []);
+    } else fetchPage(skip, scopedItems);
+  }, [loading, scopedItems, skip, fetchPage]);
 
   const hasItems = scopedItems.length > 0;
   useEffect(() => {
@@ -245,7 +273,7 @@ export function ListGrid(): JSX.Element {
     };
   }, [hasItems, type, extra]);
 
-  useInfiniteSentinel(sentinel, !done && !loading && !isPendingScope && scopedItems.length > 0, loadMore, '600px', scopedItems.length);
+  useInfiniteSentinel(sentinel, !done && !loading && !stalled && !isPendingScope && scopedItems.length > 0, loadMore, '600px', `${scopedItems.length}:${skip}:${done}`);
 
   const switchPersonType = (nextType: 'movie' | 'series'): void => {
     if (type === nextType) return;
@@ -294,9 +322,15 @@ export function ListGrid(): JSX.Element {
           {displayedItems.map((t, idx) => <PosterCard key={t.id + t.type} t={t} eager={idx < 8} />)}
         </div>
       )}
-      {!done && (
+      {(!done || stalled) && (
         <div ref={sentinel} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
-          {loading && scopedItems.length > 0 ? 'Loading more…' : ''}
+          {loading && scopedItems.length > 0 ? 'Loading more…' : stalled ? (
+            <button type="button" data-nav className="chipbtn" onClick={retryLoad}>
+              {scopedItems.length > 0 ? 'Could not load more — retry' : 'Could not load — retry'}
+            </button>
+          ) : (!loading && !done && scopedItems.length > 0 && (kidsOnly || !!deferredFilter || deferredSort !== 'default') ? (
+            <button type="button" data-nav className="chipbtn" onClick={loadMore}>Load more</button>
+          ) : null)}
         </div>
       )}
       {!displayedItems.length && !loading && !isPendingScope && (

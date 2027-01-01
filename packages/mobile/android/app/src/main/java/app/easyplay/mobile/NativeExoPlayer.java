@@ -219,6 +219,9 @@ public final class NativeExoPlayer {
   private ExoPcmDspProcessor pcmDspProcessor = new ExoPcmDspProcessor();
   private volatile ExoVideoFilter.Params videoFilterParams = ExoVideoFilter.Params.IDENTITY;
   private volatile String currentZoomMode = "fit";
+  private volatile float pinchScale = 1f;
+  private volatile float pinchPanX = 0f;
+  private volatile float pinchPanY = 0f;
   private volatile int viewportTopDp;
   private volatile int viewportRightDp;
   private volatile int viewportBottomDp;
@@ -1610,14 +1613,24 @@ public final class NativeExoPlayer {
       aspectFrame.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT);
       if (naturalAspectRatio > 0.1f) aspectFrame.setAspectRatio(naturalAspectRatio);
     }
+    scale *= pinchScale;
     if (textureView != null) {
       textureView.setScaleX(scale);
       textureView.setScaleY(scale);
+      textureView.setTranslationX(pinchPanX * textureView.getWidth());
+      textureView.setTranslationY(pinchPanY * textureView.getHeight());
     }
   }
 
   public void setZoom(final String mode) {
     currentZoomMode = mode != null && !mode.trim().isEmpty() ? mode.trim() : "fit";
+    runOnUi(this::applyZoomInternal);
+  }
+
+  public void setPinch(float scale, float panX, float panY) {
+    pinchScale = Math.max(0.5f, Math.min(3f, scale));
+    pinchPanX = Math.max(-1f, Math.min(1f, panX));
+    pinchPanY = Math.max(-1f, Math.min(1f, panY));
     runOnUi(this::applyZoomInternal);
   }
 

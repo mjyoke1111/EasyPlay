@@ -117,6 +117,7 @@ const ListGrid = lazyRetry(() => import('./screens/list').then((m) => ({ default
 const Brand = lazyRetry(() => import('./screens/brand').then((m) => ({ default: m.Brand })));
 const SearchScreen = lazyRetry(() => import('./screens/search').then((m) => ({ default: m.SearchScreen })));
 const Catalog = lazyRetry(() => import('./screens/catalog').then((m) => ({ default: m.Catalog })));
+const Kids = lazyRetry(() => import('./screens/kids').then((m) => ({ default: m.Kids })));
 const Sports = lazyRetry(() => import('./screens/catalog').then((m) => ({ default: m.Sports })));
 const Platform = lazyRetry(() => import('./screens/catalog').then((m) => ({ default: m.Platform })));
 const CalendarScreen = lazyRetry(() => import('./screens/calendar').then((m) => ({ default: m.CalendarScreen })));
@@ -124,6 +125,7 @@ const LocalMedia = lazyRetry(() => import('./screens/local').then((m) => ({ defa
 const DebridScreen = lazyRetry(() => import('./screens/debrid').then((m) => ({ default: m.DebridScreen })));
 const MultiViewScreen = lazyRetry(() => import('./screens/multiview').then((m) => ({ default: m.MultiViewScreen })));
 const PerfScreen = lazyRetry(() => import('./screens/perf').then((m) => ({ default: m.PerfScreen })));
+const ContinueScreen = lazyRetry(() => import('./screens/continue').then((m) => ({ default: m.ContinueScreen })));
 // Ctrl/Cmd+K palette is keyboard-only; TV remotes can't open it, so classic TV bundles omit it (cold-boot budget)
 const CommandPalette = typeof __TV_CLASSIC__ !== 'undefined' && __TV_CLASSIC__
   ? lazyRetry(() => Promise.resolve({ default: (() => null) as unknown as typeof import('./components/CommandPalette').CommandPalette }))
@@ -380,6 +382,7 @@ function Route(): JSX.Element {
   }
   if (route.startsWith('/import')) return <ImportLink route={route} />;
   if (route.startsWith('/list')) return <ListGrid />;
+  if (route.startsWith('/continue')) return <ContinueScreen />;
   if (route.startsWith('/sites')) return <Sites />;
   if (route.startsWith('/iptv')) return <Iptv />;
   if (route.startsWith('/multiview')) return <MultiViewScreen />;
@@ -392,6 +395,7 @@ function Route(): JSX.Element {
   if (route.startsWith('/movies')) return <Catalog type="movie" />;
   if (route.startsWith('/tvshows')) return <Catalog type="series" />;
   if (route.startsWith('/anime')) return <Catalog type="anime" />;
+  if (route.startsWith('/kids')) return <Kids />;
   if (route.startsWith('/sports')) return <Sports />;
   if (route.startsWith('/brand/')) {
     const [, , platform, id] = route.split('/');

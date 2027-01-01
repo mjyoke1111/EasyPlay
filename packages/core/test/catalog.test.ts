@@ -21,6 +21,7 @@ import {
   parseBrandTitle,
   parseIntroDb,
   parseAniSkip,
+  isKidSafeTitle,
   rankDeeplinks,
   scoreHostSpeedPriority,
   parseSourceIndex,
@@ -144,6 +145,7 @@ test('cinemetaExtra, languagesForCountry, and platformsForCountry handle regions
   const usIds = platformsForCountry('US').map((p) => p.id);
   assert.ok(inIds.includes('jhs') && !inIds.includes('dnp') && inIds.includes('kids') && inIds.includes('studios'));
   assert.ok(usIds.includes('dnp') && usIds.includes('hlu') && !usIds.includes('jhs'));
+  assert.ok(inIds.includes('mbi') && usIds.includes('mbi'));
 });
 
 test('catalog metadata, TMDB, brand, intro and skip parsers handle valid and malformed inputs', () => {
@@ -543,4 +545,30 @@ test('scoreHostSpeedPriority strongly favors 4K priors while keeping dead/challe
 
   const challenged4k = scoreHostSpeedPriority({ wins: 5, fails: 1, avgHeight: 2160, challengedUntil: now + 60_000 }, { has4k: true }, now);
   assert.ok(challenged4k < s1080 - 1500, `expected challenged penalty to still dominate (${challenged4k} vs ${s1080})`);
+});
+
+test('isKidSafeTitle admits all-ages ratings and family genres, but rejects mature titles', () => {
+  assert.equal(isKidSafeTitle({ ageRating: 'TV-G', genres: 'Family · Animation' }), true);
+  assert.equal(isKidSafeTitle({ ageRating: 'PG', genres: 'Adventure · Family' }), true);
+  assert.equal(isKidSafeTitle({ ageRating: '', genres: 'Kids · Animation' }), true);
+  assert.equal(isKidSafeTitle({ ageRating: 'TV-MA', genres: 'Family' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: 'R', genres: 'Animation' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: 'PG-13', genres: 'Action' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: '', genres: 'Horror · Family' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: '', genres: 'Slice of Life' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: '', genres: 'Animation', anime: false }, true), true);
+  assert.equal(isKidSafeTitle({ ageRating: '', genres: 'Animation', anime: true }, true), false);
+  // A blocked genre always wins over an all-ages rating (mislabeled provider data).
+  assert.equal(isKidSafeTitle({ ageRating: 'PG', genres: 'Horror · Family' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: 'TV-G', genres: 'Crime · Comedy' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: 'G', genres: 'Erotic' }), false);
+  // Numeric-plus ratings must be blocked even when the genre says Family.
+  assert.equal(isKidSafeTitle({ ageRating: '18+', genres: 'Family · Animation' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: '16+', genres: 'Family' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: 'MA15+', genres: 'Family' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: 'R18+', genres: 'Family' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: 'TV-14', genres: 'Family' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: 'PG-13', genres: 'Family' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: '0+', genres: 'Family' }), true);
+  assert.equal(isKidSafeTitle({ ageRating: '6+', genres: 'Animation' }), true);
 });

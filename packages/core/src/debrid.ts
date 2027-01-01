@@ -68,6 +68,7 @@ const CANONICAL_HOME_ROWS: readonly HomeRowConfig[] = [
   { id: 'mylist', label: 'My List', enabled: true },
   { id: 'debrid', label: 'Debrid Cloud', enabled: true },
   { id: 'hubs', label: 'Streaming Hubs', enabled: true },
+  { id: 'kids', label: 'Kids & Family', enabled: true },
   { id: 'trending', label: 'Trending & Popular', enabled: true },
   { id: 'genres', label: 'Genres & Curated', enabled: true },
   { id: 'addons', label: 'Catalog Addons & MDBList', enabled: true },

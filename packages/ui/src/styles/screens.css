@@ -1531,3 +1531,134 @@ html.input-kbd .debrid-card:focus {
 @media (hover: none) and (pointer: coarse) {
   html:not(.input-kbd):not(.is-tv) .debrid-card:focus-visible { border-color: var(--border); background: var(--bg2); outline: none; box-shadow: none; }
 }
+
+/* ---- Kids & Family hub ---- */
+.kids-screen { max-width: 1440px; }
+@media (min-width: 1700px) { .kids-screen { max-width: none; } }
+.kids-topline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 2px 0 10px;
+}
+.kids-topline-title { display: flex; align-items: center; gap: 8px; }
+.kids-topline-title h1 { margin: 0; font-size: 1.35rem; line-height: 1.1; letter-spacing: -0.01em; }
+.kids-topline-title svg { color: var(--accent); }
+.kids-topline-actions { display: flex; align-items: center; gap: 8px; }
+.kids-profile-btn { min-height: 34px; padding: 0 13px; font-size: 0.82rem; }
+.kids-section { margin-top: 10px; }
+.kids-grid-title { display: flex; align-items: baseline; gap: 10px; }
+.kids-grid-title h2 {
+  margin: 0;
+  font-size: 1.08rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.kids-grid-title .muted { font-size: 0.78rem; }
+.kids-channel-row .kids-channel { width: 190px; }
+.kids-channel {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 170px;
+  max-width: 230px;
+  flex-shrink: 0;
+  padding: 9px 11px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg2);
+  color: var(--fg);
+  text-align: left;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+.kids-channel:hover, .kids-channel:focus {
+  border-color: var(--border-strong);
+  background: var(--surface-elevated);
+  transform: translateY(-1px);
+  outline: none;
+}
+.kids-channel-logo {
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--bg3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.kids-channel-logo img { width: 36px; height: 36px; object-fit: contain; }
+.kids-channel-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: var(--fg-soft);
+  font-weight: 800;
+  font-size: 1rem;
+}
+.kids-channel-info { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.kids-channel-name {
+  font-size: 0.85rem;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kids-channel-meta {
+  font-size: 0.72rem;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kids-studio-row { align-items: stretch; }
+.kids-studio-card {
+  flex: 0 0 auto;
+  min-width: 172px;
+  width: 196px;
+  min-height: 72px;
+  height: 78px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  position: relative;
+}
+.kids-studio-logo { height: 34px; display: flex; align-items: center; justify-content: center; width: 100%; }
+.kids-studio-name {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--fg-soft);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kids-rail .poster-rail .poster.has-img .poster-name,
+.kids-rail .poster-rail .poster.has-img .poster-meta { display: flex; }
+.kids-rail .poster-rail .poster.has-img { display: flex; flex-direction: column; align-items: stretch; }
+.kids-rail .poster-rail .poster-name { display: block; padding-top: 6px; font-size: 0.86rem; }
+.kids-rail .poster-rail .poster-meta { display: flex; gap: 5px; font-size: 0.76rem; }
+.kids-rail .poster-rail .poster-rail-overlay { display: none; }
+.kids-grid.poster-grid .poster-name,
+.kids-grid.poster-grid .poster-meta { display: block; }
+.kids-grid.poster-grid .poster-meta { display: flex; }
+[data-theme="daylight"] .kids-channel { background: #FFFFFF; border-color: var(--border); color: #11131B; }
+@media (max-width: 640px) {
+  .kids-topline { margin-bottom: 8px; }
+  .kids-topline-title h1 { font-size: 1.2rem; }
+  .kids-rail .poster-rail .poster,
+  .poster-rail.kids-poster-rail .poster { min-width: 116px; width: 116px; }
+  .kids-grid.poster-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); grid-gap: 14px 8px; gap: 14px 8px; }
+  .kids-grid .poster-name { font-size: 0.8rem; }
+  .kids-grid .poster-meta { font-size: 0.7rem; gap: 4px; }
+  .kids-studio-card { min-width: 152px; width: 168px; height: 68px; }
+  .kids-channel-row .kids-channel { width: 176px; }
+}

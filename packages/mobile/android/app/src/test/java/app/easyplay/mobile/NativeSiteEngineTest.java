@@ -235,9 +235,9 @@ public class NativeSiteEngineTest {
     assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 0, false, true, 400L, 1_200L, 2_200L));
 
     // Lower qualities (< 1080p) wait for pending higher sites up to 1800ms (or larger graceMs), capped at 5.2s
-    assertEquals(1_800L, NativeSiteEngine.computeSettleDelayMs(720, 0, false, true, 300L, 280L, 2_200L));
-    assertEquals(1_800L, NativeSiteEngine.computeSettleDelayMs(480, 0, false, true, 300L, 1_200L, 2_200L));
-    assertEquals(1_800L, NativeSiteEngine.computeSettleDelayMs(0, 0, true, true, 500L, 1_800L, 2_200L));
+    assertEquals(2_600L, NativeSiteEngine.computeSettleDelayMs(720, 0, false, true, 300L, 280L, 2_200L));
+    assertEquals(2_600L, NativeSiteEngine.computeSettleDelayMs(480, 0, false, true, 300L, 1_200L, 2_200L));
+    assertEquals(2_600L, NativeSiteEngine.computeSettleDelayMs(0, 0, true, true, 500L, 1_800L, 2_200L));
     assertEquals(1_800L, NativeSiteEngine.computeSettleDelayMs(720, 0, false, true, 3_400L, 1_200L, 2_200L));
     assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(720, 0, false, false, 300L, 1_200L, 2_200L));
 

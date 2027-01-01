@@ -159,6 +159,7 @@ export function CommandPalette({
       { id: 'nav-tv', section: 'Navigate', label: 'TV Shows', sub: 'Browse series catalog', icon: '📺', keywords: 'series episodes', run: () => go('/tvshows') },
       { id: 'nav-sports', section: 'Navigate', label: 'Live Sports', sub: 'Live events & sports channels', icon: '🏆', keywords: 'football cricket f1 nba', run: () => go('/sports') },
       { id: 'nav-anime', section: 'Navigate', label: 'Anime', sub: 'Popular & airing anime', icon: '✨', keywords: 'kitsu sub dub', run: () => go('/anime') },
+      { id: 'nav-kids', section: 'Navigate', label: 'Kids & Family', sub: 'All-ages movies, shows, studios & kids channels', icon: '🧸', keywords: 'kids family children safe', run: () => go('/kids') },
       { id: 'nav-iptv', section: 'Navigate', label: 'Live TV / IPTV & EPG Guide', sub: 'Channels, 24h EPG Timeline & Multi-View', icon: '📡', keywords: 'epg guide channels tv', run: () => go('/iptv') },
       { id: 'nav-multiview', section: 'Navigate', label: 'Multi-View Split Screen', sub: 'Watch 2 or 4 live streams at once', icon: '⊞', keywords: 'quad split pip sports', run: () => go('/multiview') },
       { id: 'nav-debrid', section: 'Navigate', label: 'Debrid Cloud Manager', sub: 'Real-Debrid, TorBox, AllDebrid & Premiumize personal cloud', icon: '☁', keywords: 'debrid realdebrid torbox alldebrid premiumize cloud rd tb ad pm', run: () => go('/debrid') },

@@ -96,3 +96,43 @@ test('engines.ts waits for MEDIA_ATTACHED, sets DASH 35 Mbps initialBitrate for 
   assert.match(playerSrc, /Only write series-wide sticky preference for 4K winners/);
   assert.match(playerSrc, /api\.subs\.vtt\(pick\.id,\s*\{\s*season:\s*req\.season,\s*episode:\s*req\.episode,\s*lang:\s*pick\.language\s*\}\)/);
 });
+
+test('per-title audio/subtitle preference memory, Home swipe and MUBI platform are wired', () => {
+  const playerSrc = readSrc('src/player.tsx');
+  assert.match(playerSrc, /TITLE_AUDIO_KEY = 'easyplay\.audioLangByTitle'/);
+  assert.match(playerSrc, /TITLE_SUB_KEY = 'easyplay\.subPrefByTitle'/);
+  assert.match(playerSrc, /saveTitleAudioLang\(req, pref\)/);
+  assert.match(playerSrc, /saveSavedSubPref\(req, \{ off: true \}\)/);
+  assert.match(playerSrc, /loadSavedSubPref\(req\)/);
+  const enginesSrc = readSrc('src/player/engines.ts');
+  assert.match(enginesSrc, /ctx\.prefAudioLangRef\.current \|\| ctx\.lsGet\('easyplay\.audioLang'\)/);
+  const homeSrc = readSrc('src/screens/home-sections.tsx');
+  assert.match(homeSrc, /onHeroTouchStart/);
+  assert.match(homeSrc, /onHeroTouchEnd/);
+  assert.match(homeSrc, /suppressHeroClick/);
+  const catalogCore = readSrc('../core/src/catalog.ts');
+  assert.match(catalogCore, /\['mbi', 'MUBI', '#6F9BFF', ''\]/);
+});
+
+test('film series, anime genres, Continue grid, site player modes, pinch and X reels are wired', () => {
+  const coreCatalog = readSrc('../core/src/catalog.ts');
+  assert.match(coreCatalog, /export const ANIME_GENRES = \[/);
+  assert.equal((coreCatalog.match(/'[^']+'/g) || []).length > 0, true);
+  const seriesRail = readSrc('src/screens/series-rail.tsx');
+  assert.match(seriesRail, /api\.catalog\.brands\(platform\)/);
+  assert.match(readSrc('src/screens/catalog.tsx'), /SeriesRail platform="filmseries"/);
+  assert.match(readSrc('src/screens/catalog.tsx'), /SeriesRail platform="matureseries"/);
+  assert.match(readSrc('src/screens/kids.tsx'), /SeriesRail platform="kidseries"/);
+  assert.match(readSrc('src/screens/search.tsx'), /Film series/);
+  assert.match(readSrc('src/screens/continue.tsx'), /ContinueScreen/);
+  assert.match(readSrc('src/App.tsx'), /route\.startsWith\('\/continue'\)/);
+  assert.match(readSrc('src/screens/settings.tsx'), /sitePlayerMode/);
+  assert.match(readSrc('src/player.tsx'), /exoSetPinch/);
+  assert.match(readSrc('src/player.tsx'), /avSetPinch/);
+  const frame = readSrc('../server/assets/site/frame.js');
+  assert.match(frame, /__fpXReels/);
+  const nativeAndroid = readSrc('../mobile/android/app/src/main/java/app/easyplay/mobile/NativeExoPlayer.java');
+  assert.match(nativeAndroid, /setPinch\(float scale, float panX, float panY\)/);
+  const nativeIos = readSrc('../mobile/ios/App/App/NativeAvPlayer.swift');
+  assert.match(nativeIos, /func setPinch\(scale: Float, panX: Float, panY: Float\)/);
+});

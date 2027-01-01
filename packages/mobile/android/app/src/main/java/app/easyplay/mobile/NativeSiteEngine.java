@@ -641,7 +641,9 @@ public final class NativeSiteEngine {
         if (!url.startsWith("http")) continue;
         String host = obj.optString("host", "").trim();
         if (host.isEmpty()) host = LocalProxyServer.hostOf(url);
-        sites.add(new SiteSpec(url, host, obj.optBoolean("search", false), obj.optBoolean("has4k", false), obj.optBoolean("httpFast", false)));
+        int maxHeight = obj.optInt("maxHeight", 0);
+        boolean has4k = maxHeight >= 2100 || (obj.optBoolean("has4k", false) && (maxHeight <= 0 || maxHeight >= 1600));
+        sites.add(new SiteSpec(url, host, obj.optBoolean("search", false), has4k, obj.optBoolean("httpFast", false)));
       }
       if (sites.isEmpty()) {
         sendRaceResult(reqId, raceErrorJson(reqId, 0L, "No valid sites"));
@@ -1173,6 +1175,7 @@ public final class NativeSiteEngine {
     final boolean has4kContender;
     ScheduledFuture<?> settleTimer, hardTimer;
     long scheduledDeadlineMs = 0L;
+    int scheduledForHeight = 0;
 
     ActiveRace(String reqId, String cacheKey, List<SiteSpec> sites, int maxQuality, String mediaType, int season, int episode,
         long graceMs, long hdSettleMs, long perSiteTimeoutMs,
@@ -1585,21 +1588,28 @@ public final class NativeSiteEngine {
         }
         return;
       }
+      int bestH = bestWinnerHeight();
       long delay = computeSettleDelayMs(
-          bestWinnerHeight(), maxQuality, hasPending4kSite(), hasPendingAnySite(), elapsed, graceMs, hdSettleMs);
+          bestH, maxQuality, hasPending4kSite(), hasPendingAnySite(), elapsed, graceMs, hdSettleMs);
       if (delay <= 0L) {
         if (settleTimer != null) {
           settleTimer.cancel(false);
           settleTimer = null;
           scheduledDeadlineMs = 0L;
+          scheduledForHeight = 0;
         }
         execOn(scheduler, this::finish);
         return;
       }
       long targetDeadline = now + delay;
-      if (settleTimer == null || targetDeadline < scheduledDeadlineMs - 30L) {
+      // A higher tier arriving while a lower-quality timer is pending must be
+      // allowed to extend the wait (up to its own bounded delay) instead of
+      // being cut short by the earlier 480p/720p deadline.
+      boolean higherTierArrived = bestH > scheduledForHeight;
+      if (settleTimer == null || targetDeadline < scheduledDeadlineMs - 30L || higherTierArrived) {
         if (settleTimer != null) settleTimer.cancel(false);
         scheduledDeadlineMs = targetDeadline;
+        scheduledForHeight = bestH;
         settleTimer = scheduleTask(this::finish, delay);
       }
     }
@@ -1608,6 +1618,7 @@ public final class NativeSiteEngine {
       synchronized (this) {
         if (settleTimer != null) { settleTimer.cancel(false); settleTimer = null; }
         scheduledDeadlineMs = 0L;
+        scheduledForHeight = 0;
         if (hardTimer != null) { hardTimer.cancel(false); hardTimer = null; }
       }
       List<ScheduledFuture<?>> copy;
@@ -1771,7 +1782,9 @@ public final class NativeSiteEngine {
     }
     if (!hasPendingHigher) return 0L;
     long remaining = Math.max(0L, 5_200L - elapsedMs);
-    return Math.min(Math.max(graceMs, 1_800L), remaining);
+    // Never settle for SD while a potentially better site is still probing:
+    // a 1.8s window let a fast 480p result win before a 1080p site answered.
+    return Math.min(Math.max(graceMs, 2_600L), remaining);
   }
 
   static long scoreCandidateMetrics(String type, String via, int qualityHeight, long ttfbMs, int maxQuality) {

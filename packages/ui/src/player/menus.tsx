@@ -9,7 +9,8 @@ import {
 } from '../icons';
 import {
   AUDIO_DSP_DEFAULTS, BOOST_PRESETS, EQ_BAND_LABELS, EQ_PRESET_LABELS, EQ_PRESET_GAINS,
-  PICTURE_SLIDERS, VIDEO_DEFAULTS, VIDEO_PRESET_LABELS, effectiveEqGains, formatBoostLabel,
+  LIGHT_SHIFT_HELP, LIGHT_SHIFT_MAX, LIGHT_SHIFT_MIN, LIGHT_SHIFT_STEP, PICTURE_SLIDERS, VIDEO_DEFAULTS, VIDEO_PRESET_LABELS,
+  effectiveEqGains, formatBoostLabel, formatLightShift, normalizeLightShift,
   type AudioDspConfig, type EqGains5, type EqPresetId, type VideoEnhanceConfig, type VideoPresetId
 } from '../player-dsp';
 import { SUB_COLOR_CHOICES, SUB_STYLE_DEFAULT, type SubStyle } from '../theme';
@@ -909,6 +910,19 @@ export const PlayerMenus = memo(function PlayerMenus(p: PlayerMenusProps): JSX.E
               })}
               {!p.lowMemTv && (
                 <MenuRow icon={<IconSun size={18} />} label="Ambient cinema glow" value={p.videoCfg.ambientGlow ? 'On' : 'Off'} active={p.videoCfg.ambientGlow} checked={p.videoCfg.ambientGlow} onClick={() => p.updateVideoCfg({ ambientGlow: !p.videoCfg.ambientGlow })} />
+              )}
+              {!p.lowMemTv && p.videoCfg.ambientGlow && (
+                <>
+                  <RangeRow
+                    label="Light timing"
+                    min={LIGHT_SHIFT_MIN} max={LIGHT_SHIFT_MAX} step={LIGHT_SHIFT_STEP}
+                    value={normalizeLightShift(p.videoCfg.lightShift)}
+                    defaultValue={0}
+                    displayValue={formatLightShift(p.videoCfg.lightShift)}
+                    onChange={(v) => p.updateVideoCfg({ lightShift: normalizeLightShift(v) })}
+                  />
+                  <p className="muted small" style={{ padding: '0 14px 8px' }}>{LIGHT_SHIFT_HELP}</p>
+                </>
               )}
               <div className="p-menu-sec">Aspect Ratio / Zoom</div>
               <div className="p-chip-grid" style={{ padding: '4px 10px' }}>

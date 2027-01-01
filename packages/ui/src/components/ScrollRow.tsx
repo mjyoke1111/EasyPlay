@@ -7,7 +7,7 @@ export const ScrollRow = memo(function ScrollRow({
   className = 'row',
   children
 }: {
-  className?: 'row' | 'poster-rail';
+  className?: string;
   children: ReactNode;
 }): JSX.Element {
   const isTv = getPlatformInfo().isTv;

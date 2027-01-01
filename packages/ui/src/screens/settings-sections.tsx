@@ -9,7 +9,8 @@ import {
 import { isLowMemoryTv, getTvOverscan, setTvOverscan } from '../nav';
 import {
   AUDIO_DSP_DEFAULTS, BOOST_PRESETS, EQ_BAND_LABELS, EQ_PRESET_GAINS, EQ_PRESET_LABELS,
-  PICTURE_SLIDERS, VIDEO_DEFAULTS, VIDEO_PRESETS, VIDEO_PRESET_LABELS, effectiveEqGains,
+  LIGHT_SHIFT_HELP, LIGHT_SHIFT_MAX, LIGHT_SHIFT_MIN, LIGHT_SHIFT_STEP, PICTURE_SLIDERS, VIDEO_DEFAULTS, VIDEO_PRESETS, VIDEO_PRESET_LABELS,
+  effectiveEqGains, formatLightShift, normalizeLightShift,
   formatBoostLabel, loadAudioDsp, loadVideoEnhance, saveAudioDsp, saveVideoEnhance,
   type AudioDspConfig, type EqGains5, type EqPresetId, type VideoEnhanceConfig, type VideoPresetId
 } from '../player-dsp';
@@ -19,7 +20,7 @@ import {
   THEMES, ACCENTS, applyThemeState, type ThemeState, SUB_COLOR_CHOICES, type SubStyle
 } from '../theme';
 import {
-  APP_VERSION, defaultAutoPlayProfile, normalizePlayerBarPins, qrSvg, type AutoPlayProfile, type HomeRowConfig, type PlayerBarControlId
+  APP_VERSION, WARP_REGIONS, defaultAutoPlayProfile, normalizePlayerBarPins, qrSvg, type AppSettings, type AutoPlayProfile, type HomeRowConfig, type PlayerBarControlId
 } from '@easyplay/core';
 import {
   PLAYER_BAR_PINS_KEY, getAvailablePlayerBarControls, getPlayerBarControlMeta, getVisiblePlayerBarPins,
@@ -315,6 +316,12 @@ export function SettingsConnectionSection({
   reloadTick: number;
 }): JSX.Element {
   const [warpLog, setWarpLog] = useState('');
+  const [editRoutes, setEditRoutes] = useState(false);
+  const routes = settings.warpRoutes as AppSettings['warpRoutes'];
+  const region = String(settings.warpRegion ?? 'auto');
+  const routeNames = { europe: 'Europe', americas: 'Americas', asia: 'Asia' };
+  const [drafts, setDrafts] = useState<AppSettings['warpRoutes']>({});
+  useEffect(() => setDrafts({}), [routes]);
   const [connTest, setConnTest] = useState<{ ok: boolean; text: string } | null>(null);
   const [recentServers, setRecentServers] = useState<string[]>(getRecentServers);
   const [lanServers, setLanServers] = useState<DiscoveredServer[]>([]);
@@ -453,7 +460,7 @@ export function SettingsConnectionSection({
 
   return (
     <SettingsRow icon={<IconShield />} label={t('settings.connection')} desc={t('desc.connection')} value={settings.proxyUrl ? 'set' : ''} open={open} onToggle={onToggle}>
-      <InputRow value={v('proxy')} onChange={(val) => setV('proxy', val)} placeholder="http://proxy:8080 or socks5://user:pass@host:port" onSave={() => void save({ proxyUrl: v('proxy') || undefined })} />
+      <InputRow value={v('proxy')} onChange={(val) => setV('proxy', val)} placeholder="http://proxy:8080 or socks5://user:pass@host:port" onSave={() => void save({ proxyUrl: v('proxy').trim() })} />
       <ToggleRow
         checked={b('warpCli')}
         onChange={(on) => {
@@ -473,6 +480,38 @@ export function SettingsConnectionSection({
         extra={<button data-nav onClick={() => void api.warpLog().then((r) => setWarpLog(r.log || 'WARP has not run yet — its log appears here after a start.')).catch((err) => setWarpLog((err as Error).message))}>WARP log</button>}
       />
       <p className="muted small">WARP looks up Cloudflare through this DNS first. If WARP says it cannot connect, put your provider&apos;s DNS here (the router&apos;s status page has it).</p>
+      <ActionRow label="Server route" wrap>
+        <select data-nav="native" aria-label="Server route" disabled={isStandaloneMode()} value={region}
+          onChange={(e) => void save({ warpRegion: e.target.value })}>
+          <option value="auto">WARP default</option>
+          {WARP_REGIONS.map((key) => (
+            <option key={key} value={key} disabled={!routes?.[key]}>
+              {routeNames[key]}{!routes?.[key] && ' (not configured)'}
+            </option>
+          ))}
+        </select>
+        <button data-nav disabled={isStandaloneMode()} aria-expanded={editRoutes} onClick={() => setEditRoutes(!editRoutes)}>
+          {editRoutes ? 'Hide proxies' : 'Configure proxies'}
+        </button>
+      </ActionRow>
+      <p className="muted small">
+        {isStandaloneMode() && 'Connect to a host server to use routes. '}
+        WARP uses automatic Cloudflare anycast when running. Regions use your own HTTP(S) or SOCKS5 proxy instead of WARP
+        and the general proxy above. Location is not verified. There is no automatic fallback.
+      </p>
+      {editRoutes && <>
+        {WARP_REGIONS.map((key) => (
+          <ActionRow key={key} label={routeNames[key]} wrap>
+            <input data-nav="native" aria-label={`${routeNames[key]} proxy URL`} autoComplete="off"
+              placeholder="Proxy URL" value={drafts?.[key] ?? routes?.[key] ?? ''}
+              onChange={(e) => setDrafts({ ...drafts, [key]: e.target.value })} />
+          </ActionRow>
+        ))}
+        <ActionRow wrap>
+          <button data-nav disabled={!Object.keys(drafts ?? {}).length} onClick={() => void save({ warpRoutes: drafts })}>Save proxies</button>
+          <span className="muted small">Switch routes before clearing the selected proxy.</span>
+        </ActionRow>
+      </>}
       {warpLog && <pre className="logbox">{warpLog}</pre>}
 
       <div className="muted small" style={{ marginBottom: 8 }}>
@@ -941,6 +980,11 @@ export function SettingsPlayerSection({
       />
 
       <ToggleRow checked={b('introAutoskip')} onChange={(on) => void save({ introAutoskip: on })} label="Auto-skip intros & recaps (TheIntroDB / AniSkip, per-series markers)" />
+      <ToggleRow
+        checked={settings.autoplayNextEpisode !== false}
+        onChange={(on) => void save({ autoplayNextEpisode: on })}
+        label="Autoplay the next episode when an episode ends (countdown with Play now / Not now)"
+      />
       <SelectRow
         label="Audio language"
         ariaLabel="Preferred audio language"
@@ -1074,6 +1118,22 @@ export function SettingsPlayerSection({
           </div>
           {!lowMemTv && (
             <ToggleRow checked={videoCfg.ambientGlow} onChange={(on) => patchVideo({ ambientGlow: on })} label="Ambient cinema glow (soft backlight around video)" />
+          )}
+          {!lowMemTv && videoCfg.ambientGlow && (
+            <div className="p-range-row">
+              <div className="p-range-head">
+                <span>Light timing</span>
+                <button type="button" className="p-range-val" data-nav onClick={() => patchVideo({ lightShift: 0 })}>
+                  {formatLightShift(videoCfg.lightShift)}
+                </button>
+              </div>
+              <div className="p-range-ctrl">
+                <button type="button" className="p-range-step" data-nav aria-label="Hold the light back" onClick={() => patchVideo({ lightShift: normalizeLightShift(videoCfg.lightShift - LIGHT_SHIFT_STEP) })}>−</button>
+                <input data-nav="native" type="range" min={LIGHT_SHIFT_MIN} max={LIGHT_SHIFT_MAX} step={LIGHT_SHIFT_STEP} value={normalizeLightShift(videoCfg.lightShift)} onChange={(e) => patchVideo({ lightShift: normalizeLightShift(e.target.value) })} />
+                <button type="button" className="p-range-step" data-nav aria-label="Push the light forward" onClick={() => patchVideo({ lightShift: normalizeLightShift(videoCfg.lightShift + LIGHT_SHIFT_STEP) })}>+</button>
+              </div>
+              <p className="muted small">{LIGHT_SHIFT_HELP}</p>
+            </div>
           )}
         </>
       )}

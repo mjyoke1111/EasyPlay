@@ -8,6 +8,7 @@ import {
   titleKey,
   APP_NAME,
   APP_VERSION,
+  WARP_REGIONS,
   type AppSettings,
   type CalendarEpisode,
   type CatalogEpisode,
@@ -51,7 +52,8 @@ import {
   escapeHtml,
   isBlockedProxyTarget,
   lanAddresses,
-  timingSafeStringEqual
+  timingSafeStringEqual,
+  validateProxyUrl
 } from '../util';
 import type { WatchPartyManager } from '../watchparty';
 
@@ -134,11 +136,20 @@ export const bodyObj = <T extends Record<string, unknown>>(req: Request): T => (
 export const asType = (t: string): 'movie' | 'series' | null => (t === 'movie' || t === 'series' ? t : null);
 
 export const MASK_PLACEHOLDER_RE = /^\u2022{2,}/;
-export const PROXY_AUTH_MASK_RE = /^([a-z][a-z0-9+.-]*:\/\/[^/@:\s]*):([^/@\s]+)@/i;
-
 export function maskProxyUrl(raw?: string): string {
-  const clean = typeof raw === 'string' ? raw : '';
-  return clean ? clean.replace(PROXY_AUTH_MASK_RE, '$1:\u2022\u2022\u2022\u2022@') : '';
+  const checked = validateProxyUrl(raw);
+  if (!checked.ok || !checked.url) return '';
+  const u = new URL(checked.url);
+  return u.password ? `${u.protocol}//${u.username}:••••@${u.host}` : checked.url;
+}
+
+export function publicWarpSettings(s: AppSettings) {
+  const warpRoutes: AppSettings['warpRoutes'] = {};
+  for (const region of WARP_REGIONS) {
+    const url = maskProxyUrl(s.warpRoutes?.[region]);
+    if (url) warpRoutes[region] = url;
+  }
+  return { warpRegion: s.warpRegion ?? 'auto', warpRoutes };
 }
 
 export function pinMatches(expected: string, provided: string): boolean {
@@ -201,7 +212,7 @@ export function createPinMiddleware(getPin: () => string | undefined, limiter: P
 export function warpStatusPayload(ctx: Pick<ServerCtx, 'warp' | 'settings'>) {
   const st = ctx.warp.status();
   const s = ctx.settings.get();
-  return { ...st, enabled: Boolean(s.warpCli || st.running), warpBrowser: Boolean(s.warpBrowser), proxyUrl: maskProxyUrl(s.proxyUrl ?? '') };
+  return { ...st, enabled: Boolean(s.warpCli || st.running), warpBrowser: Boolean(s.warpBrowser), ...publicWarpSettings(s), proxyUrl: maskProxyUrl(s.proxyUrl) };
 }
 
 export function persistIptv(ctx: ServerCtx): void {

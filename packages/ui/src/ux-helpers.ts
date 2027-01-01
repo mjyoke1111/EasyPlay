@@ -312,31 +312,25 @@ export function sortStreamCandidatesBest(
   const list = [...streams];
   const maxRes = effectiveMaxQuality(profile.maxResolution, maxQualityOverride);
   const avoidDv = Boolean(profile.avoidDolbyVision);
-  const tierOf = (item: RaceStreamCandidate): number => {
-    let h = item.qualityHeight > 0 ? item.qualityHeight : 0;
-    if (maxRes > 0 && h > maxRes) h = maxRes;
-    let tier = qualityTierOf(h);
+  const scored = list.map((item, idx) => {
+    const qualityHeight = maxRes > 0 ? Math.min(item.qualityHeight, maxRes) : item.qualityHeight;
+    let tier = qualityTierOf(qualityHeight);
     if (avoidDv && (item.meta?.hdr === 'DV' || /(?:^|[^a-z])(dv|dovi)(?:[^a-z]|$)/i.test(item.label ?? ''))) tier -= 2;
-    return tier;
-  };
-  const scored = list.map((item, idx) => ({
-    item,
-    tier: tierOf(item),
-    pScore: profile.enabled !== false
+    const pScore = profile.enabled !== false
       ? scoreStreamForProfile(
           {
             url: item.url,
             label: item.label || item.host,
             quality: item.qualityLabel,
-            qualityHeight: item.qualityHeight,
+            qualityHeight,
             source: item.host,
             meta: item.meta
           },
           profile
         )
-      : 0,
-    idx
-  }));
+      : 0;
+    return { item, tier, pScore, idx };
+  });
   scored.sort((a, b) =>
     (b.tier - a.tier) ||
     (b.pScore - a.pScore) ||

@@ -1,10 +1,10 @@
 {
   "name": "easyplay",
-  "version": "3.9.10",
+  "version": "3.12.1",
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "easyPLAY — any streaming site, a real player. Multi-platform media player for desktop, Samsung TV (Tizen), LG TV (webOS), Android, iOS and the web.",
+  "description": "easyPLAY \u2014 any streaming site, a real player. Multi-platform media player for desktop, Samsung TV (Tizen), LG TV (webOS), Android, iOS and the web.",
   "homepage": "https://mjyoke1111.github.io/EasyPlay",
   "repository": {
     "type": "git",
@@ -44,7 +44,8 @@
     "tv": "npm run build:tizen && npm run build:webos && npm run verify:tv",
     "tunnel": "node scripts/tunnel.mjs",
     "docker:build": "docker build -t easyplay .",
-    "docker:run": "docker run -d --init -p 127.0.0.1:8085:8085 -v easyplay-data:/data --shm-size=1g --name easyplay easyplay"
+    "docker:run": "docker run -d --init -p 127.0.0.1:8085:8085 -v easyplay-data:/data --shm-size=1g --name easyplay easyplay",
+    "check:byo-feeds": "node scripts/check-byo-feeds.mjs"
   },
   "allowScripts": {
     "esbuild@0.21.5": true,
