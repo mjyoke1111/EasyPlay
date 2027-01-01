@@ -101,31 +101,36 @@ done
 
 echo "[tizen-10] 3/6 Initializing headless Secret Service keyring, generating cert & configuring 2032 Tizen Studio Public profile..."
 mkdir -p "${HOME}/.local/share/keyrings" "${HOME}/.cache"
-if [ ! -f "${HOME}/.local/share/keyrings/Default_keyring.keyring" ]; then
-  cat > "${HOME}/.local/share/keyrings/Default_keyring.keyring" <<'KEYRING'
-[keyring]
-display-name=Default keyring
-ctime=1700000000
-mtime=1700000000
-lock-on-idle=false
-lock-after=false
-KEYRING
-  printf 'Default_keyring' > "${HOME}/.local/share/keyrings/default"
-  chmod 700 "${HOME}/.local/share/keyrings"
-  chmod 600 "${HOME}/.local/share/keyrings/Default_keyring.keyring"
-fi
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-launch >/dev/null 2>&1; then
   eval "$(dbus-launch --sh-syntax)"
   export DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_PID
 fi
-if command -v gnome-keyring-daemon >/dev/null 2>&1; then
-  eval "$(printf '\n' | gnome-keyring-daemon --replace --daemonize --unlock --components=secrets 2>/dev/null || gnome-keyring-daemon --start --components=secrets 2>/dev/null || true)"
+
+# Start the Secret Service the Tizen certificate generator stores its password
+# in. A hand-written keyring file is not a valid keyring, and gnome-keyring 50
+# (runner image 20261220.41) refuses to start when one is present: the daemon
+# then exits silently, D-Bus activates a locked daemon on first use, and
+# `tizen certificate` fails with a bare "Failed to create author certificate".
+# Let gnome-keyring create its own keyring instead, and confirm it is serving
+# before the Tizen tools run.
+start_keyring() {
+  command -v gnome-keyring-daemon >/dev/null 2>&1 || return 0
+  rm -f "${HOME}/.local/share/keyrings/Default_keyring.keyring" "${HOME}/.local/share/keyrings/default"
+  eval "$(printf '\n' | gnome-keyring-daemon --replace --daemonize --unlock --components=secrets 2>/dev/null || true)"
+  if [ -z "${GNOME_KEYRING_CONTROL:-}" ]; then
+    eval "$(gnome-keyring-daemon --start --components=secrets 2>/dev/null || true)"
+  fi
   export GNOME_KEYRING_CONTROL
-fi
+}
+start_keyring
 if command -v secret-tool >/dev/null 2>&1; then
-  echo -n "ok" | secret-tool store --label="easyplay-ci-probe" app easyplay-ci key probe || true
-  PROBE_VAL=$(secret-tool lookup app easyplay-ci key probe 2>&1 || true)
-  echo "[tizen-10] Headless gnome-keyring self-test: ${PROBE_VAL}"
+  for _ in $(seq 1 20); do
+    echo -n "ok" | secret-tool store --label="easyplay-ci-probe" app easyplay-ci key probe >/dev/null 2>&1 || true
+    PROBE_VAL=$(secret-tool lookup app easyplay-ci key probe 2>/dev/null || true)
+    if [ "$PROBE_VAL" = "ok" ]; then break; fi
+    sleep 0.5
+  done
+  echo "[tizen-10] Headless gnome-keyring self-test: ${PROBE_VAL:-unavailable}"
 fi
 
 CERTGEN_DIR="${TIZEN_HOME}/tools/certificate-generator"
@@ -136,9 +141,29 @@ CERT_DIR="${HOME}/tizen-studio-data/keystore/author"
 PROFILES_XML="${HOME}/tizen-studio-data/profile/profiles.xml"
 mkdir -p "$CERT_DIR"
 
-tizen certificate -a EasyPlayCI -p "$CERT_PASS" -c US -s CA -ct SanFrancisco -o EasyPlay -n "EasyPlay CI" -e "ci@easyplay.app" -f EasyPlayCI || true
+cert_log="${OUT_DIR}/tizen-certificate.log"
+if ! tizen certificate -a EasyPlayCI -p "$CERT_PASS" -c US -s CA -ct SanFrancisco -o EasyPlay -n "EasyPlay CI" -e "ci@easyplay.app" -f EasyPlayCI 2>&1 | tee "$cert_log"; then
+  echo "[tizen-10] tizen certificate failed; restarting the keyring and retrying once"
+  start_keyring
+  tizen certificate -a EasyPlayCI -p "$CERT_PASS" -c US -s CA -ct SanFrancisco -o EasyPlay -n "EasyPlay CI" -e "ci@easyplay.app" -f EasyPlayCI 2>&1 | tee -a "$cert_log" || true
+fi
 AUTHOR_P12=$(find "${HOME}/tizen-studio-data" -name 'EasyPlayCI.p12' | head -1)
-test -n "$AUTHOR_P12"
+if [ -z "$AUTHOR_P12" ]; then
+  # Last resort: a self-signed author certificate made with the bundled JDK.
+  # Tizen signs WGTs with the profile's author key and the public distributor
+  # certificate, so a keytool-generated PKCS12 with the same alias and password
+  # works when the Tizen certificate generator cannot run.
+  echo "[tizen-10] WARNING: tizen certificate produced no author certificate; generating one with keytool"
+  keytool_bin="${TIZEN_HOME}/jdk/bin/keytool"
+  [ -x "$keytool_bin" ] || keytool_bin=keytool
+  rm -f "${CERT_DIR}/EasyPlayCI.p12"
+  "$keytool_bin" -genkeypair -alias EasyPlayCI -keyalg RSA -keysize 2048 -validity 10950 \
+    -dname "CN=EasyPlay CI, OU=EasyPlay, O=EasyPlay, L=SanFrancisco, ST=CA, C=US" \
+    -keystore "${CERT_DIR}/EasyPlayCI.p12" -storetype PKCS12 \
+    -storepass "$CERT_PASS" -keypass "$CERT_PASS"
+  AUTHOR_P12="${CERT_DIR}/EasyPlayCI.p12"
+fi
+[ -n "$AUTHOR_P12" ] || { echo "[tizen-10] ERROR: could not create an author certificate" >&2; exit 1; }
 echo "[tizen-10] Author cert: $AUTHOR_P12"
 
 register_profile() {
