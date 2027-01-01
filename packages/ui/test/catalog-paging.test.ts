@@ -48,6 +48,18 @@ test('loadCatalogPage stops on repeated page, does not loop forever', async () =
   assert.equal(res.done, true);
 });
 
+test('loadCatalogPage stops on alternating repeated pages too', async () => {
+  let calls = 0;
+  const pages = [[title('a'), title('b')], [title('c'), title('d')]];
+  const res = await loadCatalogPage({
+    cursor: 0, existing: [], keyOf: key, want: 20,
+    fetchPage: async () => { calls += 1; return pages[(calls - 1) % 2]; }
+  });
+  assert.equal(calls, 3);
+  assert.equal(res.done, true);
+  assert.deepEqual(res.items.map((x) => x.id), ['a', 'b', 'c', 'd']);
+});
+
 test('loadCatalogPage reports exhausted source', async () => {
   let calls = 0;
   const res = await loadCatalogPage({
@@ -71,6 +83,26 @@ test('loadCatalogPage stops a sparse filtered run with stoppedEarly, not a fake 
   assert.equal(calls, 3);
   assert.deepEqual(res.items, []);
   assert.equal(res.cursor, 3);
+  assert.equal(res.done, false);
+  assert.equal(res.stoppedEarly, true);
+});
+
+test('loadCatalogPage yields a sparse run at a finite default budget with the cursor advanced', async () => {
+  let calls = 0;
+  const res = await loadCatalogPage({
+    cursor: 0, existing: [], keyOf: key, want: 2,
+    accept: (x) => x.id.startsWith('kid'),
+    fetchPage: async (s) => {
+      calls += 1;
+      if (s >= 60) return s === 60 ? [title('kid1'), title('kid2')] : [];
+      return [title(`adult${s}`)];
+    }
+  });
+  // One pass stays bounded on TV, but it must not pose as an end: the caller
+  // resumes from the advanced cursor (and auto-continues in the feed).
+  assert.equal(calls, 8);
+  assert.deepEqual(res.items, []);
+  assert.equal(res.cursor, 8);
   assert.equal(res.done, false);
   assert.equal(res.stoppedEarly, true);
 });

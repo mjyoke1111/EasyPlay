@@ -2,6 +2,16 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.13.0
+
+**Aniyomi-style unified browsing, fixed infinite scroll everywhere, and faster quality-first streaming:**
+
+- **One Browse layout:** Movies, TV Shows and Anime now share a single Aniyomi-style browse screen — Popular / Latest / Top rated / Classics listings, a compact Filters panel for language and genre, and one full-width poster grid. The Movies-only Film series / Dark & Twisted rails, anime genre chip wall, language-row rails, duplicate "All" headings and the "Watch on" block are removed from the browse stream.
+- **Infinite scroll fixed end-to-end:** sparse/filtered pages now auto-continue from the advanced raw cursor instead of stranding a "Could not load more — retry" chip; repeated/alternating pages terminate cleanly; sibling movie/series feeds no longer block each other; brand/platform pages keep curated titles visible through transient feed errors; Kids uses the dense curated brand feed first and restarts atomically on the dense Family genre source.
+- **Catalog paging integrity:** server and standalone source choices are deterministic; filters run before slicing; brand windows concatenate across 100-title boundaries; language+genre+sort pages compose with stable bounded pools; empty pages are no longer cached; malformed upstream bodies and transient first-page failures stay retryable; anime deep-scroll state rebuilds in bounded catches; search corpus pages stay consistent.
+- **Quality-first streams (faster):** strict 4K > 1440p > 1080p > 720p > lower ordering across server and standalone races; max-quality/profile caps filter over-cap sources instead of merely clamping tiers; cached 1080p upgrades when a healthy 1440p/4K source exists; higher-tier sources cut off by HTTP/browser queue caps still keep the race open; 4K/1440 probes launch first and the race settles as soon as the best available tier is confirmed. Label/DV/HDR detection no longer lets URL tokens or meta-only tags override explicit quality.
+- **Verification:** UI 197/197, server 289/289, client stream tests 49/49 and server quality-order tests 10/10; version gate `3.13.0` (build 57).
+
 ## v3.12.2
 
 **Curated Kids catalog and correctly typed, automatically paged Movies, TV Shows and Kids sections:**

@@ -1,5 +1,5 @@
 import type { Router } from 'express';
-import { platformsForCountry, rankDeeplinks } from '@easyplay/core';
+import { platformsForCountry, rankDeeplinks, type CatalogTitle } from '@easyplay/core';
 import { sendPrecompressed } from '../compress';
 import {
   fetchStremioAddonCatalogItems,
@@ -26,6 +26,7 @@ const MAX_PROBED_CATALOG_ADDONS = 128;
 
 export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
   const { ctx, catalogResponseCache, probedCatalogAddons } = deps;
+  const searchCorpusCache = new Map<string, { at: number; items: CatalogTitle[] }>();
 
   r.use(stremioRoutes(ctx));
 
@@ -70,10 +71,10 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
     }
     const type = asType(req.params.type) ?? fail(400, 'bad type');
     const withSkip = rawSkip > 0 ? (extra ? `${extra}&skip=${rawSkip}` : `skip=${rawSkip}`) : extra;
-    const rows = (await ctx.catalog.list(type, withSkip, country, { fastOnly })) ?? [];
+    const rows = await ctx.catalog.list(type, withSkip, country, { fastOnly });
+    if (rows === null) throw new Error('Catalog temporarily unavailable');
     const out = compact ? rows.map(compactCard) : rows;
-    const isPerson = extra.startsWith('person=');
-    const skipEmptyCache = out.length === 0 && (isPerson || rawSkip === 0);
+    const skipEmptyCache = out.length === 0;
     if (!isSearch && !skipEmptyCache) {
       sendPrecompressed(req, res, catalogResponseCache.set(catKey, out, { rev: catRev }), 'public, max-age=180, stale-while-revalidate=900');
     } else {
@@ -137,39 +138,49 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
     const rawSkip = Math.max(0, Math.min(1_000_000, Math.floor(Number(req.query.skip ?? 0) || 0)));
     const country = String(req.query.country ?? '');
     const enc = encodeURIComponent(q);
-    const allowLoopback = allowLoopbackProxy(req);
-    const searchAddonCatalogs = async () => {
-      const cached = await getCatalogAddons(ctx, deps, allowLoopback, 24, 6);
-      const searchRefs = cached?.search ?? [];
-      if (!searchRefs.length) return [];
-      const batches = await Promise.all(
-        searchRefs.slice(0, 4).map((ref) =>
-          fetchStremioAddonCatalogItems(ref.addonUrl, ref.type, ref.id, ctx.dispatcher, {
-            allowLoopback, extra: `search=${enc}`, timeoutMs: 850
-          }).catch(() => [])
-        )
-      );
-      return batches.flat();
-    };
-    const [movies, series, animeIds, addonHits] = await Promise.all([
-      ctx.catalog.list('movie', `search=${enc}`, country),
-      ctx.catalog.list('series', `search=${enc}`, country),
-      withTimeoutFallback(ctx.catalog.animeTrending().catch(() => [] as never[]), 700, [] as never[]),
-      withTimeoutFallback(searchAddonCatalogs(), 900, [])
-    ]);
-    const qLower = q.toLowerCase();
-    const animeHits = animeIds.filter((t) => t.name.toLowerCase().includes(qLower)).map((t) => ({ ...t, anime: true }));
-    const seen = new Set<string>();
-    const merged = [];
-    for (const item of [...(movies ?? []), ...(series ?? []), ...animeHits, ...addonHits]) {
-      const k = `${item.type}:${item.id}`;
-      if (seen.has(k)) continue;
-      seen.add(k);
-      merged.push(item);
+    const corpusKey = `${q.toLowerCase()}|${country}`;
+    const cached = searchCorpusCache.get(corpusKey);
+    let corpus = cached && Date.now() - cached.at < 90_000 ? cached : null;
+    if (!corpus) {
+      const allowLoopback = allowLoopbackProxy(req);
+      const searchAddonCatalogs = async () => {
+        const addons = await getCatalogAddons(ctx, deps, allowLoopback, 24, 6);
+        const searchRefs = addons?.search ?? [];
+        if (!searchRefs.length) return [];
+        const batches = await Promise.all(
+          searchRefs.slice(0, 4).map((ref) =>
+            fetchStremioAddonCatalogItems(ref.addonUrl, ref.type, ref.id, ctx.dispatcher, {
+              allowLoopback, extra: `search=${enc}`, timeoutMs: 850
+            }).catch(() => [])
+          )
+        );
+        return batches.flat();
+      };
+      const [movies, series, animeIds, addonHits] = await Promise.all([
+        ctx.catalog.list('movie', `search=${enc}`, country),
+        ctx.catalog.list('series', `search=${enc}`, country),
+        withTimeoutFallback(ctx.catalog.animeTrending().catch(() => [] as never[]), 700, [] as never[]),
+        withTimeoutFallback(searchAddonCatalogs(), 900, [])
+      ]);
+      if (movies === null || series === null) throw new Error('Catalog temporarily unavailable');
+      const qLower = q.toLowerCase();
+      const animeHits = animeIds.filter((t) => t.name.toLowerCase().includes(qLower)).map((t) => ({ ...t, anime: true }));
+      const seen = new Set<string>();
+      const merged: CatalogTitle[] = [];
+      for (const item of [...(movies ?? []), ...(series ?? []), ...animeHits, ...addonHits]) {
+        const k = `${item.type}:${item.id}`;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        merged.push(item);
+      }
+      corpus = { at: Date.now(), items: merged };
+      if (merged.length > 0) {
+        searchCorpusCache.set(corpusKey, corpus);
+        if (searchCorpusCache.size > 64) searchCorpusCache.delete(searchCorpusCache.keys().next().value as string);
+      }
     }
-    // Full finite merged list when skip is absent/0; skip > 0 keeps the legacy
-    // 50-row slice for old raw-cursor callers.
-    res.json(rawSkip > 0 ? merged.slice(rawSkip, rawSkip + 50) : merged);
+    // Full finite corpus when skip is absent/0; skip > 0 slices the same cached corpus.
+    res.json(rawSkip > 0 ? corpus.items.slice(rawSkip, rawSkip + 50) : corpus.items);
   }));
   r.get('/api/catalog/platforms', catalogCache, (req, res) => res.json(platformsForCountry(String(req.query.country ?? ''))));
   r.get('/api/catalog/platform/:id/list', catalogCache, wrap(async (req, res) => {

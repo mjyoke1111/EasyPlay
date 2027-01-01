@@ -65,7 +65,7 @@ export const KidsRail = memo(function KidsRail({
             </button>
           </div>
         )}
-        {!done && !stalled && !loading && items.length > 0 && <div ref={endRef} style={{ minWidth: 8 }} />}
+        {!done && !stalled && !loading && <div ref={endRef} style={{ minWidth: 8 }} />}
       </ScrollRow>
     </section>
   );

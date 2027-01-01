@@ -18,12 +18,28 @@ export interface CatalogFeed<T> {
   items: T[];
   loading: boolean;
   done: boolean;
-  /** Last attempt failed or stopped early: show a retry, never auto-loop. */
+  /** Last attempt failed or made no progress: show a retry, never auto-loop. */
   stalled: boolean;
   /** Auto path: no-op while stalled/loading/done. */
   loadMore: () => void;
   /** Explicit user retry (clears the stall guard). */
   retry: () => void;
+}
+
+export interface CatalogFeedPager {
+  done: boolean;
+  stalled: boolean;
+  loadMore: () => void;
+}
+
+/** True while at least one sibling feed can still auto-page. */
+export function hasLoadableCatalogFeed(feeds: readonly Pick<CatalogFeedPager, 'done' | 'stalled'>[]): boolean {
+  return feeds.some((f) => !f.done && !f.stalled);
+}
+
+/** Advance every healthy sibling feed; a stalled one waits for explicit retry. */
+export function loadMoreCatalogFeeds(feeds: readonly CatalogFeedPager[]): void {
+  for (const f of feeds) if (!f.done && !f.stalled) f.loadMore();
 }
 
 interface FeedState<T> {
@@ -57,33 +73,53 @@ export function createCatalogFeed<T>(opts: CatalogFeedOptions<T> & { onChange?: 
   const request = (manual = false): void => {
     if (inflight || state.done) return;
     if (state.stalled && !manual) return;
-    const o = current;
     const myGen = gen.n;
     inflight = true;
     emit({ loading: true, stalled: false });
-    void loadCatalogPage<T>({
-      cursor,
-      existing: state.items,
-      keyOf: o.keyOf,
-      accept: o.accept,
-      want: o.want ?? 20,
-      fetchPage: o.fetchPage,
-      isCancelled: () => myGen !== gen.n
-    })
-      .then((res) => {
-        if (myGen !== gen.n) return;
-        cursor = res.cursor;
-        if (res.items.length) emit({ items: mergeCatalogItems(state.items, res.items, o.keyOf) });
-        if (res.done) emit({ done: true });
-        else if (res.stoppedEarly) emit({ stalled: true });
-      })
-      .catch(() => { if (myGen === gen.n) emit({ stalled: true }); })
-      .finally(() => {
+    void (async () => {
+      try {
+        while (myGen === gen.n) {
+          const o = current;
+          const before = cursor;
+          const res = await loadCatalogPage<T>({
+            cursor: before,
+            existing: state.items,
+            keyOf: o.keyOf,
+            accept: o.accept,
+            want: o.want ?? 20,
+            fetchPage: o.fetchPage,
+            isCancelled: () => myGen !== gen.n
+          });
+          if (myGen !== gen.n) return;
+          cursor = res.cursor;
+          if (res.items.length) emit({ items: mergeCatalogItems(state.items, res.items, o.keyOf) });
+          if (res.done) { emit({ done: true }); return; }
+          // `stoppedEarly` is a per-pass yield point, not an error/end. Keep
+          // going automatically while the pass made progress (rows added or
+          // raw cursor advanced). A no-progress pass stalls for explicit retry.
+          if (res.stoppedEarly) {
+            if (res.cursor > before || res.items.length > 0) continue;
+            emit({ stalled: true });
+            return;
+          }
+          // A sparse/filtered pass that advanced the raw cursor is not an end:
+          // keep scanning so callers never depend on an item-count change to
+          // re-fire their sentinel.
+          if (res.items.length === 0) {
+            if (res.cursor > before) continue;
+            emit({ stalled: true });
+          }
+          return;
+        }
+      } catch {
+        if (myGen === gen.n) emit({ stalled: true });
+      } finally {
         if (myGen === gen.n) {
           inflight = false;
           emit({ loading: false });
         }
-      });
+      }
+    })();
   };
 
   return {

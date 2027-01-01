@@ -4,7 +4,7 @@ import { prewarmStreamUrl } from '../api';
 import { IconPlay } from '../icons';
 import { toast } from '../store';
 import {
-  formatEmptyStreamFilterMessage, parseStreamSourceExtras,
+  formatEmptyStreamFilterMessage, parseStreamSourceExtras, streamHdrTag,
   type PickerQualityFilter, type PickerSortMode, type StreamProviderOption
 } from '../ux-helpers';
 import { openSafeExternalUrl } from './shared';
@@ -41,7 +41,7 @@ export function RaceCurtainOverlay({
                 ? `Checking remembered source (${racing.stickyHost})…`
                 : racing.progress?.bestHost
                   ? `Comparing ${racing.progress.activeHosts.slice(0, 3).join(', ') || 'sites'}…`
-                  : 'Finding fastest HD/4K stream across sites…'}
+                  : 'Finding best quality stream (4K first)…'}
             </span>
           </div>
           {racing.progress && (
@@ -201,6 +201,7 @@ export function TitleStreamPicker({
                   const ttfbClass = s.ttfbMs >= 3000 ? 'stream-ttfb bad' : s.ttfbMs >= 1500 ? 'stream-ttfb slow' : 'stream-ttfb';
                   const m = s.meta;
                   const extras = parseStreamSourceExtras(s);
+                  const hdrTag = streamHdrTag(s);
                   return (
                     <button
                       key={s.url}
@@ -218,11 +219,11 @@ export function TitleStreamPicker({
                         <span className="stream-meta">
                           {streamViaLabel(s.via)} · {streamTypeLabel(s.type)}{s.label && s.label !== s.host && s.host && !/^(127\.0\.0\.1|localhost|::1|\[::1\])$/i.test(s.host) ? ` · ${s.host}` : ''}
                         </span>
-                        {(extras.debridBadge || extras.seeders > 0 || (m && (m.cached || m.hdr || m.codec || m.audio || m.source || m.sizeLabel || (m.languages && m.languages.length > 0)))) && (
+                        {(extras.debridBadge || extras.seeders > 0 || hdrTag || (m && (m.cached || m.codec || m.audio || m.source || m.sizeLabel || (m.languages && m.languages.length > 0)))) && (
                           <span className="stream-tags">
                             {extras.debridBadge && <span className="stag stag-debrid">{extras.debridBadge}</span>}
                             {m?.cached && !extras.debridBadge.endsWith('+') && <span className="stag stag-cached">⚡ Cached</span>}
-                            {m?.hdr && <span className="stag stag-hdr">{m.hdr}</span>}
+                            {hdrTag && <span className="stag stag-hdr">{hdrTag}</span>}
                             {m?.source && <span className="stag">{m.source}</span>}
                             {m?.codec && <span className="stag">{m.codec}</span>}
                             {(m?.audio || m?.channels) && <span className="stag stag-audio">{[m.audio, m.channels].filter(Boolean).join(' ')}</span>}

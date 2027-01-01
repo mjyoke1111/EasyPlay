@@ -1,17 +1,15 @@
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, catalogListCachePath, catalogRowsCachePath, isDesktop, desktopBridge, peekCache, prefetchCatalogRow } from '../api';
-import { toast, openPlayer, navigate } from '../store';
+import { openPlayer, navigate } from '../store';
 import { IconIptv } from '../icons';
-import { Rail } from './rail';
-import { SiteCard, AllSitesCard, groupSites, SiteKindChips, siteKindOf as classifySiteKind, type SiteItem } from '../components/SiteCard';
+import { SiteCard, groupSites, type SiteItem } from '../components/SiteCard';
 import {
-  AddIndexCard, BackHeader, FilterSortBar, IS_BYO_SOURCES, ScrollTopButton,
-  channelToPlayerReq, filterSortItems, gridPrefetchMargin, lsGet, openSite, useInfiniteSentinel, useScrollTop, type SortKey
+  AddIndexCard, BackHeader, IS_BYO_SOURCES, ScrollTopButton,
+  channelToPlayerReq, gridPrefetchMargin, lsGet, openSite, useBackClose, useInfiniteSentinel, useScrollTop
 } from './shared';
 import { ANIME_GENRES, isKidSafeTitle, type CatalogTitle, type Brand, type SportEvent, type IptvChannel } from '@easyplay/core';
 import { PosterCard, formatEventTime, openSportLink, SportEventCard, SportLinkModal } from './catalog-cards';
 import { BrandLogo, brandHubStyle } from '../brand-logos';
-import { SeriesRail } from './series-rail';
 import { useCatalogFeed } from './catalog-feed';
 export { PosterCard, formatEventTime, openSportLink, SportEventCard, SportLinkModal };
 
@@ -21,118 +19,59 @@ const TABS = [
   { type: 'anime', label: 'Anime', row: 'anime' }
 ] as const;
 
-type SiteEntry = SiteItem;
-const SPORTS_SITE_BATCH = 30;
+const LISTINGS = [
+  { key: 'popular', label: 'Popular' },
+  { key: 'new', label: 'Latest' },
+  { key: 'rated', label: 'Top rated' },
+  { key: 'classics', label: 'Classics' }
+] as const;
 
-export function Catalog({ type }: { type: string }): JSX.Element {
-  const tab = TABS.find((t) => t.type === type) ?? TABS[0];
-  const initCountry = lsGet('easyplay.country');
-  const initRows = peekCache<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(catalogRowsCachePath(type, initCountry), true) ?? [];
-  const [sites, setSites] = useState<SiteEntry[]>(() => (peekCache<{ rows?: Record<string, SiteEntry[]> }>('/api/sources/sites', true)?.rows?.[tab.row] ?? []));
-  const [rows, setRows] = useState<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(initRows);
-  const [showAdult, setShowAdult] = useState(false);
-  const [animeGenre, setAnimeGenre] = useState('');
-  const [row, setRow] = useState('');
-  const [sortBy, setSortBy] = useState<SortKey>('default');
-  const [filterText, setFilterText] = useState('');
-  const [langGenre, setLangGenre] = useState('');
-  const deferredFilter = useDeferredValue(filterText);
-  const deferredSort = useDeferredValue(sortBy);
-  const showTop = useScrollTop();
-  const sentinelRef = useRef<HTMLDivElement | null>(null);
-  const desktop = useMemo(() => (isDesktop() ? desktopBridge() : null), []);
+type CatalogRow = { key: string; label: string; extra: string; anime?: boolean };
 
-  useEffect(() => {
-    let alive = true;
-    if (type !== 'movie') return () => { alive = false; };
-    void api.settings.get()
-      .then((s) => { if (alive) setShowAdult(Boolean((s as { showAdult?: boolean }).showAdult)); })
-      .catch(() => undefined);
-    return () => { alive = false; };
-  }, [type]);
+/** Section type guard: Anime rows flag `anime`, Movies/TV rows must match and never show Anime rows. */
+export function isCatalogSectionItem(type: string, t: CatalogTitle): boolean {
+  if (type === 'anime') return Boolean(t.anime);
+  return t.type === type && !t.anime;
+}
+const isSectionItem = isCatalogSectionItem;
 
-  useEffect(() => {
-    let alive = true;
-    const cc = lsGet('easyplay.country');
-    const cachedRows = peekCache<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(catalogRowsCachePath(type, cc), true) ?? [];
-    setRow('');
-    setRows(cachedRows);
-    setSortBy('default');
-    setFilterText('');
-    void api.catalog.rows(type, cc)
-      .then((list) => { if (alive) setRows(list); })
-      .catch(() => { if (alive && !cachedRows.length) setRows([]); });
-    return () => { alive = false; };
-  }, [type]);
+// Server listing/filter semantics: Anime accepts animegenre=G&sort=<listing>;
+// Movies/TV accept lang:L + genre=G + sort flags and genre-only + sort flags.
+export function catalogFeedExtra(type: string, listing: string, lang: string, genre: string): string {
+  if (type === 'anime') return genre ? `animegenre=${encodeURIComponent(genre)}&sort=${listing}` : listing;
+  const sortFlag = listing === 'new' ? '&sort=new' : listing === 'rated' ? '&sort=rated' : listing === 'classics' ? '&sort=classics' : '';
+  if (lang) return `lang:${lang}${genre ? `&genre=${encodeURIComponent(genre)}` : ''}${sortFlag}`;
+  if (genre) return `genre=${encodeURIComponent(genre)}${sortFlag}`;
+  return listing === 'popular' ? '' : listing;
+}
 
-  useEffect(() => {
-    let alive = true;
-    void api.typedSources.sites()
-      .then((data) => { if (alive) setSites(data.rows?.[tab.row] ?? []); })
-      .catch(() => { if (alive) setSites([]); });
-    return () => { alive = false; };
-  }, [tab.row]);
-
-  const activeRow = useMemo(() => rows.find((r) => r.key === (row || rows[0]?.key || '')) ?? rows[0] ?? null, [rows, row]);
-  useEffect(() => { setLangGenre(''); }, [activeRow?.key]);
-
-  const langRow = activeRow?.key.startsWith('lang:') ? activeRow : null;
-  const feedExtra = activeRow?.key.startsWith('lang:') && langGenre ? `${activeRow.extra}&genre=${encodeURIComponent(langGenre)}` : (activeRow?.extra ?? '');
-  const cachedRowSeed = useMemo<CatalogTitle[] | undefined>(() => {
-    if (!activeRow || activeRow.key.startsWith('lang:')) return undefined;
-    // Coarse cache key fallback: the feed can seed from whatever page-0 cache exists.
-    const hit = peekCache<CatalogTitle[]>(catalogListCachePath(type, activeRow.extra, 0), true);
-    return Array.isArray(hit) && hit.length ? hit : undefined;
-  }, [activeRow, type]);
+function CatalogGrid({ type, extra }: { type: string; extra: string }): JSX.Element {
+  const seed = useMemo<CatalogTitle[] | undefined>(() => {
+    const hit = peekCache<CatalogTitle[]>(catalogListCachePath(type, extra, 0), true);
+    if (!Array.isArray(hit) || !hit.length) return undefined;
+    // A stale seed from before the strict section guard must be discarded as
+    // a whole (not filtered) or its raw cursor would no longer line up.
+    return hit.every((t) => isSectionItem(type, t)) ? hit : undefined;
+  }, [type, extra]);
   const feed = useCatalogFeed<CatalogTitle>({
-    scope: `${type}|${feedExtra}`,
-    initialItems: cachedRowSeed,
-    autoStart: Boolean(activeRow),
+    scope: `${type}|${extra}`,
+    initialItems: seed,
+    autoStart: true,
     want: 48,
     keyOf: (x) => `${x.type}:${x.id}`,
-    accept: (item) => type === 'anime' || item.type === type,
-    fetchPage: (from) => api.catalog.list(type, feedExtra, from),
-    // Stale-response guard lives inside the hook; failures surface as `stalled`.
+    accept: (item) => isSectionItem(type, item),
+    fetchPage: (from) => api.catalog.list(type, extra, from)
   });
-  const { items, loading, done, stalled: feedStalled, loadMore, retry } = feed;
-  const failed = Boolean(activeRow && feedStalled && items.length === 0);
-  const exhausted = done;
-
-  useEffect(() => {
-    if (!rows.length || !items.length) return;
-    const candidates = rows.filter((r) => r.key !== activeRow?.key && !r.key.startsWith('lang:')).slice(0, 3);
-    if (!candidates.length) return;
-    const tmr = window.setTimeout(() => {
-      for (const r of candidates) prefetchCatalogRow(type, r.extra);
-    }, 300);
-    return () => window.clearTimeout(tmr);
-  }, [type, rows, activeRow?.key, items.length]);
-
-  const gridSentinelActive = Boolean(activeRow) && !done && !feedStalled && !loading && items.length > 0;
-  useInfiniteSentinel(sentinelRef, gridSentinelActive, loadMore, gridPrefetchMargin(), items.length);
-
-  const displayedItems = useMemo(() => (items ? filterSortItems(items, deferredFilter, deferredSort) : null), [items, deferredFilter, deferredSort]);
-  const cleanSites = useMemo(() => sites.filter((s) => !s.index), [sites]);
-  const showAllSites = cleanSites.length > 16;
-  const [siteKind, setSiteKind] = useState('best');
-  const [siteKindLimit, setSiteKindLimit] = useState(10);
-  const siteKindCounts = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const s of cleanSites) {
-      const k = classifySiteKind(s);
-      counts[k] = (counts[k] ?? 0) + 1;
-    }
-    return counts;
-  }, [cleanSites]);
-  const visibleSites = useMemo(() => {
-    if (siteKind === 'best') return showAllSites ? cleanSites.slice(0, 14) : cleanSites;
-    return cleanSites.filter((s) => classifySiteKind(s) === siteKind).slice(0, siteKindLimit);
-  }, [cleanSites, siteKind, siteKindLimit, showAllSites]);
-
-  const gridView = (
+  const { items, loading, done, stalled, loadMore, retry } = feed;
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const visible = useMemo(() => items.filter((t) => isSectionItem(type, t)), [items, type]);
+  // Auto paging pauses on a failed page; retry clears the stall without ever marking the source done.
+  useInfiniteSentinel(sentinelRef, !done && !stalled && !loading && visible.length > 0, loadMore, gridPrefetchMargin(), visible.length);
+  const failed = stalled && !loading && visible.length === 0;
+  return (
     <>
-      {items.length === 0 && loading && (
-        <div className="poster-grid">
+      {visible.length === 0 && !done && !stalled && (
+        <div className="poster-grid" aria-busy="true">
           {Array.from({ length: 12 }, (_, i) => <div key={i} className="skel skel-poster" style={{ width: '100%' }} />)}
         </div>
       )}
@@ -142,131 +81,153 @@ export function Catalog({ type }: { type: string }): JSX.Element {
           <button data-nav className="chipbtn" onClick={retry}>Retry</button>
         </div>
       )}
-      {displayedItems !== null && displayedItems.length > 0 && (
+      {visible.length > 0 && (
         <div className="poster-grid">
-          {displayedItems.map((t, idx) => <PosterCard key={t.id + t.type} t={t} eager={idx < 8} />)}
+          {visible.map((t, idx) => <PosterCard key={t.id + t.type} t={t} eager={idx < 8} />)}
         </div>
       )}
-      {!exhausted && !feedStalled && items.length > 0 && (
+      {visible.length > 0 && !done && !stalled && (
         <div ref={sentinelRef} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
           {loading ? 'Loading more…' : null}
         </div>
       )}
-      {feedStalled && items.length > 0 && (
+      {visible.length > 0 && stalled && (
         <div className="loadmore">
           <button type="button" data-nav className="chipbtn" onClick={retry}>Could not load more — retry</button>
         </div>
       )}
-      {displayedItems !== null && !displayedItems.length && !loading && !failed && <div className="muted">Nothing here right now.</div>}
+      {visible.length === 0 && done && <div className="muted">Nothing here right now.</div>}
     </>
   );
+}
+
+export function Catalog({ type }: { type: string }): JSX.Element {
+  const tab = TABS.find((t) => t.type === type) ?? TABS[0];
+  const initCountry = lsGet('easyplay.country');
+  const initRows = peekCache<CatalogRow[]>(catalogRowsCachePath(type, initCountry), true) ?? [];
+  const [rows, setRows] = useState<CatalogRow[]>(initRows);
+  const [listing, setListing] = useState('popular');
+  const [lang, setLang] = useState('');
+  const [genre, setGenre] = useState('');
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const showTop = useScrollTop();
+  const closeFilters = useCallback(() => setFiltersOpen(false), []);
+  useBackClose(filtersOpen, closeFilters);
+
+  useEffect(() => {
+    let alive = true;
+    const cc = lsGet('easyplay.country');
+    const cachedRows = peekCache<CatalogRow[]>(catalogRowsCachePath(type, cc), true) ?? [];
+    setListing('popular');
+    setLang('');
+    setGenre('');
+    setFiltersOpen(false);
+    setRows(cachedRows);
+    void api.catalog.rows(type, cc)
+      .then((list) => { if (alive) setRows(list); })
+      .catch(() => { if (alive && !cachedRows.length) setRows([]); });
+    return () => { alive = false; };
+  }, [type]);
+
+  // Movies/TV ship language + genre rows from the server; Anime uses ANIME_GENRES (+ any server genre rows).
+  const langOptions = useMemo(
+    () => (type === 'anime' ? [] : rows.filter((r) => r.key.startsWith('lang:')).map((r) => ({ key: r.key, label: r.label, value: r.key.slice(5) }))),
+    [rows, type]
+  );
+  const genreOptions = useMemo(() => {
+    const serverGenres = rows.filter((r) => r.key.startsWith('genre:')).map((r) => r.label);
+    if (type !== 'anime') return serverGenres;
+    const out: string[] = [];
+    for (const g of ANIME_GENRES.concat(serverGenres)) if (out.indexOf(g) < 0) out.push(g);
+    return out;
+  }, [rows, type]);
+
+  const filterCount = (lang ? 1 : 0) + (genre ? 1 : 0);
+  const clearFilters = useCallback(() => { setLang(''); setGenre(''); }, []);
+
+  const feedExtra = useMemo(() => catalogFeedExtra(type, listing, lang, genre), [type, listing, lang, genre]);
+
+  // Warm the other core listings while the visible one renders.
+  useEffect(() => {
+    const tmr = window.setTimeout(() => {
+      for (const l of LISTINGS) {
+        if (l.key === listing) continue;
+        prefetchCatalogRow(type, type === 'anime' ? l.key : l.key === 'popular' ? '' : l.key);
+      }
+    }, 300);
+    return () => window.clearTimeout(tmr);
+  }, [type, listing]);
 
   return (
     <div className="screen">
       <h1>{tab.label}</h1>
-      {type === 'anime' && (
-        <>
-          <div className="chip-row" style={{ marginBottom: 10 }}>
-            <button type="button" data-nav className={animeGenre === '' ? 'chipbtn on' : 'chipbtn'} onClick={() => setAnimeGenre('')}>All genres</button>
-            {ANIME_GENRES.map((g) => (
-              <button key={g} type="button" data-nav className={animeGenre === g ? 'chipbtn on' : 'chipbtn'} onClick={() => setAnimeGenre(animeGenre === g ? '' : g)}>{g}</button>
-            ))}
-          </div>
-          {animeGenre && (
-            <div className="anime-genre-rails">
-              <Rail title={`${animeGenre} · New`} type="anime" extra={`animegenre=${encodeURIComponent(animeGenre)}&sort=new`} />
-              <Rail title={`${animeGenre} · Top rated`} type="anime" extra={`animegenre=${encodeURIComponent(animeGenre)}&sort=rated`} />
-              <Rail title={`${animeGenre} · Classics`} type="anime" extra={`animegenre=${encodeURIComponent(animeGenre)}&sort=classics`} />
-              <Rail title={`${animeGenre} · Popular`} type="anime" extra={`animegenre=${encodeURIComponent(animeGenre)}&sort=popular`} />
+      <div className="chip-row cat-pills">
+        {LISTINGS.map((l) => (
+          <button key={l.key} type="button" data-nav className={listing === l.key ? 'chipbtn on' : 'chipbtn'} onClick={() => setListing(l.key)}>
+            {l.label}
+          </button>
+        ))}
+        <button
+          type="button"
+          data-nav
+          className={filtersOpen || filterCount ? 'chipbtn on' : 'chipbtn'}
+          aria-expanded={filtersOpen}
+          onClick={() => setFiltersOpen((open) => !open)}
+        >
+          Filters{filterCount ? ` (${filterCount})` : ''}
+        </button>
+        {filterCount > 0 && <button type="button" data-nav className="chipbtn" onClick={clearFilters}>Clear</button>}
+      </div>
+
+      {filtersOpen && (
+        <div className="catalog-filters" role="group" aria-label="Filters">
+          {langOptions.length > 0 && (
+            <div className="catalog-filter-group">
+              <span className="catalog-filter-label">Language</span>
+              <div className="chip-row">
+                <button type="button" data-nav className={lang === '' ? 'chipbtn on' : 'chipbtn'} onClick={() => setLang('')}>Any</button>
+                {langOptions.map((o) => (
+                  <button
+                    key={o.key}
+                    type="button"
+                    data-nav
+                    className={lang === o.value ? 'chipbtn on' : 'chipbtn'}
+                    onClick={() => setLang(lang === o.value ? '' : o.value)}
+                  >
+                    {o.label}
+                  </button>
+                ))}
+              </div>
             </div>
           )}
-        </>
-      )}
-
-      {type === 'movie' && (
-        <div className="film-series-rails">
-          <SeriesRail platform="filmseries" title="Film series" />
-          <SeriesRail platform="filmseries" title="Dark & Twisted" genre="Dark & Twisted" limit={12} />
-          {showAdult && <SeriesRail platform="matureseries" title="18+ Film series" limit={12} />}
+          <div className="catalog-filter-group">
+            <span className="catalog-filter-label">Genre</span>
+            <div className="chip-row catalog-filter-genres">
+              <button type="button" data-nav className={genre === '' ? 'chipbtn on' : 'chipbtn'} onClick={() => setGenre('')}>Any</button>
+              {genreOptions.map((g) => (
+                <button key={g} type="button" data-nav className={genre === g ? 'chipbtn on' : 'chipbtn'} onClick={() => setGenre(genre === g ? '' : g)}>
+                  {g}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="toolbar catalog-filter-foot">
+            <span className="muted small">{filterCount ? `${filterCount} active` : 'No filters'}</span>
+            <span className="row-spacer" />
+            <button type="button" data-nav className="chipbtn" onClick={clearFilters}>Reset</button>
+            <button type="button" data-nav className="chipbtn on" onClick={closeFilters}>Done</button>
+          </div>
         </div>
       )}
 
-      <div className="chip-row cat-pills">
-        {rows.map((r) => (
-          <button
-            key={r.key}
-            data-nav
-            className={activeRow?.key === r.key ? 'chipbtn on' : 'chipbtn'}
-            onMouseEnter={() => prefetchCatalogRow(type, r.extra)}
-            onFocus={() => prefetchCatalogRow(type, r.extra)}
-            onTouchStart={() => prefetchCatalogRow(type, r.extra)}
-            onClick={() => setRow(r.key)}
-          >
-            {r.label}
-          </button>
-        ))}
-      </div>
-
-      {langRow ? (
-        <>
-          <div className="chip-row" style={{ marginBottom: 10 }}>
-            <button data-nav className={langGenre === '' ? 'chipbtn on' : 'chipbtn'} onClick={() => setLangGenre('')}>All genres</button>
-            {rows.filter((r) => r.key.startsWith('genre:')).map((r) => (
-              <button key={r.label} data-nav className={langGenre === r.label ? 'chipbtn on' : 'chipbtn'} onClick={() => setLangGenre(langGenre === r.label ? '' : r.label)}>
-                {r.label}
-              </button>
-            ))}
-          </div>
-          {(() => {
-            const base = langRow.extra + (langGenre ? `&genre=${encodeURIComponent(langGenre)}` : '');
-            const label = langGenre ? `${langRow.label} · ${langGenre}` : langRow.label;
-            return [
-              [`${label} · New`, `${base}&sort=new`],
-              [`${label} · Top rated`, `${base}&sort=rated`],
-              [`${label} · Classics`, `${base}&sort=classics`],
-              [label, base]
-            ].map(([title, extra]) => <Rail key={title} title={title} type={type} extra={extra} />);
-          })()}
-          <div className="row-title" style={{ marginTop: 18 }}>
-            <h2>All</h2><span className="muted">{langGenre || langRow.label}</span>
-          </div>
-          {gridView}
-        </>
-      ) : (
-        <>
-          <FilterSortBar filter={filterText} onFilter={setFilterText} sortBy={sortBy} onSort={setSortBy} />
-          {gridView}
-        </>
-      )}
-
+      <CatalogGrid key={`${type}|${feedExtra}`} type={type} extra={feedExtra} />
       <ScrollTopButton show={showTop} />
-
-      <div className="row-title" style={{ marginTop: 24 }}><h2>Watch on</h2></div>
-      {cleanSites.length > 0 ? (
-        <>
-          <SiteKindChips total={cleanSites.length} counts={siteKindCounts} active={siteKind} onChange={(k) => { setSiteKind(k); setSiteKindLimit(10); }} />
-          <div className="row">
-            {visibleSites.map((s) => (
-              <SiteCard key={s.url} s={s} slim onOpen={() => openSite(s.url, s.name, { manual: true, scanServers: true, desktop })} />
-            ))}
-            {siteKind !== 'best' && cleanSites.filter((s) => classifySiteKind(s) === siteKind).length > visibleSites.length && (
-              <button data-nav className="site-card slim all-card" onClick={() => setSiteKindLimit((n) => n + 10)}>
-                <span className="sn">More ({cleanSites.filter((s) => classifySiteKind(s) === siteKind).length - visibleSites.length}) ›</span>
-              </button>
-            )}
-            {siteKind === 'best' && showAllSites && <AllSitesCard slim count={cleanSites.length} onClick={() => navigate(`/sites?cat=${tab.row}`)} />}
-          </div>
-        </>
-      ) : (
-        <p className="muted small">
-          {IS_BYO_SOURCES
-            ? 'No sites added yet — connect to your easyPLAY server or add your own sources in Settings → Sources.'
-            : 'No site list imported yet — Settings → Sources → “Import shared catalog” adds the streaming sites.'}
-        </p>
-      )}
     </div>
   );
 }
+
+type SiteEntry = SiteItem;
+const SPORTS_SITE_BATCH = 30;
 
 export function Platform({ id }: { id: string }): JSX.Element {
   const [brands, setBrands] = useState<Brand[]>([]);
@@ -336,7 +297,8 @@ export function Platform({ id }: { id: string }): JSX.Element {
     const seen = new Set<string>();
     const out: CatalogTitle[] = [];
     const src: CatalogTitle[] = [...movies, ...series];
-    if (!src.length) {
+    // Curated brandInfo.titles stay visible when the optional feed pages fail (or never yielded anything).
+    if (!src.length || movieFeed.stalled || seriesFeed.stalled) {
       for (const b of brands) {
         for (const item of b.titles ?? []) src.push(item);
       }
@@ -349,19 +311,27 @@ export function Platform({ id }: { id: string }): JSX.Element {
       }
     }
     return out;
-  }, [movies, series, activeBrand, brands, group, id]);
+  }, [movies, series, activeBrand, brands, group, id, movieFeed.stalled, seriesFeed.stalled]);
 
   const canLoadMore = !activeBrand && (!movieFeed.done || !seriesFeed.done);
-  const stalled = !activeBrand && (movieFeed.stalled || seriesFeed.stalled);
+  const movieStalled = !activeBrand && movieFeed.stalled && !movieFeed.done;
+  const seriesStalled = !activeBrand && seriesFeed.stalled && !seriesFeed.done;
+  const stalled = movieStalled || seriesStalled;
+  // At least one healthy feed must keep paging; a stalled sibling never disables the other.
+  const autoLoad = !activeBrand && ((!movieFeed.done && !movieFeed.stalled) || (!seriesFeed.done && !seriesFeed.stalled));
   const loadingMore = movieFeed.loading || seriesFeed.loading;
-  const initialLoading = !isSeriesList && movies.length === 0 && series.length === 0 && loadingMore;
-  const failed = !isSeriesList && movies.length === 0 && series.length === 0 && stalled && !loadingMore;
+  const initialLoading = !isSeriesList && all.length === 0 && !stalled && (brandsLoading || !movieFeed.done || !seriesFeed.done);
+  const failed = !isSeriesList && !activeBrand && all.length === 0 && stalled && !loadingMore;
 
   const loadMore = useCallback((): void => {
-    if (activeBrand || loadingMore || !canLoadMore || stalled) return;
-    if (!movieFeed.done) movieFeed.loadMore();
-    if (!seriesFeed.done) seriesFeed.loadMore();
-  }, [activeBrand, loadingMore, canLoadMore, stalled, movieFeed.done, seriesFeed.done, movieFeed.loadMore, seriesFeed.loadMore]);
+    if (activeBrand || loadingMore) return;
+    if (!movieFeed.done && !movieFeed.stalled) movieFeed.loadMore();
+    if (!seriesFeed.done && !seriesFeed.stalled) seriesFeed.loadMore();
+  }, [
+    activeBrand, loadingMore,
+    movieFeed.done, movieFeed.stalled, movieFeed.loadMore,
+    seriesFeed.done, seriesFeed.stalled, seriesFeed.loadMore
+  ]);
 
   const retryStalled = (): void => {
     if (movieFeed.stalled && !movieFeed.done) movieFeed.retry();
@@ -370,10 +340,10 @@ export function Platform({ id }: { id: string }): JSX.Element {
 
   useInfiniteSentinel(
     sentinelRef,
-    canLoadMore && !loadingMore && !stalled,
+    autoLoad && !loadingMore,
     loadMore,
     gridPrefetchMargin(),
-    `${movies.length}|${series.length}|${brand}|${group}`
+    `${movies.length}|${series.length}|${brand}|${group}|${movieFeed.stalled}|${seriesFeed.stalled}`
   );
 
   if (isSeriesList) {
@@ -521,8 +491,8 @@ export function Sports(): JSX.Element {
     loadAll();
   }, [loadAll]);
 
-  useInfiniteSentinel(sportsSentinelRef, sportsLimit < sportsSites.length, () => setSportsLimit((n) => Math.min(sportsSites.length, n + SPORTS_SITE_BATCH)), '500px');
-  useInfiniteSentinel(liveSentinelRef, liveLimit < liveSites.length, () => setLiveLimit((n) => Math.min(liveSites.length, n + SPORTS_SITE_BATCH)), '500px');
+  useInfiniteSentinel(sportsSentinelRef, sportsLimit < sportsSites.length, () => setSportsLimit((n) => Math.min(sportsSites.length, n + SPORTS_SITE_BATCH)), '500px', sportsLimit);
+  useInfiniteSentinel(liveSentinelRef, liveLimit < liveSites.length, () => setLiveLimit((n) => Math.min(liveSites.length, n + SPORTS_SITE_BATCH)), '500px', liveLimit);
 
   const liveEvents = useMemo(() => events.filter((e) => e.live), [events]);
   const upcomingEvents = useMemo(() => events.filter((e) => !e.live).sort((a, b) => a.start - b.start), [events]);

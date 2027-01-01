@@ -7,3 +7,32 @@
 @import './styles/screens.css';
 @import './styles/mobile.css';
 @import './styles/tv.css';
+
+/* Catalog (Movies / TV Shows / Anime) shared filter panel */
+.catalog-filters {
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 14px 12px;
+  margin: 0 0 14px;
+  box-shadow: var(--shadow-card), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+.catalog-filter-group + .catalog-filter-group { border-top: 1px solid var(--border); padding-top: 2px; }
+.catalog-filter-label {
+  display: block;
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.catalog-filter-group .chip-row { margin: 8px 0 10px; }
+.catalog-filter-genres { max-height: 42vh; overflow-y: auto; align-content: flex-start; }
+.toolbar.catalog-filter-foot { margin: 2px 0 0; padding-top: 10px; border-top: 1px solid var(--border); }
+.toolbar.catalog-filter-foot .chipbtn { min-height: 38px; padding: 6px 16px; }
+.no-flex-gap .catalog-filter-foot > * + * { margin-left: 8px; }
+@media (max-width: 640px) {
+  .catalog-filters { padding: 8px 10px 10px; }
+  .catalog-filter-genres { max-height: 38vh; }
+}

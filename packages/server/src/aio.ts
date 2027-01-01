@@ -254,7 +254,9 @@ export class AioService {
     const genreExtra = Array.isArray(cat.extra) ? cat.extra.find((e) => e?.name === 'genre') : undefined;
     const opts = Array.isArray(genreExtra?.options) ? genreExtra!.options.map(String) : [];
     if (!want) return !genreExtra?.isRequired ? '' : opts.includes('None') ? 'None' : null;
-    const candidates = (LANGUAGE_ALIASES[want] ?? [want]).map((c) => c.toLowerCase());
+    let decoded = want;
+    try { decoded = decodeURIComponent(want); } catch { /* keep raw */ }
+    const candidates = (LANGUAGE_ALIASES[decoded] ?? [decoded]).map((c) => c.toLowerCase());
     for (const cand of candidates) {
       const exact = opts.find((o) => o.toLowerCase() === cand);
       if (exact) return exact;
@@ -350,6 +352,37 @@ export class AioService {
     const url = `${base}/catalog/${encodeURIComponent(rawType)}/${encodeURIComponent(rawId)}${extraPath}.json`;
     const text = await this.fetchText(url, true);
     return text ? parseAioList(text, rawType, country) : null;
+  }
+
+  /** One upstream AIO catalog page plus raw entry count (for filtered paging). */
+  async readUrlPage(url: string, type: string, country?: string): Promise<{ items: CatalogTitle[]; rawCount: number; rawSignature: string } | null> {
+    if (!url) return null;
+    const text = await this.fetchText(url, true);
+    if (!text) return null;
+    try {
+      const parsed = JSON.parse(text) as { metas?: unknown } | null;
+      if (!parsed || !Array.isArray(parsed.metas)) return null;
+      const arr = parsed.metas as Array<Record<string, unknown>>;
+      return {
+        items: parseAioList(text, type, country),
+        rawCount: arr.length,
+        rawSignature: arr.map((m) => String(m?.id ?? m?.imdb_id ?? '')).join('\u0001')
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async listSpecPage(spec: string, rawSkip: number, country?: string): Promise<{ items: CatalogTitle[]; rawCount: number; rawSignature: string } | null> {
+    const base = this.base();
+    if (!base) return null;
+    const [head] = spec.split('&skip=', 2);
+    const parts = head.split('/', 3);
+    if (parts.length < 2) return null;
+    const [rawType, rawId, rawRest] = parts;
+    const extraPath = rawRest ? `/${rawRest}${rawSkip > 0 ? `&skip=${rawSkip}` : ''}` : rawSkip > 0 ? `/skip=${rawSkip}` : '';
+    const url = `${base}/catalog/${encodeURIComponent(rawType)}/${encodeURIComponent(rawId)}${extraPath}.json`;
+    return this.readUrlPage(url, rawType, country);
   }
 
   async meta(type: 'movie' | 'series', id: string, country?: string): Promise<CatalogTitle | null> {

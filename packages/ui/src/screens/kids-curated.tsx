@@ -53,14 +53,46 @@ export function useKidsCuratedBrand(): { brand: Brand | null; loaded: boolean } 
   const [loaded, setLoaded] = useState<boolean>(() => Array.isArray(peekCache<Brand[]>('/api/catalog/brands/kidstab', true)));
   useEffect(() => {
     let alive = true;
-    void api.catalog.brands('kidstab')
-      .then((rows) => {
-        if (!alive) return;
-        setBrand(Array.isArray(rows) ? (rows[0] ?? null) : null);
-        setLoaded(true);
-      })
-      .catch(() => { if (alive) setLoaded(true); });
-    return () => { alive = false; };
+    let attempts = 0;
+    let timer = 0;
+    const load = (): void => {
+      void api.catalog.brands('kidstab')
+        .then((rows) => {
+          if (!alive) return;
+          const next = Array.isArray(rows) ? (rows[0] ?? null) : null;
+          if (next) {
+            setBrand(next);
+            setLoaded(true);
+            return;
+          }
+          // An empty array can be a transient mirror failure. Keep a cached
+          // brand and retry with bounded backoff instead of downgrading Kids.
+          if (attempts < 3) {
+            attempts += 1;
+            timer = window.setTimeout(load, 1200 * attempts);
+            return;
+          }
+          setLoaded(true);
+        })
+        .catch(() => {
+          if (!alive) return;
+          setLoaded(true);
+          // A transient offline/raw-feed failure must not lock Kids into the
+          // sparse generic catalog for the rest of the session.
+          if (attempts < 3) {
+            attempts += 1;
+            timer = window.setTimeout(load, 1200 * attempts);
+          }
+        });
+    };
+    const onOnline = (): void => { attempts = 0; load(); };
+    load();
+    window.addEventListener('online', onOnline);
+    return () => {
+      alive = false;
+      if (timer) window.clearTimeout(timer);
+      window.removeEventListener('online', onOnline);
+    };
   }, []);
   return { brand, loaded };
 }

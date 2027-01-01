@@ -5,7 +5,7 @@ import {
 } from '@easyplay/core';
 import type { AutoPlayProfile, HostSpeedTelemetry, TitleSourcePref } from '@easyplay/core';
 import { iosNativeBridge } from '../tv-native';
-import { rewriteCastLoopbackUrl } from '../ux-helpers';
+import { rewriteCastLoopbackUrl, streamEffectiveHeight, streamHdrTag } from '../ux-helpers';
 import {
   IS_TV_CLASSIC, K, SA_UNHANDLED, cleanAddonUrl, fetchExternalText, getSettings, lsDel,
   nativeAndroidBridge, proxyBase, readJson, uid, writeJson
@@ -66,11 +66,10 @@ type SortableRaceCand = {
 };
 
 function effectiveTierOf(item: SortableRaceCand, maxResCap: number, avoidDv: boolean): number {
-  let h = (item.qualityHeight ?? 0) > 0 ? (item.qualityHeight ?? 0) : 0;
+  let h = streamEffectiveHeight(item);
   if (maxResCap > 0 && h > maxResCap) h = maxResCap;
   let tier = qualityTierOf(h);
-  const hdr = item.meta && typeof item.meta.hdr === 'string' ? item.meta.hdr : '';
-  if (avoidDv && (hdr === 'DV' || /(?:^|[^a-z])(dv|dovi)(?:[^a-z]|$)/i.test(item.label ?? ''))) tier -= 2;
+  if (avoidDv && streamHdrTag(item) === 'DV') tier -= 2;
   return tier;
 }
 
@@ -80,20 +79,28 @@ function compareCandidatesByTier(
   profile: AutoPlayProfile | undefined,
   maxQ: number
 ): number {
-  const maxResCap = profile && profile.enabled !== false ? effectiveMaxQuality(profile.maxResolution, maxQ) : maxQ;
-  const avoidDv = Boolean(profile && profile.enabled !== false && profile.avoidDolbyVision);
+  const profileActive = Boolean(profile && profile.enabled !== false);
+  const maxResCap = profileActive && profile ? effectiveMaxQuality(profile.maxResolution, maxQ) : maxQ;
+  const avoidDv = Boolean(profileActive && profile && profile.avoidDolbyVision);
+  const overA = maxResCap > 0 && streamEffectiveHeight(a) > maxResCap ? 1 : 0;
+  const overB = maxResCap > 0 && streamEffectiveHeight(b) > maxResCap ? 1 : 0;
+  if (overA !== overB) return overA - overB;
   const tDiff = effectiveTierOf(b, maxResCap, avoidDv) - effectiveTierOf(a, maxResCap, avoidDv);
   if (tDiff) return tDiff;
-  if (profile && profile.enabled !== false) {
-    const sa = scoreStreamForProfile({ url: a.url, label: a.label || a.host || '', quality: a.qualityLabel, qualityHeight: a.qualityHeight, source: a.host, meta: a.meta }, profile);
-    const sb = scoreStreamForProfile({ url: b.url, label: b.label || b.host || '', quality: b.qualityLabel, qualityHeight: b.qualityHeight, source: b.host, meta: b.meta }, profile);
+  if (profileActive && profile) {
+    const scoreProfile = maxResCap > 0 && profile.maxResolution !== maxResCap
+      ? { ...profile, maxResolution: maxResCap as AutoPlayProfile['maxResolution'] }
+      : profile;
+    const sa = scoreStreamForProfile({ url: a.url, label: a.label || a.host || '', quality: a.qualityLabel, qualityHeight: streamEffectiveHeight(a), source: a.host, meta: a.meta }, scoreProfile);
+    const sb = scoreStreamForProfile({ url: b.url, label: b.label || b.host || '', quality: b.qualityLabel, qualityHeight: streamEffectiveHeight(b), source: b.host, meta: b.meta }, scoreProfile);
     if (sb !== sa) return sb - sa;
   }
   return (a.ttfbMs ?? 99999) - (b.ttfbMs ?? 99999);
 }
 
 function winnerHeightOf(res: Record<string, unknown>): number {
-  return Number((res.winner as { qualityHeight?: number } | undefined)?.qualityHeight ?? 0) || 0;
+  const winner = res.winner as SortableRaceCand | undefined;
+  return winner ? streamEffectiveHeight(winner) : 0;
 }
 
 const pendingCastScans = new Map<string, (devices: SaCastDevice[]) => void>();
@@ -621,16 +628,20 @@ async function queryStandaloneStreamAddons(
           const sz = it.meta?.sizeBytes;
           if (typeof sz === 'number' && Number.isFinite(sz) && sz > 0 && sz < minSampleBytes) continue;
           seen.add(it.url);
-          if (maxQuality > 0 && it.qualityHeight > maxQuality && !enumerate) continue;
+          const effH = it.qualityHeight > 0
+            ? it.qualityHeight
+            : streamEffectiveHeight({ qualityHeight: it.qualityHeight, qualityLabel: it.qualityLabel, label: it.label, url: it.url });
+          if (maxQuality > 0 && effH > maxQuality && !enumerate) continue;
           const cand: SaAddonCand = {
             url: it.url, type: it.type, headers: it.headers, subtitles: it.subtitles, host: it.addonHost,
-            siteUrl: it.url, pageUrl: it.url, qualityHeight: it.qualityHeight, qualityLabel: it.qualityLabel,
+            siteUrl: it.url, pageUrl: it.url, qualityHeight: effH,
+            qualityLabel: it.qualityLabel && it.qualityLabel !== 'Auto' ? it.qualityLabel : formatQualityLabel(effH),
             ttfbMs: Math.max(1, Date.now() - t0), via: 'addon',
             ...(it.label ? { label: it.label } : {}), ...(it.meta ? { meta: it.meta as Record<string, unknown> } : {})
           };
           out.push(cand);
           added = true;
-          if (it.qualityHeight >= 2160 || (maxQuality > 0 && it.qualityHeight >= maxQuality)) hitPeak = true;
+          if (effH >= 2160 || (maxQuality > 0 && effH >= maxQuality)) hitPeak = true;
         }
         if (added) {
           if (onProgressBatch) onProgressBatch(rankOut());
@@ -725,17 +736,23 @@ function prepareStandaloneRace(payload: Record<string, unknown>) {
     if (s.dead || height >= 2160 || (maxQuality > 0 && height >= maxQuality)) return false;
     const st = stats[cleanHost(s.host || s.url)];
     if (st && (st.challengedUntil > t0 || (st.probeOk === false && st.probeAt > 0 && t0 - st.probeAt < HOST_PROBE_NEG_TTL_MS))) return false;
-    if (height >= 1080) return s.has4k && (!maxQuality || maxQuality >= 2160);
-    if (s.maxHeight && s.maxHeight > 0) return s.maxHeight > height;
+    if (s.maxHeight && s.maxHeight > 0) {
+      const cappedPeak = maxQuality > 0 ? Math.min(s.maxHeight, maxQuality) : s.maxHeight;
+      return cappedPeak > height;
+    }
     const peak = Math.max(st?.avgHeight || 0, st?.maxSeenHeight || 0);
-    return s.has4k || !peak || peak > height || st.wins < 2;
+    const cappedPeakSeen = maxQuality > 0 && peak > maxQuality ? maxQuality : peak;
+    if (peak > 0 && cappedPeakSeen > height) return true;
+    if (s.has4k && (!maxQuality || maxQuality > height)) return true;
+    if (height >= 1080) return false;
+    return !peak || (st?.wins ?? 0) < 2;
   };
   const siteCouldBeatHeight = (height: number) => ordered.some((s) => couldBeat(s, height));
   const has4kSiteContender = siteCouldBeatHeight(1080);
   const cacheKey = String(payload.cacheKey ?? '');
   const hit = cacheKey && !payload.forceFresh && !payload.enumerate ? raceCache.get(cacheKey) : undefined;
   const cachedH = hit ? winnerHeightOf(hit.result) : 0;
-  const upgrade = hit && (cachedH < 1080 || !hit.had4kSites) && siteCouldBeatHeight(cachedH);
+  const upgrade = Boolean(hit) && siteCouldBeatHeight(cachedH);
   const cached = hit && t0 - hit.at < 300_000 && !upgrade && (!maxQuality || cachedH <= maxQuality) ? hit.result : null;
   return { cacheKey, cached, t0, maxQuality, raceProfile, stats, ordered, couldBeat, siteCouldBeatHeight, has4kSiteContender };
 }
@@ -763,7 +780,12 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
 
   const addonP = queryStandaloneStreamAddons({ ...payload, maxQuality }, t0, (batch) => {
     if (!enumerate) return;
-    currentProgress = { active: true, raceId, cacheKey, tried: batch.length, total: Math.max(ordered.length, batch.length), elapsedMs: Date.now() - t0, streams: batch.slice(0, maxResults) };
+    const top = batch[0];
+    currentProgress = {
+      active: true, raceId, cacheKey, tried: batch.length, total: Math.max(ordered.length, batch.length),
+      elapsedMs: Date.now() - t0, streams: batch.slice(0, maxResults),
+      ...(top ? { bestQuality: top.qualityLabel || formatQualityLabel(streamEffectiveHeight(top)), bestHost: top.host || '' } : {})
+    };
     if (typeof window !== 'undefined') {
       try { window.dispatchEvent(new CustomEvent('easyplay:race', { detail: currentProgress })); } catch { /* ignore */ }
     }
@@ -964,14 +986,12 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
             const seasonN = Number(payload.season ?? 0), episodeN = Number(payload.episode ?? 0);
             const mediaType: 'movie' | 'series' = payload.mediaType === 'series' || (seasonN > 0 && episodeN > 0) ? 'series' : 'movie';
             const minVodSec = computeMinVodSecStandalone(mediaType, Number(payload.expectedRuntimeMin ?? 0));
-            const rankUrl = (u: string, tp: string): number => {
-              const lu = u.toLowerCase();
-              return (/(?:2160|4k|uhd)/.test(lu) ? 40 : /1440/.test(lu) ? 30 : /(?:1080|fhd)/.test(lu) ? 20 : /720/.test(lu) ? 10 : 0) + (tp === 'hls' ? 3 : tp === 'dash' ? 2 : 0);
-            };
+            const rankUrl = (u: string, tp: string): number =>
+              inferHeightFromTextLoose(u) * 10 + (tp === 'hls' ? 3 : tp === 'dash' ? 2 : 0);
             const topStreams = [...streams]
               .filter((st) => !isTrailerOrPromoUrl(st.url, titleHint))
               .sort((a, b) => rankUrl(b.url, b.type) - rankUrl(a.url, a.type))
-              .slice(0, 2);
+              .slice(0, 6);
             if (!topStreams.length) {
               failedHosts.push({ host: s.host, ms: Math.max(1, Date.now() - sStart) });
               return;
@@ -1016,7 +1036,25 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
                 qualityHeight, qualityLabel, ttfbMs: Math.max(1, Date.now() - t0), via: 'http'
               };
             };
-            const probeResults = (await Promise.all(topStreams.map(probeOne))).filter((x): x is HttpCand => Boolean(x));
+            const peakH = maxQuality > 0 ? Math.min(maxQuality, 2160) : 2160;
+            const probeResults: HttpCand[] = [];
+            await new Promise<void>((resolve) => {
+              let pending = topStreams.length;
+              let settled = false;
+              const finish = (): void => { if (!settled) { settled = true; resolve(); } };
+              for (const st of topStreams) {
+                void probeOne(st).then((c) => {
+                  if (!c) return;
+                  if (!settled) probeResults.push(c);
+                  const candH = streamEffectiveHeight(c);
+                  if (candH >= peakH || (maxQuality > 0 && candH >= maxQuality)) finish();
+                }).catch(() => undefined).finally(() => {
+                  pending -= 1;
+                  if (pending <= 0) finish();
+                });
+              }
+              if (topStreams.length === 0) finish();
+            });
             if (!probeResults.length || resolvedEarly) {
               if (!probeResults.length) failedHosts.push({ host: s.host, ms: Math.max(1, Date.now() - sStart) });
               return;
@@ -1027,12 +1065,15 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
             const directPlay = !cand.qualityHeight && stats[cleanHost(s.host || s.url)]?.directPlay;
             bestSoFar = Math.max(bestSoFar, directPlay ? 1080 : cand.qualityHeight);
             recordRaceStat(s.host, true, cand.ttfbMs, cand.qualityHeight, 'http');
-            if (enumerate) {
-              const liveSorted = [...addonCands, ...foundList].sort((a, b) => compareCandidatesByTier(a, b, raceProfile, maxQuality));
-              currentProgress = { active: true, raceId, cacheKey, tried: direct.length, total: ordered.length, elapsedMs: Date.now() - t0, streams: liveSorted.slice(0, maxResults) };
-              if (typeof window !== 'undefined') {
-                try { window.dispatchEvent(new CustomEvent('easyplay:race', { detail: currentProgress })); } catch { /* ignore */ }
-              }
+            const liveSorted = [...addonCands, ...foundList].sort((a, b) => compareCandidatesByTier(a, b, raceProfile, maxQuality));
+            const liveTop = liveSorted[0];
+            currentProgress = {
+              active: true, raceId, cacheKey, tried: direct.length, total: ordered.length, elapsedMs: Date.now() - t0,
+              ...(liveTop ? { bestQuality: liveTop.qualityLabel || formatQualityLabel(streamEffectiveHeight(liveTop)), bestHost: liveTop.host || '' } : {}),
+              ...(enumerate ? { streams: liveSorted.slice(0, maxResults) } : {})
+            };
+            if (typeof window !== 'undefined') {
+              try { window.dispatchEvent(new CustomEvent('easyplay:race', { detail: currentProgress })); } catch { /* ignore */ }
             }
             if (enumerate && foundList.length >= Math.min(maxResults, 8)) done();
           })().catch(() => undefined).finally(() => {
@@ -1045,7 +1086,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
               if (bestSoFar >= 1080) {
                 if (graceState.kind !== '1080') scheduleGrace('1080', Math.min(2200, Math.max(800, 6000 - elapsed)));
               } else if (bestSoFar >= 720) {
-                if (graceState.kind !== '720') scheduleGrace('720', Math.min(1300, Math.max(400, 3800 - elapsed)));
+                if (graceState.kind !== '720') scheduleGrace('720', Math.min(1900, Math.max(600, 4200 - elapsed)));
               } else if (graceState.kind === 'none') {
                 scheduleGrace('low', hasHigherPotential(1080)
                   ? Math.min(2000, Math.max(1200, 5200 - elapsed))
@@ -1102,7 +1143,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
       waitAddonOrSite()
     ]);
     if (early.kind === 'addon') {
-      const topAddonH = early.list[0]?.qualityHeight ?? 0;
+      const topAddonH = early.list[0] ? streamEffectiveHeight(early.list[0]) : 0;
       if (siteCouldBeatHeight(topAddonH)) {
         const waitMs = Math.min(3600, Math.max(1200, 7200 - (Date.now() - t0)));
         if (waitMs > 0) {

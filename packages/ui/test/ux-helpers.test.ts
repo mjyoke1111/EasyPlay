@@ -23,6 +23,10 @@ import {
   parseTitleRoute,
   parseYoutubeTrailerId,
   redactAddonUrl,
+  sortStreamCandidatesBest,
+  streamEffectiveHeight,
+  streamHdrTag,
+  streamQualityBucket,
   youtubeEmbedUrl,
   rewriteCastLoopbackUrl
 } from '../src/ux-helpers';
@@ -268,6 +272,112 @@ test('filterAndSortStreams best mode ranks highest quality first, then fastest T
     quality: 'all', provider: 'all', sort: 'best', profile: { ...defaultAutoPlayProfile(), maxResolution: 1080 }
   });
   assert.equal(capped[0].url, 'https://a/1080-fast.m3u8', 'maxResolution=1080 prefers 1080p over 4K');
+});
+
+test('stream quality labels classify 4K/1440p/HDR/DV and HDR filter catches label-only tags', () => {
+  const make = (overrides: Partial<RaceStreamCandidate>): RaceStreamCandidate => ({
+    url: 'https://cdn.example/video.mp4', type: 'mp4', host: 'addon.example', siteUrl: '', label: 'stream',
+    pageUrl: '', via: 'addon', qualityHeight: 0, qualityLabel: 'Auto', bandwidth: 0,
+    ttfbMs: 300, elapsedMs: 300, score: 0, ...overrides
+  });
+  assert.equal(streamQualityBucket(make({ qualityLabel: '4K', label: 'Movie 2160p HDR10+ DV' })), '4k');
+  assert.equal(streamQualityBucket(make({ qualityLabel: '1440p', label: 'Movie 1440p' })), '1080');
+  assert.equal(streamQualityBucket(make({ qualityHeight: 720, qualityLabel: '720p', label: '720p HDR' })), '720');
+  assert.equal(streamHdrTag(make({ label: 'Movie 2024 4K Dolby Vision' })), 'DV');
+  assert.equal(streamHdrTag(make({ label: '1080p HDR10+' })), 'HDR10+');
+  assert.equal(streamHdrTag(make({ label: '1080p HDR' })), 'HDR');
+  assert.equal(streamHdrTag(make({ label: 'Movie 2024 HDRip 720p' })), '');
+  const streams = [
+    make({ url: 'https://x/sdr.m3u8', label: '1080p WEB-DL', qualityHeight: 1080, qualityLabel: '1080p' }),
+    make({ url: 'https://x/dv.m3u8', label: '4K Dolby Vision', qualityHeight: 2160, qualityLabel: '4K' })
+  ];
+  const hdr = filterAndSortStreams(streams, {
+    quality: 'hdr', provider: 'all', sort: 'best', profile: defaultAutoPlayProfile()
+  });
+  assert.deepEqual(hdr.map((x) => x.url), ['https://x/dv.m3u8']);
+});
+
+test('sortStreamCandidatesBest enforces 4K>1440>1080>720 tier order, label fallback, cached 4K, and profile caps', () => {
+  const make = (overrides: Partial<RaceStreamCandidate>): RaceStreamCandidate => ({
+    url: 'https://cdn.example/video.mp4', type: 'mp4', host: 'addon.example', siteUrl: '', label: 'stream',
+    pageUrl: '', via: 'addon', qualityHeight: 0, qualityLabel: 'Auto', bandwidth: 0,
+    ttfbMs: 300, elapsedMs: 300, score: 0, ...overrides
+  });
+  const profile = defaultAutoPlayProfile();
+  const labelOnly: RaceStreamCandidate[] = [
+    make({ url: 'https://x/480', qualityLabel: '480p', label: '480p', ttfbMs: 10 }),
+    make({ url: 'https://x/720', qualityLabel: '720p', label: '720p', ttfbMs: 20 }),
+    make({ url: 'https://x/1080', qualityLabel: '1080p', label: '1080p', ttfbMs: 30 }),
+    make({ url: 'https://x/1440', qualityLabel: '1440p', label: '1440p', ttfbMs: 40 }),
+    make({ url: 'https://x/4k', qualityLabel: '4K HDR', label: '4K DV', meta: { hdr: 'DV', cached: true }, ttfbMs: 50 })
+  ];
+  assert.deepEqual(
+    sortStreamCandidatesBest(labelOnly, profile).map((x) => x.url),
+    ['https://x/4k', 'https://x/1440', 'https://x/1080', 'https://x/720', 'https://x/480']
+  );
+  // Even with profile scoring disabled, tier order still comes from labels, never from speed.
+  const disabled = sortStreamCandidatesBest(
+    [
+      make({ url: 'https://x/fast-720', qualityLabel: '720p', label: '720p', ttfbMs: 5 }),
+      make({ url: 'https://x/slow-4k', qualityLabel: '4K', label: '2160p', ttfbMs: 2500 })
+    ],
+    { ...profile, enabled: false }
+  );
+  assert.equal(disabled[0].url, 'https://x/slow-4k');
+
+  // Cached 4K with only a label still beats a much faster 1080p.
+  const cached4k = sortStreamCandidatesBest(
+    [
+      make({ url: 'https://x/1080-fast', qualityHeight: 1080, qualityLabel: '1080p', ttfbMs: 10 }),
+      make({ url: 'https://x/4k-cached', qualityLabel: '4K', label: '4K HDR', meta: { cached: true }, ttfbMs: 900 })
+    ],
+    profile
+  );
+  assert.equal(cached4k[0].url, 'https://x/4k-cached');
+
+  // Profile maxResolution and user cap both prefer the in-cap 1080p over a fast cached 4K.
+  const cappedPool = [
+    make({ url: 'https://x/4k-fast', qualityHeight: 2160, qualityLabel: '4K', meta: { cached: true }, ttfbMs: 10 }),
+    make({ url: 'https://x/1080-slow', qualityHeight: 1080, qualityLabel: '1080p', ttfbMs: 900 })
+  ];
+  assert.equal(sortStreamCandidatesBest(cappedPool, { ...profile, maxResolution: 1080 })[0].url, 'https://x/1080-slow');
+  assert.equal(sortStreamCandidatesBest(cappedPool, profile, 1080)[0].url, 'https://x/1080-slow');
+  assert.equal(sortStreamCandidatesBest(cappedPool, profile)[0].url, 'https://x/4k-fast');
+});
+
+test('streamEffectiveHeight priority avoids URL false positives and streamHdrTag prefers DV labels over meta HDR', () => {
+  const base = { type: 'hls', host: 'x', siteUrl: '', pageUrl: '', via: 'addon', bandwidth: 0, ttfbMs: 100, elapsedMs: 100, score: 0 } as const;
+  assert.equal(streamEffectiveHeight({ qualityHeight: 0, qualityLabel: '1080p', label: '1080p WEB-DL', url: 'https://cdn.example/2160p/4k/master.m3u8' }), 1080);
+  assert.equal(streamEffectiveHeight({ qualityHeight: 0, qualityLabel: 'Auto', label: 'Movie 720p', url: 'https://cdn.example/4k/master.m3u8' }), 720);
+  assert.equal(streamEffectiveHeight({ qualityHeight: 0, qualityLabel: 'Auto', label: 'Movie', url: 'https://cdn.example/2160p/master.m3u8' }), 2160);
+  assert.equal(streamQualityBucket({ ...base, qualityHeight: 0, qualityLabel: '1080p', label: '1080p WEB-DL', url: 'https://cdn.example/4k/master.m3u8' } as RaceStreamCandidate), '1080');
+  assert.equal(streamHdrTag({ meta: { hdr: 'HDR' }, label: '4K Dolby Vision' }), 'DV');
+  assert.equal(streamHdrTag({ meta: { hdr: 'HDR' }, label: '4K DV' }), 'DV');
+  assert.equal(streamHdrTag({ meta: { hdr: 'DV' }, label: '4K HDR' }), 'DV');
+});
+
+test('quality cap filters over-cap streams behind all in-cap candidates, including profile-disabled cap', () => {
+  const make = (overrides: Partial<RaceStreamCandidate>): RaceStreamCandidate => ({
+    url: 'https://cdn.example/video.mp4', type: 'mp4', host: 'addon.example', siteUrl: '', label: 'stream',
+    pageUrl: '', via: 'addon', qualityHeight: 0, qualityLabel: 'Auto', bandwidth: 0,
+    ttfbMs: 300, elapsedMs: 300, score: 0, ...overrides
+  });
+  const profile = defaultAutoPlayProfile();
+  const pool = [
+    make({ url: 'https://x/4k-fast', qualityHeight: 2160, qualityLabel: '4K', ttfbMs: 5 }),
+    make({ url: 'https://x/720-slow', qualityHeight: 720, qualityLabel: '720p', ttfbMs: 900 }),
+    make({ url: 'https://x/480-slower', qualityHeight: 480, qualityLabel: '480p', ttfbMs: 1500 })
+  ];
+  const capped = sortStreamCandidatesBest(pool, { ...profile, maxResolution: 1080 });
+  assert.deepEqual(capped.slice(0, 3).map((x) => x.url), ['https://x/720-slow', 'https://x/480-slower', 'https://x/4k-fast']);
+  const cappedDisabled = sortStreamCandidatesBest(pool, { ...profile, enabled: false }, 1080);
+  assert.deepEqual(cappedDisabled.slice(0, 3).map((x) => x.url), ['https://x/720-slow', 'https://x/480-slower', 'https://x/4k-fast']);
+  // Fallback still works when no candidate is in-cap.
+  const fallback = sortStreamCandidatesBest(
+    [make({ url: 'https://x/4k', qualityHeight: 2160, qualityLabel: '4K', ttfbMs: 900 }), make({ url: 'https://x/480', qualityHeight: 480, qualityLabel: '480p', ttfbMs: 10 })],
+    { ...profile, maxResolution: 480 }
+  );
+  assert.equal(fallback[0].url, 'https://x/480');
 });
 
 test('redactAddonUrl hides embedded debrid API keys and token path segments while keeping readable host', () => {

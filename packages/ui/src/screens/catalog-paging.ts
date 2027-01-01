@@ -12,9 +12,9 @@ export interface CatalogPage<T> {
   /** The source reported its end (empty page, or it ignored the cursor). */
   done: boolean;
   /**
-   * We stopped before `want` was reached because the per-pass empty-page budget
-   * ran out while the source still returned data. More may exist: show a manual
-   * "Load more" instead of auto-retrying forever.
+   * Per-pass yield point: the bounded page/empty-page budget ran out while the
+   * source still returned data and the raw cursor advanced. Callers auto-continue
+   * from the returned cursor; this is not an error or an end.
    */
   stoppedEarly: boolean;
 }
@@ -33,6 +33,9 @@ export interface CatalogPageOptions<T> {
   isCancelled?: () => boolean;
 }
 
+// Finite per-pass budgets keep one pass from monopolizing a TV/WebView; a
+// sparse pass yields with `stoppedEarly` and the caller auto-continues from the
+// returned raw cursor. The repeat-page check remains the true non-progress guard.
 export const CATALOG_MAX_EMPTY_PAGES = 8;
 export const CATALOG_MAX_PAGES_PER_PASS = 12;
 
@@ -53,7 +56,7 @@ export async function loadCatalogPage<T>(opts: CatalogPageOptions<T>): Promise<C
   let emptyPages = 0;
   let done = false;
   let stoppedEarly = false;
-  let lastSignature = '';
+  const seenSignatures = new Set<string>();
 
   while (!done) {
     if (opts.isCancelled?.()) return { items: [], cursor: opts.cursor, loadedPages: pages, done: false, stoppedEarly: false };
@@ -67,10 +70,11 @@ export async function loadCatalogPage<T>(opts: CatalogPageOptions<T>): Promise<C
       break;
     }
     // A source that ignores the skip cursor returns the same page again. Stop
-    // on the first exact repeat instead of re-fetching it for the whole budget.
+    // on any exact repeat (consecutive or alternating), not just the previous
+    // page, instead of re-fetching a loop for the whole budget.
     const signature = raw.map((it) => opts.keyOf(it)).join('\u0001');
-    const repeated = signature.length > 0 && signature === lastSignature;
-    lastSignature = signature;
+    const repeated = signature.length > 0 && seenSignatures.has(signature);
+    if (signature.length > 0) seenSignatures.add(signature);
     cursor = before + raw.length;
     let fresh = 0;
     for (const item of raw) {

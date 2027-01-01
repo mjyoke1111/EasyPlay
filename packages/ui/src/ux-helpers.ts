@@ -213,11 +213,31 @@ export function buildReRacePayload(
   };
 }
 
+export function streamEffectiveHeight(c: { qualityHeight?: number; qualityLabel?: string; label?: string; url?: string }): number {
+  const h = Number(c.qualityHeight) || 0;
+  if (h > 0) return h;
+  const fromQuality = inferHeightFromTextLoose(c.qualityLabel ?? '');
+  if (fromQuality > 0) return fromQuality;
+  const fromLabel = inferHeightFromTextLoose(c.label ?? '');
+  if (fromLabel > 0) return fromLabel;
+  return inferHeightFromTextLoose(c.url ?? '');
+}
+
+export function streamHdrTag(c: { label?: string; qualityLabel?: string; meta?: { hdr?: string } }): string {
+  const metaHdr = c.meta && typeof c.meta.hdr === 'string' ? c.meta.hdr : '';
+  const text = `${c.label ?? ''} ${c.qualityLabel ?? ''}`;
+  if (metaHdr.toUpperCase() === 'DV' || /dolby[\s_-]*vision|(?:^|[^a-z])(?:dv|dovi)(?:[^a-z]|$)/i.test(text)) return 'DV';
+  if (metaHdr) return metaHdr;
+  if (/hdr10\+/i.test(text)) return 'HDR10+';
+  if (/(?:^|[^a-z])hdr(?:10)?(?:[^a-z]|$)/i.test(text)) return 'HDR';
+  return '';
+}
+
 export function streamQualityBucket(c: RaceStreamCandidate): '4k' | '1080' | '720' | 'sd' {
-  const lbl = c.qualityLabel || '';
-  if (c.qualityHeight >= 2000 || /2160|4k|uhd/i.test(lbl)) return '4k';
-  if (c.qualityHeight >= 1000 || /1080|fhd/i.test(lbl)) return '1080';
-  if (c.qualityHeight >= 700 || /720|\bhd\b/i.test(lbl)) return '720';
+  const h = streamEffectiveHeight(c);
+  if (h >= 2100) return '4k';
+  if (h >= 1000) return '1080';
+  if (h >= 700) return '720';
   return 'sd';
 }
 
@@ -310,28 +330,34 @@ export function sortStreamCandidatesBest(
   // Highest quality first (capped by maxQuality / profile.maxResolution; DV demoted when avoidDolbyVision
   // is on), then profile preferences (HDR/cached/debrid/audio), then fastest TTFB, then race score.
   const list = [...streams];
-  const maxRes = effectiveMaxQuality(profile.maxResolution, maxQualityOverride);
-  const avoidDv = Boolean(profile.avoidDolbyVision);
+  const profileActive = profile.enabled !== false;
+  const maxRes = effectiveMaxQuality(profileActive ? profile.maxResolution : 0, maxQualityOverride);
+  const scoreProfile = profileActive && maxRes > 0 && profile.maxResolution !== maxRes
+    ? { ...profile, maxResolution: maxRes as AutoPlayProfile['maxResolution'] }
+    : profile;
+  const avoidDv = Boolean(profileActive && profile.avoidDolbyVision);
   const scored = list.map((item, idx) => {
-    const qualityHeight = maxRes > 0 ? Math.min(item.qualityHeight, maxRes) : item.qualityHeight;
+    const rawHeight = streamEffectiveHeight(item);
+    const qualityHeight = maxRes > 0 ? Math.min(rawHeight, maxRes) : rawHeight;
     let tier = qualityTierOf(qualityHeight);
-    if (avoidDv && (item.meta?.hdr === 'DV' || /(?:^|[^a-z])(dv|dovi)(?:[^a-z]|$)/i.test(item.label ?? ''))) tier -= 2;
-    const pScore = profile.enabled !== false
+    if (avoidDv && streamHdrTag(item) === 'DV') tier -= 2;
+    const pScore = profileActive
       ? scoreStreamForProfile(
           {
             url: item.url,
             label: item.label || item.host,
             quality: item.qualityLabel,
-            qualityHeight,
+            qualityHeight: rawHeight,
             source: item.host,
             meta: item.meta
           },
-          profile
+          scoreProfile
         )
       : 0;
-    return { item, tier, pScore, idx };
+    return { item, tier, pScore, idx, overCap: maxRes > 0 && rawHeight > maxRes ? 1 : 0 };
   });
   scored.sort((a, b) =>
+    (a.overCap - b.overCap) ||
     (b.tier - a.tier) ||
     (b.pScore - a.pScore) ||
     ((a.item.ttfbMs || 99999) - (b.item.ttfbMs || 99999)) ||
@@ -348,6 +374,7 @@ export function filterAndSortStreams(
     provider: string;
     sort: PickerSortMode;
     profile: AutoPlayProfile;
+    maxQuality?: number;
   }
 ): RaceStreamCandidate[] {
   const byProvider = opts.provider && opts.provider !== 'all'
@@ -356,14 +383,14 @@ export function filterAndSortStreams(
   const base = opts.quality === 'all'
     ? byProvider
     : opts.quality === 'hdr'
-      ? byProvider.filter((s) => Boolean(s.meta?.hdr))
+      ? byProvider.filter((s) => Boolean(streamHdrTag(s)))
       : opts.quality === 'cached'
         ? byProvider.filter((s) => Boolean(s.meta?.cached))
         : byProvider.filter((s) => streamQualityBucket(s) === opts.quality);
   const list = [...base];
-  if (opts.sort === 'best') return sortStreamCandidatesBest(list, opts.profile);
+  if (opts.sort === 'best') return sortStreamCandidatesBest(list, opts.profile, opts.maxQuality ?? 0);
   if (opts.sort === 'fast') list.sort((a, b) => (a.ttfbMs || 99999) - (b.ttfbMs || 99999));
-  else if (opts.sort === 'sizeDesc') list.sort((a, b) => (b.meta?.sizeBytes ?? 0) - (a.meta?.sizeBytes ?? 0) || (b.qualityHeight - a.qualityHeight));
+  else if (opts.sort === 'sizeDesc') list.sort((a, b) => (b.meta?.sizeBytes ?? 0) - (a.meta?.sizeBytes ?? 0) || (streamEffectiveHeight(b) - streamEffectiveHeight(a)));
   else if (opts.sort === 'sizeAsc') list.sort((a, b) => (a.meta?.sizeBytes ?? Infinity) - (b.meta?.sizeBytes ?? Infinity) || (a.ttfbMs - b.ttfbMs));
   return list;
 }

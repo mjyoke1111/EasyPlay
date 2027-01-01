@@ -5,7 +5,7 @@ import { BrandLogo, brandHubStyle } from '../brand-logos';
 import { ScrollRow } from '../components/ScrollRow';
 import { IconKids } from '../icons';
 import { navigate, openPlayer } from '../store';
-import { channelToPlayerReq, gridPrefetchMargin, useInfiniteSentinel } from './shared';
+import { IS_BYO_SOURCES, channelToPlayerReq, gridPrefetchMargin, useInfiniteSentinel } from './shared';
 import { useCatalogFeed } from './catalog-feed';
 import { collectKidsChannels, isKidsChannel } from './kids-channels';
 export { isKidsChannel } from './kids-channels';
@@ -23,14 +23,32 @@ function channelSubtitle(ch: IptvChannel): string {
 }
 
 /** Inline family-safe movie grid with raw-cursor pagination (no fixed cap). */
-function KidsMovieGrid({ curated }: { curated: boolean }): JSX.Element {
+function KidsMovieGrid(): JSX.Element {
+  // Prefer the dense curated brand feed. If its very first page is missing,
+  // restart on the equally dense Family genre source instead of reusing a
+  // brand cursor against a different list. Never switch sources mid-stream.
+  const [source, setSource] = useState<'brand' | 'family'>(() => (IS_BYO_SOURCES ? 'family' : 'brand'));
   const feed = useCatalogFeed<CatalogTitle>({
-    scope: curated ? 'kids|curated-movies' : 'kids|all-movies',
+    scope: `kids|movies|${source}`,
     autoStart: true,
     want: 48,
     keyOf: (x) => `${x.type}:${x.id}`,
-    accept: (t) => t.type === 'movie' && (curated || isKidSafeTitle(t)),
-    fetchPage: (from) => api.catalog.list('movie', curated ? 'brand=kidstitles/movie' : '', from, { compact: true })
+    accept: (t) => t.type === 'movie' && (source === 'brand' || isKidSafeTitle(t)),
+    fetchPage: async (from) => {
+      if (source === 'brand') {
+        try {
+          const rows = await api.catalog.list('movie', 'brand=kidstitles/movie', from, { compact: true });
+          if (rows.length > 0 || from > 0) return rows;
+        } catch (err) {
+          // A transient fetch error must retry the same source/cursor. Only a
+          // successful empty first page confirms the brand feed is absent.
+          throw err;
+        }
+        setSource('family');
+        return [];
+      }
+      return api.catalog.list('movie', 'genre=Family', from, { compact: true });
+    }
   });
   const { items, loading, done, stalled, loadMore, retry } = feed;
   const endRef = useRef<HTMLDivElement | null>(null);
@@ -273,7 +291,7 @@ export function Kids(): JSX.Element {
       )}
 
       <section className="kids-section kids-all-movies">
-        <KidsMovieGrid curated={Boolean(curatedBrand)} />
+        <KidsMovieGrid />
       </section>
     </div>
   );

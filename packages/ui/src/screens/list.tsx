@@ -125,73 +125,94 @@ export function ListGrid(): JSX.Element {
     const reqScope = scopeKey;
     setLoading(true);
     setStalled(false);
-    void loadCatalogPage<CatalogTitle>({
-      cursor: from,
-      existing: curItems,
-      keyOf: (x) => `${x.type}:${x.id}`,
-      accept: kidsOnly ? (x) => isKidSafeTitle(x) : undefined,
-      want: 50,
-      fetchPage: (skip) => api.catalog.list(type, extra, skip),
-      isCancelled: () => gen !== genRef.current
-    })
-      .then((res): Promise<void> | void => {
-        if (gen !== genRef.current) return;
-        if (res.loadedPages === 0 || (res.cursor === from && !res.items.length && from === 0)) {
-          if (
-            from === 0 &&
-            isPerson &&
-            !manualTypeSwitchRef.current &&
-            autoSwitchedForExtraRef.current !== extra &&
-            (type === 'movie' || type === 'series')
-          ) {
-            autoSwitchedForExtraRef.current = extra;
-            const altType: 'movie' | 'series' = type === 'movie' ? 'series' : 'movie';
-            return api.catalog.list(altType, extra, 0)
-              .then((altMore) => {
-                if (gen !== genRef.current) return;
-                if (altMore.length > 0) {
-                  const nextHash = `#/list?type=${altType}&extra=${encodeURIComponent(extra)}&label=${encodeURIComponent(label)}`;
-                  if (typeof window.location.replace === 'function') window.location.replace(nextHash);
-                  else navigate(nextHash.slice(1));
-                  return;
-                }
-                setLoadedScope(reqScope);
-                setItems([]);
-                setDone(true);
-              })
-              .catch(() => {
+    void (async () => {
+      let cursorAt = from;
+      let known = curItems;
+      try {
+        while (gen === genRef.current) {
+          const prevCursor = cursorAt;
+          const res = await loadCatalogPage<CatalogTitle>({
+            cursor: cursorAt,
+            existing: known,
+            keyOf: (x) => `${x.type}:${x.id}`,
+            accept: kidsOnly ? (x) => isKidSafeTitle(x) : undefined,
+            want: 50,
+            fetchPage: (skip) => api.catalog.list(type, extra, skip),
+            isCancelled: () => gen !== genRef.current
+          });
+          if (gen !== genRef.current) return;
+          if (res.loadedPages === 0 || (res.cursor === cursorAt && !res.items.length && cursorAt === 0)) {
+            if (
+              cursorAt === 0 &&
+              isPerson &&
+              !manualTypeSwitchRef.current &&
+              autoSwitchedForExtraRef.current !== extra &&
+              (type === 'movie' || type === 'series')
+            ) {
+              autoSwitchedForExtraRef.current = extra;
+              const altType: 'movie' | 'series' = type === 'movie' ? 'series' : 'movie';
+              let altMore: CatalogTitle[];
+              try {
+                altMore = await api.catalog.list(altType, extra, 0);
+              } catch {
                 if (gen !== genRef.current) return;
                 setLoadedScope(reqScope);
                 setItems([]);
                 setDone(true);
-              });
+                return;
+              }
+              if (gen !== genRef.current) return;
+              if (altMore.length > 0) {
+                const nextHash = `#/list?type=${altType}&extra=${encodeURIComponent(extra)}&label=${encodeURIComponent(label)}`;
+                if (typeof window.location.replace === 'function') window.location.replace(nextHash);
+                else navigate(nextHash.slice(1));
+                return;
+              }
+              setLoadedScope(reqScope);
+              setItems([]);
+              setDone(true);
+              return;
+            }
+            setLoadedScope(reqScope);
+            if (cursorAt === 0) setItems([]);
+            setDone(true);
+            return;
           }
           setLoadedScope(reqScope);
-          if (from === 0) setItems([]);
-          setDone(true);
+          if (res.items.length) {
+            setItems((prev) => mergeCatalogItems(prev, res.items, (x) => `${x.type}:${x.id}`));
+            known = mergeCatalogItems(known, res.items, (x) => `${x.type}:${x.id}`);
+          }
+          cursorAt = res.cursor;
+          setSkip(cursorAt);
+          if (res.done) { setDone(true); return; }
+          // Per-pass budget yield with progress: keep scanning from the
+          // advanced cursor. Only a no-progress pass stalls for retry.
+          if (res.stoppedEarly) {
+            if (res.cursor > prevCursor || res.items.length > 0) continue;
+            setStalled(true);
+            return;
+          }
+          // Sparse/filtered pass advanced the raw cursor: keep scanning
+          // automatically instead of relying on a zero-item sentinel re-fire.
+          if (res.items.length === 0) {
+            if (res.cursor > prevCursor) continue;
+            setStalled(true);
+          }
           return;
         }
-        setLoadedScope(reqScope);
-        if (res.items.length) {
-          setItems((prev) => mergeCatalogItems(prev, res.items, (x) => `${x.type}:${x.id}`));
-          setSkip(res.cursor);
-        } else {
-          setSkip(res.cursor);
-          if (res.done) setDone(true);
-        }
-        if (res.done) setDone(true);
-        else if (res.stoppedEarly) setStalled(true);
-      })
-      .catch((err) => {
+      } catch (err) {
         if (gen !== genRef.current) return;
         toast((err as Error).message, 'error');
         // Mark the scope loaded so the first-fetch skeleton ends, then let the
-        // explicit retry button drive the next attempt (starting at 0).
+        // explicit retry button drive the next attempt (starting at skip).
         setLoadedScope(reqScope);
         // No auto retry loop: show an explicit retry button instead.
         setStalled(true);
-      })
-      .finally(() => { if (gen === genRef.current) setLoading(false); });
+      } finally {
+        if (gen === genRef.current) setLoading(false);
+      }
+    })();
   }, [type, extra, scopeKey, kidsOnly, isPerson, label]);
 
   useEffect(() => {
@@ -232,9 +253,9 @@ export function ListGrid(): JSX.Element {
   }, [fetchPage, scopeKey, type, extra]);
 
   const loadMore = useCallback((): void => {
-    if (loading || done || isPendingScope || scopedItems.length === 0) return;
+    if (loading || done || stalled || isPendingScope) return;
     fetchPage(skip, scopedItems);
-  }, [loading, done, isPendingScope, scopedItems, skip, fetchPage]);
+  }, [loading, done, stalled, isPendingScope, scopedItems, skip, fetchPage]);
 
   const retryLoad = useCallback((): void => {
     if (loading) return;
@@ -270,7 +291,7 @@ export function ListGrid(): JSX.Element {
     };
   }, [hasItems, type, extra]);
 
-  useInfiniteSentinel(sentinel, !done && !loading && !stalled && !isPendingScope && scopedItems.length > 0, loadMore, gridPrefetchMargin(), `${scopedItems.length}:${skip}:${done}`);
+  useInfiniteSentinel(sentinel, !done && !loading && !stalled && !isPendingScope, loadMore, gridPrefetchMargin(), `${scopedItems.length}:${skip}:${done}`);
 
   const switchPersonType = (nextType: 'movie' | 'series'): void => {
     if (type === nextType) return;

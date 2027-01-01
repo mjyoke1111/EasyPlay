@@ -256,6 +256,35 @@ async function catalogKitsu(catalog: string, extra: string, fromYear = 0, maxYea
   return saAnimePaged(catalog, skip, fromYear, maxYear);
 }
 
+/** Fixed raw Kitsu windows for the curated Classics set (mirrors server CatalogService.animeClassics). */
+async function kitsuClassics(catalog: string, skips: number[]): Promise<{ items: CatalogTitle[]; ok: boolean }> {
+  const texts = await Promise.all(skips.map((skip) => fetchExternalText(
+    `${KITSU}/catalog/anime/${catalog}${skip ? (catalog.includes('/') ? '&skip=' : '/skip=') + skip : ''}.json`,
+    { ttlMs: 1800_000 }
+  )));
+  let ok = false;
+  const seen = new Set<string>();
+  const items: CatalogTitle[] = [];
+  for (const text of texts) {
+    if (text === null) continue;
+    try {
+      const metas = (JSON.parse(text) as { metas?: unknown[] }).metas ?? [];
+      ok = true;
+      for (const o of metas as Array<Record<string, unknown>>) {
+        const imdb = String(o.imdb_id ?? '');
+        if (!imdb.startsWith('tt') || seen.has(imdb)) continue;
+        const year = Number(/(\d{4})/.exec(String(o.releaseInfo ?? ''))?.[1] ?? 0);
+        if (!(year > 0 && year <= 2005)) continue;
+        const t = parseCinemetaMeta(o, String(o.type) === 'movie' ? 'movie' : 'series');
+        t.id = imdb; t.anime = true;
+        seen.add(imdb);
+        items.push(t);
+      }
+    } catch { /* bad page */ }
+  }
+  return { items, ok };
+}
+
 const PERSON_SERIES_QIDS = new Set(['Q5398426', 'Q581714', 'Q15416', 'Q1107', 'Q21191270', 'Q63952888', 'Q1259759']);
 const PERSON_STRICT_SERIES_QIDS = new Set(['Q5398426', 'Q581714', 'Q15416', 'Q63952888', 'Q1259759']);
 const PERSON_FILM_QIDS = new Set(['Q11424', 'Q24869', 'Q202866', 'Q24862', 'Q506240']);
@@ -861,20 +890,22 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
       const key = 'animeClassics';
       const now = Date.now();
       const cache = saAnimeClassicsCache;
-      let entry = cache.get(key);
-      if (!entry || now - entry.at > 600_000) {
-        const [rated, pop] = await Promise.all([catalogKitsu('kitsu-anime-rating', ''), catalogKitsu('kitsu-anime-popular', '')]);
-        const seen = new Map<string, CatalogTitle>();
-        for (const t of [...rated, ...pop]) {
-          const y = Number(/(\d{4})/.exec(t.year || t.released || '')?.[1] ?? 0);
-          if (t.id && y > 0 && y <= 2005 && !seen.has(t.id)) seen.set(t.id, t);
-        }
-        entry = { at: now, items: [...seen.values()].sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0)) };
-        cache.set(key, entry);
-      }
-      return entry.items.slice(skip, skip + 50);
+      const entry = cache.get(key);
+      if (entry && now - entry.at <= 600_000) return entry.items.slice(skip, skip + 50);
+      const [rated, trending, popular] = await Promise.all([
+        kitsuClassics('kitsu-anime-rating', [0, 20, 40, 60]),
+        kitsuClassics('kitsu-anime-trending', [0, 50, 100]),
+        kitsuClassics('kitsu-anime-popular', [0, 20, 40])
+      ]);
+      if (!rated.ok && !trending.ok && !popular.ok) throw new Error('Anime catalog temporarily unavailable');
+      const seen = new Map<string, CatalogTitle>();
+      for (const r of [rated, trending, popular]) for (const t of r.items) if (t.id && !seen.has(t.id)) seen.set(t.id, t);
+      const items = [...seen.values()].sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
+      if (!items.length) return [];
+      cache.set(key, { at: now, items });
+      return items.slice(skip, skip + 50);
     }
-    return catalogKitsu(extra === 'popular' || extra.startsWith('popular&') || !extra ? 'kitsu-anime-popular' : 'kitsu-anime-trending', extra);
+    return catalogKitsu(extra === 'popular' || extra.startsWith('popular&') ? 'kitsu-anime-popular' : 'kitsu-anime-trending', extra);
   }
   const skip = Number(/(?:^|&)skip=(\d+)/.exec(extra)?.[1] ?? 0);
   const rest = extra.replace(/&?skip=\d+/g, '').replace(/^&/, '');
@@ -889,17 +920,23 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
     const pageNum = Math.floor(skip / 100) + 1;
     const within = skip % 100;
     const text = await firstMirrorText(BRAND_BASE_MIRRORS.map((base) => `${base}${brandPath}-${pageNum}.json`), { ttlMs: 1800_000 });
-    if (!text) return [];
+    if (!text) {
+      // A missing later window is the finite end of the brand feed; a failed
+      // first window is an upstream error the caller can retry.
+      if (skip > 0) return [];
+      throw new Error('Brand catalog temporarily unavailable');
+    }
+    let arr: unknown[];
     try {
       const parsed = JSON.parse(text) as unknown[] | { titles?: unknown[] };
-      const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed.titles) ? parsed.titles : [];
-      return arr
-        .map((x) => parseBrandTitle(x as Record<string, unknown>))
-        .filter((t): t is CatalogTitle => t !== null)
-        .slice(within, within + 100);
+      arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed.titles) ? parsed.titles : [];
     } catch {
-      return [];
+      throw new Error('Brand catalog temporarily unavailable');
     }
+    return arr
+      .map((x) => parseBrandTitle(x as Record<string, unknown>))
+      .filter((t): t is CatalogTitle => t !== null)
+      .slice(within, within + 100);
   }
   if (rest.startsWith('aio=')) {
     if (!aioBase) return [];
@@ -928,6 +965,7 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
             `${CINEMETA}/catalog/${type}/year/genre=1995.json`
           ];
       const texts = await Promise.all(urls.map((u) => fetchExternalText(u, { ttlMs: 1800_000 })));
+      if (texts.every((t) => t === null)) throw new Error('Catalog temporarily unavailable');
       const merged = new Map<string, CatalogTitle>();
       for (const txt of texts) {
         for (const item of parseCinemetaList(txt, type)) {
@@ -949,13 +987,15 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
   }
   if (rest.startsWith('lang:')) {
     const [lang, ...flags] = rest.slice(5).split('&');
-    const genreFlag = flags.find((f) => f.startsWith('genre='))?.slice(6) ?? '';
+    const rawGenreFlag = flags.find((f) => f.startsWith('genre='))?.slice(6) ?? '';
+    let genreFlag = rawGenreFlag;
+    try { genreFlag = decodeURIComponent(rawGenreFlag); } catch { /* keep raw */ }
     const sortNew = flags.includes('sort=new');
     const sortClassics = flags.includes('sort=classics');
     const sortRated = flags.includes('sort=rated') || sortClassics;
-    // Language + genre, and the Top rated / Classics rows, sort a bounded
-    // multi-page TMDB pull just like the server. Plain All pages one at a time.
-    if (genreFlag || sortRated) {
+    // Language + genre and every sorted listing pull a bounded multi-page
+    // TMDB pool once, then filter/sort it globally so cursor pages line up.
+    if (genreFlag || sortRated || sortNew) {
       const key = `lang:${type}:${lang}:${genreFlag}`;
       const hit = saRatedCache.get(key);
       let pool = hit && Date.now() - hit.at < 90_000 ? hit.items : null;
@@ -973,7 +1013,7 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
           anyText = true;
           for (const t of parseTmdbAddonList(txt, type)) if (t.id && !seen.has(t.id)) seen.set(t.id, t);
         }
-        if (!anyText) return [];
+        if (!anyText) throw new Error('Language catalog temporarily unavailable');
         pool = [...seen.values()];
         if (genreFlag) {
           const want = genreFlag.toLowerCase();
@@ -994,9 +1034,14 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
       if (sortNew) pool = [...pool].sort((a, b) => b.released.localeCompare(a.released));
       return pool.slice(skip, skip + 50);
     }
+    let sawResponse = false;
     if (aioBase) {
-      const aList = parseAioListText(await fetchExternalText(`${aioBase}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${skip ? `&skip=${skip}` : ''}.json`, { ttlMs: 1800_000 }), type);
-      if (aList.length) return sortNew ? [...aList].sort((a, b) => b.released.localeCompare(a.released)) : aList;
+      const aioText = await fetchExternalText(`${aioBase}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${skip ? `&skip=${skip}` : ''}.json`, { ttlMs: 1800_000 });
+      if (aioText !== null) {
+        sawResponse = true;
+        const aList = parseAioListText(aioText, type);
+        if (aList.length) return sortNew ? [...aList].sort((a, b) => b.released.localeCompare(a.released)) : aList;
+      }
     }
     // AnantPlay pages a language from the TMDB addon (20 per page). The
     // scraper's one-page language snapshot is only a fallback when it is
@@ -1004,6 +1049,7 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
     if (!IS_BYO_SOURCES && TMDB_ADDON) {
       const tmdbText = await fetchExternalText(`${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${sortNew ? '&sort=new' : ''}${skip ? `&skip=${skip}` : ''}.json`, { ttlMs: 1800_000 });
       if (tmdbText !== null) {
+        sawResponse = true;
         const list = parseTmdbAddonList(tmdbText, type);
         return sortNew ? [...list].sort((a, b) => b.released.localeCompare(a.released)) : list;
       }
@@ -1011,6 +1057,7 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
     if (!IS_BYO_SOURCES && skip === 0) {
       const scraperText = await firstMirrorText(LANGUAGE_BASE_MIRRORS.map((b) => `${b}${encodeURIComponent(lang)}.json`), { ttlMs: 1800_000 });
       if (scraperText) {
+        sawResponse = true;
         try {
           const raw = (JSON.parse(scraperText) as Record<string, Record<string, unknown[]>>)[type]?.['popular'];
           if (Array.isArray(raw) && raw.length) {
@@ -1019,6 +1066,9 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
           }
         } catch { /* fallback */ }
       }
+    }
+    if (!sawResponse && ((aioBase || (TMDB_ADDON && !IS_BYO_SOURCES)) || (!IS_BYO_SOURCES && skip === 0))) {
+      throw new Error('Language catalog temporarily unavailable');
     }
     return [];
   }
@@ -1029,8 +1079,10 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
     if (!sorted) {
       const yr = new Date().getFullYear();
       const urls = [`${CINEMETA}/catalog/${type}/year/genre=${yr}.json`, `${CINEMETA}/catalog/${type}/year/genre=${yr}&skip=50.json`, `${CINEMETA}/catalog/${type}/year/genre=${yr - 1}.json`, `${CINEMETA}/catalog/${type}/year/genre=${yr - 1}&skip=50.json`];
+      const texts = await Promise.all(urls.map((u) => fetchExternalText(u, { ttlMs: 1800_000 })));
+      const anyYear = texts.some((t) => t !== null);
       const found = new Map<string, CatalogTitle>();
-      for (const txt of await Promise.all(urls.map((u) => fetchExternalText(u, { ttlMs: 1800_000 })))) {
+      for (const txt of texts) {
         for (const t of parseCinemetaList(txt, type)) {
           if (t.released.length >= 10) {
             const age = (Date.now() - Date.parse(t.released.slice(0, 10))) / 86_400_000;
@@ -1039,7 +1091,11 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
         }
       }
       sorted = [...found.values()].sort((a, b) => b.released.localeCompare(a.released));
-      if (!sorted.length) sorted = parseCinemetaList(await fetchExternalText(`${CINEMETA}/catalog/${type}/top.json`, { ttlMs: 1800_000 }), type);
+      if (!sorted.length) {
+        const topText = await fetchExternalText(`${CINEMETA}/catalog/${type}/top.json`, { ttlMs: 1800_000 });
+        if (topText === null && !anyYear) throw new Error('New catalog temporarily unavailable');
+        sorted = parseCinemetaList(topText, type);
+      }
       if (sorted.length) {
         saFreshCache.set(fKey, { at: Date.now(), items: sorted });
         if (saFreshCache.size > 16) saFreshCache.delete(saFreshCache.keys().next().value as string);
@@ -1047,8 +1103,49 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
     }
     return sorted.slice(skip, skip + 50);
   }
+  const genreSort = rest.startsWith('genre=') && rest !== 'genre=New' ? /&sort=(new|rated|classics)$/.exec(rest) : null;
+  if (genreSort) {
+    const sort = genreSort[1];
+    // Keep everything before the trailing sort flag so an encoded & in the
+    // genre name (Sci-Fi%20%26%20Fantasy) is passed through untouched.
+    const genreExtra = rest.slice(0, genreSort.index);
+    const gKey = `genre:${type}:${genreExtra}`;
+    const hitGenre = saRatedCache.get(gKey);
+    let pool = hitGenre && Date.now() - hitGenre.at < 90_000 ? hitGenre.items : null;
+    if (!pool) {
+      const mapped = cinemetaExtra(type, genreExtra);
+      const skips = [0, 50, 100, 150, 200, 250, 300, 350, 400, 450];
+      const texts = await Promise.all(skips.map((n) => fetchExternalText(
+        `${CINEMETA}/catalog/${type}/top/${mapped}${n ? `&skip=${n}` : ''}.json`,
+        { ttlMs: 1800_000 }
+      )));
+      if (texts.every((t) => t === null)) throw new Error('Catalog temporarily unavailable');
+      const seen = new Map<string, CatalogTitle>();
+      for (const txt of texts) {
+        for (const t of parseCinemetaList(txt, type)) if (t.id && !seen.has(t.id)) seen.set(t.id, t);
+      }
+      pool = [...seen.values()];
+      if (pool.length) {
+        saRatedCache.set(gKey, { at: Date.now(), items: pool });
+        if (saRatedCache.size > 16) saRatedCache.delete(saRatedCache.keys().next().value as string);
+      }
+    }
+    let ordered = pool;
+    if (sort === 'classics') {
+      ordered = ordered.filter((t) => {
+        const y = Number(/(\d{4})/.exec(t.year || t.released || '')?.[1] ?? 0);
+        return y > 0 && y <= 2000;
+      });
+    }
+    ordered = sort === 'new'
+      ? [...ordered].sort((a, b) => (b.released || b.year || '').localeCompare(a.released || a.year || ''))
+      : [...ordered].sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
+    return ordered.slice(skip, skip + 50);
+  }
   const mapped = cinemetaExtra(type, extra);
-  return parseCinemetaList(await fetchExternalText(`${CINEMETA}/catalog/${type}/top${mapped ? '/' + mapped : ''}.json`, { ttlMs: 1800_000 }), type);
+  const text = await fetchExternalText(`${CINEMETA}/catalog/${type}/top${mapped ? '/' + mapped : ''}.json`, { ttlMs: 1800_000 });
+  if (text === null) throw new Error('Catalog temporarily unavailable');
+  return parseCinemetaList(text, type);
 }
 
 function safeParseMetaRecord(txt: string | null): Record<string, unknown> | null {
@@ -1895,9 +1992,12 @@ export async function handleCatalogRoutes(
       ];
     }
     if (action === 'list') {
-      const listType = rawType === 'anime' ? 'anime' : type, extra = query.get('extra') ?? '', skip = query.get('skip');
+      const listType = rawType === 'anime' ? 'anime' : type;
+      const rawSkip = Math.max(0, Math.min(1_000_000, Math.floor(Number(query.get('skip') ?? 0) || 0)));
+      const rawExtra = query.get('extra') ?? '';
+      const extra = rawSkip > 0 && !/(?:^|&)skip=\d+/.test(rawExtra) ? `${rawExtra}${rawExtra ? '&' : ''}skip=${rawSkip}` : rawExtra;
       const fastOnly = query.get('fast') === '1' || query.get('fast') === 'true';
-      return catalogList(listType, skip && !/(?:^|&)skip=/.test(extra) ? `${extra}${extra ? '&' : ''}skip=${skip}` : extra, query.get('country') ?? '', fastOnly);
+      return catalogList(listType, extra, query.get('country') ?? '', fastOnly);
     }
     const id = decodeURIComponent(rawId ?? '');
     if (action === 'cast') {

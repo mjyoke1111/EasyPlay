@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createCatalogFeed } from '../src/screens/catalog-feed';
+import { createCatalogFeed, hasLoadableCatalogFeed, loadMoreCatalogFeeds } from '../src/screens/catalog-feed';
 
 type Item = { id: string };
 const keyOf = (x: Item): string => x.id;
@@ -121,17 +121,125 @@ test('feed: late seed is adopted while the feed is untouched (bootstrap after mo
   assert.equal(feed.state.items.length, 24);
 });
 
-test('feed: sparse window sets stalled (retryable) and cursor advanced stays advanced', async () => {
+test('feed: scans more than 8 sparse filtered pages to matches without stalling', async () => {
   const seenSkips: number[] = [];
-  // 8 pages where every 5th row is accepted, then a normal page.
   const feed = make(async (skip) => {
     seenSkips.push(skip);
-    // 20-row raw pages; only one row per page passes accept: extremely sparse.
-    return items(skip, 20);
-  }, { accept: (x) => Number(x.id.slice(1)) % 25 === 0 });
+    if (skip >= 50) return [];
+    return items(skip, 5);
+  }, { want: 1, accept: (x) => x.id === 'i45' });
   feed.request();
   await flush();
-  assert.equal(feed.state.stalled, true, 'a sparse run stops with a retry instead of looping forever');
-  assert.equal(feed.state.done, false, 'sparse stop is not a fake end');
-  assert.ok(seenSkips.length <= 12, 'bounded per pass');
+  assert.equal(feed.state.stalled, false, 'sparse pages are scanned, not stalled');
+  assert.equal(feed.state.done, false);
+  assert.deepEqual(feed.state.items.map((x) => x.id), ['i45']);
+  assert.ok(seenSkips.length > 8, 'scanned more than 8 sparse pages in one pass');
+  assert.deepEqual(seenSkips.slice(0, 2), [0, 5]);
+
+  // Cursor stayed advanced: the next pass starts past the matched page.
+  feed.request();
+  await flush();
+  assert.equal(seenSkips[seenSkips.length - 1], 50);
+  assert.equal(feed.state.done, true);
+});
+
+test('feed: an all-filtered first page is skipped and paging continues to later matches', async () => {
+  const seenSkips: number[] = [];
+  const feed = make(async (skip) => {
+    seenSkips.push(skip);
+    if (skip === 0) return Array.from({ length: 10 }, (_, i) => ({ id: `adult${i}` })); // all rejected
+    if (skip === 10) return Array.from({ length: 10 }, (_, i) => ({ id: `kid${i}` })); // matches
+    return [];
+  }, { want: 2, accept: (x) => x.id.startsWith('kid') });
+  feed.request();
+  await flush();
+  assert.deepEqual(seenSkips.slice(0, 2), [0, 10]);
+  assert.deepEqual(feed.state.items.slice(0, 2).map((x) => x.id), ['kid0', 'kid1']);
+  assert.equal(feed.state.stalled, false);
+  assert.equal(feed.state.done, false);
+
+  feed.request();
+  await flush();
+  assert.equal(seenSkips[seenSkips.length - 1], 20, 'cursor advanced past both pages');
+  assert.equal(feed.state.done, true);
+});
+
+test('feed: one sibling feed error does not block the other sibling', async () => {
+  let failA = true;
+  const a = make(async (skip) => {
+    if (failA) throw new Error('down');
+    return items(skip, 5);
+  }, { want: 5 });
+  const b = make(async (skip) => items(skip, 5), { want: 5 });
+  const pager = (f: typeof a): { done: boolean; stalled: boolean; loadMore: () => void } => ({
+    get done() { return f.state.done; },
+    get stalled() { return f.state.stalled; },
+    loadMore: () => f.request()
+  });
+  const pa = pager(a);
+  const pb = pager(b);
+
+  a.request();
+  await flush();
+  assert.equal(a.state.stalled, true);
+  assert.equal(hasLoadableCatalogFeed([pa, pb]), true, 'healthy sibling keeps auto-paging');
+
+  loadMoreCatalogFeeds([pa, pb]);
+  await flush();
+  assert.equal(b.state.items.length, 5);
+  assert.equal(b.state.stalled, false);
+  assert.equal(a.state.items.length, 0);
+
+  loadMoreCatalogFeeds([pa, pb]);
+  await flush();
+  assert.equal(b.state.items.length, 10, 'sibling advances while the failed feed stays stalled');
+  assert.equal(a.state.items.length, 0);
+
+  failA = false;
+  a.request(true);
+  await flush();
+  assert.equal(a.state.stalled, false);
+  assert.equal(a.state.items.length, 5);
+  loadMoreCatalogFeeds([pa, pb]);
+  await flush();
+  assert.equal(a.state.items.length, 10, 'retry re-armed the failed feed');
+  assert.equal(b.state.items.length, 15);
+});
+
+test('feed: retry resumes from the advanced cursor and re-arms auto-paging', async () => {
+  const seenSkips: number[] = [];
+  let fail = false;
+  const feed = make(async (skip) => {
+    seenSkips.push(skip);
+    if (skip === 10 && fail) throw new Error('down');
+    return skip >= 30 ? [] : items(skip, 10);
+  }, { want: 10 });
+
+  feed.request();
+  await flush();
+  assert.equal(feed.state.items.length, 10);
+  assert.deepEqual(seenSkips, [0]);
+
+  fail = true;
+  feed.request();
+  await flush();
+  assert.equal(feed.state.stalled, true);
+  assert.equal(feed.state.done, false, 'an error is not an end');
+  assert.deepEqual(seenSkips, [0, 10]);
+
+  feed.request();
+  await flush();
+  assert.deepEqual(seenSkips, [0, 10], 'auto path does not loop while stalled');
+
+  fail = false;
+  feed.request(true);
+  await flush();
+  assert.equal(feed.state.stalled, false);
+  assert.equal(feed.state.items.length, 20);
+  assert.deepEqual(seenSkips, [0, 10, 10], 'retry resumed from the advanced cursor');
+
+  feed.request();
+  await flush();
+  assert.equal(seenSkips[seenSkips.length - 1], 20, 'auto-paging re-armed after retry');
+  assert.equal(feed.state.items.length, 30);
 });

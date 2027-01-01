@@ -82,6 +82,32 @@ function animeSkipOf(extra: string): number {
   return Number(/skip=(\d+)/.exec(extra)?.[1] ?? 0);
 }
 
+function splitGenreExtra(extra: string): { genreExtra: string; sort: '' | 'new' | 'rated' | 'classics' } {
+  if (!extra.startsWith('genre=')) return { genreExtra: extra, sort: '' };
+  const tailIdx = extra.search(/&(?=[a-z][a-z0-9_-]*=)/i);
+  const raw = tailIdx >= 0 ? extra.slice(6, tailIdx) : extra.slice(6);
+  const tail = tailIdx >= 0 ? extra.slice(tailIdx) : '';
+  let decoded = raw;
+  try { decoded = decodeURIComponent(raw); } catch { /* keep raw */ }
+  const sort = /(?:^|&)sort=(new|rated|classics)(?:&|$)/.exec(tail)?.[1] as '' | 'new' | 'rated' | 'classics' | undefined;
+  return { genreExtra: `genre=${encodeURIComponent(decoded)}`, sort: sort ?? '' };
+}
+
+function itemYear(t: CatalogTitle): number {
+  return Number((YEAR_4_RE.exec(t.year || t.released || '') ?? [])[1] ?? 0);
+}
+
+function tmdbPageFromText(text: string | null, type: 'movie' | 'series'): { items: CatalogTitle[]; rawCount: number } | null {
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text) as { metas?: unknown } | null;
+    if (!parsed || !Array.isArray(parsed.metas)) return null;
+    return { items: parseTmdbAddonList(text, type), rawCount: parsed.metas.length };
+  } catch {
+    return null;
+  }
+}
+
 function filterClassics(list: CatalogTitle[], maxYear = 2000): CatalogTitle[] {
   return list.filter((t) => {
     const y = Number((YEAR_4_RE.exec(t.year || t.released || '') ?? [])[1] ?? 0);
@@ -188,7 +214,7 @@ export class CatalogService {
   fetchCached(fullUrl: string, keep = true, force = false, opts?: { allowLoopback?: boolean }): Promise<string | null> {
     return this.get(fullUrl, keep, force, opts);
   }
-  clearMemo(): void { this.memo.clear(); this.parsedCache.clear(); this.searchCache.clear(); this.freshCache.clear(); }
+  clearMemo(): void { this.memo.clear(); this.parsedCache.clear(); this.searchCache.clear(); this.freshCache.clear(); this.pagedFilteredCache.clear(); }
   clearFailedCache(): void { this.failedAt.clear(); }
   clearDeeplinks(): void { this.deeplinks = null; this.deeplinksAt = 0; }
   searchTitles(titles: CatalogTitle[], query: string, limit = 50): CatalogTitle[] { return searchCatalogTitles(titles, query, limit); }
@@ -359,7 +385,7 @@ export class CatalogService {
     try {
       const raw = (JSON.parse(text) as Record<string, Record<string, unknown[]>>)[type]?.[bucket];
       const parsed = Array.isArray(raw)
-        ? raw.map((x) => parseBrandTitle(x as Record<string, unknown>)).filter((t): t is CatalogTitle => t !== null)
+        ? raw.map((x) => parseBrandTitle(x as Record<string, unknown>)).filter((t): t is CatalogTitle => t !== null && this.isReleased(t))
         : [];
       this.putParsed(pKey, parsed);
       return parsed;
@@ -370,29 +396,45 @@ export class CatalogService {
 
   async local(type: 'movie' | 'series', country: string, skip = 0): Promise<CatalogTitle[] | null> {
     const langs = languagesForCountry(country);
-    if (!langs.length) return null;
-    const lists = await Promise.all(langs.slice(0, 5).map((l) => this.rank(type, `new:${l}`)));
-    const merged = new Map<string, CatalogTitle>();
-    const maxLen = Math.max(0, ...lists.map((l) => l?.length ?? 0));
-    for (let i = 0; i < maxLen; i++) {
-      for (const l of lists) {
-        const item = l?.[i];
-        if (item && !merged.has(item.id)) merged.set(item.id, item);
+    if (langs.length) {
+      const lists = await Promise.all(langs.slice(0, 5).map((l) => this.rank(type, `new:${l}`)));
+      const merged = new Map<string, CatalogTitle>();
+      const maxLen = Math.max(0, ...lists.map((l) => l?.length ?? 0));
+      for (let i = 0; i < maxLen; i++) {
+        for (const l of lists) {
+          const item = l?.[i];
+          if (item && !merged.has(item.id)) merged.set(item.id, item);
+        }
       }
+      const released = [...merged.values()].filter((t) => this.isReleased(t));
+      if (released.length > 0) return released.slice(skip, skip + 50);
     }
-    if (merged.size > 0) return [...merged.values()].slice(skip, skip + 50);
-    if (skip > 0) return [];
-    const fallbackLang = langs[0];
-    const aioUrl = await this.aio.forLanguage(type, fallbackLang, 0);
-    if (aioUrl) {
-      const aioText = await this.get(aioUrl, true);
-      if (aioText) {
-        const list = parseAioList(aioText, type, country);
-        if (list.length) return [...list].sort((a, b) => b.released.localeCompare(a.released));
-      }
+    const fallbackLang = langs[0] || 'English';
+    const byNewest = (a: CatalogTitle, b: CatalogTitle): number => b.released.localeCompare(a.released);
+    if (await this.aio.forLanguage(type, fallbackLang, 0)) {
+      const page = await this.filteredPaged(
+        `local:aio:${type}:${country}:${fallbackLang}:${this.aio.base()}`,
+        skip,
+        async (rawSkip) => {
+          const url = await this.aio.catalogUrl(type, 'tmdb.language', fallbackLang, rawSkip);
+          return url ? this.aio.readUrlPage(url, type, country) : null;
+        },
+        { sort: byNewest }
+      );
+      if (page === null) throw new Error('Catalog temporarily unavailable');
+      return page;
     }
-    const text = await this.get(`${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(fallbackLang)}&sort=new.json`);
-    return text ? [...parseTmdbAddonList(text, type)].sort((a, b) => b.released.localeCompare(a.released)) : null;
+    const page = await this.filteredPaged(
+      `local:tmdb:${type}:${country}:${fallbackLang}`,
+      skip,
+      async (rawSkip) => {
+        const url = `${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(fallbackLang)}&sort=new${rawSkip ? `&skip=${rawSkip}` : ''}.json`;
+        return tmdbPageFromText(await this.get(url), type);
+      },
+      { sort: byNewest }
+    );
+    if (page === null) throw new Error('Catalog temporarily unavailable');
+    return page;
   }
 
   async brandPage(extra: string): Promise<CatalogTitle[] | null> {
@@ -400,23 +442,35 @@ export class CatalogService {
     const skip = skipStr && /^\d+$/.test(skipStr) ? Number(skipStr) : 0;
     if (!brandPath) return [];
     // Brand feeds are fixed 100-title window files (`brand-<kind>-N.json`).
-    // Any skip is supported: the window is derived from it and the offset
-    // inside the window is sliced, so a short window simply ends the list
-    // without requiring the caller to know the window size. No page cap.
-    const pageNum = Math.floor(skip / 100) + 1;
-    const within = skip % 100;
-    const text = await this.getMirror(BRAND_BASE_MIRRORS.map((base) => `${base}${brandPath}-${pageNum}.json`), true);
-    if (!text) return skip > 0 ? [] : null;
-    try {
-      const parsed = JSON.parse(text) as unknown[] | { titles?: unknown[] };
-      const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed.titles) ? parsed.titles : [];
-      return arr
-        .map((x) => parseBrandTitle(x as Record<string, unknown>))
-        .filter((t): t is CatalogTitle => t !== null)
-        .slice(within, within + 100);
-    } catch {
-      return skip > 0 ? [] : null;
-    }
+    // Windows are filtered first, concatenated, then sliced by `skip` so an
+    // unreleased drop never shifts the client cursor or overlaps pages.
+    const page = await this.filteredPaged(
+      `brand:${brandPath}`,
+      skip,
+      async (rawSkip) => {
+        const pageNum = Math.floor(rawSkip / 100) + 1;
+        const text = await this.getMirror(BRAND_BASE_MIRRORS.map((base) => `${base}${brandPath}-${pageNum}.json`), true);
+        if (!text) return null;
+        try {
+          const parsed = JSON.parse(text) as unknown;
+          let arr: unknown[] | null = null;
+          if (Array.isArray(parsed)) arr = parsed;
+          else if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { titles?: unknown }).titles)) {
+            arr = (parsed as { titles: unknown[] }).titles;
+          }
+          if (!arr) return null;
+          return {
+            items: arr.map((x) => parseBrandTitle(x as Record<string, unknown>)).filter((t): t is CatalogTitle => t !== null),
+            rawCount: arr.length
+          };
+        } catch {
+          return null;
+        }
+      },
+      { windowSize: 100, pageSize: 100 }
+    );
+    if (page === null) throw new Error('Brand catalog temporarily unavailable');
+    return page;
   }
 
   async list(type: 'movie' | 'series', extra: string, country = '', opts?: { fastOnly?: boolean }): Promise<CatalogTitle[] | null> {
@@ -443,8 +497,22 @@ export class CatalogService {
     rest: string,
     opts?: { fastOnly?: boolean }
   ): Promise<CatalogTitle[] | null> {
-    if (extra.startsWith(AIO_ROW_PREFIX)) return (await this.aio.listSpec(extra.slice(AIO_ROW_PREFIX.length), country)) ?? [];
-    if (rest.startsWith('brand=')) return (await this.brandPage(extra)) ?? [];
+    if (extra.startsWith(AIO_ROW_PREFIX)) {
+      const spec = extra.slice(AIO_ROW_PREFIX.length).split('&skip=')[0];
+      if (!this.aio.base()) return [];
+      const page = await this.filteredPaged(
+        `aio:row:${type}:${spec}:${country}:${this.aio.base()}`,
+        skip,
+        (rawSkip) => this.aio.listSpecPage(spec, rawSkip, country)
+      );
+      if (page === null) throw new Error('Catalog temporarily unavailable');
+      return page;
+    }
+    if (rest.startsWith('brand=')) {
+      const brandRows = await this.brandPage(extra);
+      if (brandRows === null) throw new Error('Brand catalog temporarily unavailable');
+      return brandRows;
+    }
     if (rest.startsWith('local=')) return this.local(type, rest.slice(6), skip);
     if (rest.startsWith('rank=')) {
       const ranked = await this.rank(type, rest.slice(5));
@@ -453,9 +521,15 @@ export class CatalogService {
     if (rest.startsWith('person=')) {
       const person = decodeURIComponent(rest.slice(7));
       const spec = await this.aio.personExtra(type, person);
-      if (spec) {
-        const list = await this.aio.listSpec(spec.slice(AIO_ROW_PREFIX.length) + (skip > 0 ? `&skip=${skip}` : ''), country);
-        if (list && list.length) return list;
+      if (spec && this.aio.base()) {
+        const specPath = spec.slice(AIO_ROW_PREFIX.length).split('&skip=')[0];
+        const page = await this.filteredPaged(
+          `aio:person:${type}:${specPath}:${country}:${this.aio.base()}`,
+          skip,
+          (rawSkip) => this.aio.listSpecPage(specPath, rawSkip, country)
+        );
+        if (page && page.length) return page;
+        if (page !== null && skip > 0) return page;
       }
       return this.personCredits(type, person, skip, opts);
     }
@@ -484,6 +558,7 @@ export class CatalogService {
         } else {
           result = await cinemetaP;
         }
+        if (result) result = result.filter((t) => this.isReleased(t));
         if (result && result.length > 0) setBoundedMap(this.searchCache, sKey, { at: Date.now(), value: result }, 128);
         return result;
       })().finally(() => {
@@ -495,64 +570,82 @@ export class CatalogService {
     }
     if (rest.startsWith('lang:')) {
       const [lang, ...flags] = rest.slice(5).split('&');
-      const genreFlag = flags.find((f) => f.startsWith('genre='))?.slice(6) ?? '';
+      const rawGenreFlag = flags.find((f) => f.startsWith('genre='))?.slice(6) ?? '';
+      let genreFlag = rawGenreFlag;
+      try { genreFlag = decodeURIComponent(rawGenreFlag); } catch { /* keep raw */ }
       const sortNew = flags.includes('sort=new');
       const sortRated = flags.includes('sort=rated') || flags.includes('sort=classics');
       if (genreFlag) {
-        const gKey = `lang:${type}:genre:${genreFlag}:${lang}`;
-        let gPool = this.getParsed<CatalogTitle[]>(gKey);
-        if (!gPool) {
-          const skips = Array.from({ length: 10 }, (_, i) => i * 20);
-          const settled = await Promise.all(
-            skips.map((sk) => this.get(`${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${sk ? `&skip=${sk}` : ''}.json`, true))
-          );
-          const seen = new Map<string, CatalogTitle>();
-          for (const txt of settled) {
-            if (!txt) continue;
-            for (const t of parseTmdbAddonList(txt, type)) if (t.id && !seen.has(t.id)) seen.set(t.id, t);
+        const sortMode = sortNew ? 'new' : flags.includes('sort=classics') ? 'classics' : sortRated ? 'rated' : 'popular';
+        const gKey = `lang:${type}:genre:${genreFlag}:${lang}:${sortMode}`;
+        const wantGenre = genreFlag.toLowerCase();
+        const classicsOnly = flags.includes('sort=classics');
+        const sort = sortNew
+          ? (a: CatalogTitle, b: CatalogTitle): number => (b.released || b.year || '').localeCompare(a.released || a.year || '')
+          : sortRated
+            ? (a: CatalogTitle, b: CatalogTitle): number => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0)
+            : undefined;
+        const page = await this.filteredPaged(
+          gKey,
+          skip,
+          async (rawSkip) => {
+            const url = `${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${rawSkip ? `&skip=${rawSkip}` : ''}.json`;
+            return tmdbPageFromText(await this.get(url, true), type);
+          },
+          {
+            windowSize: 20,
+            sort,
+            accept: (t) => {
+              if (!(t.genres ?? '').toLowerCase().split(/\s*·\s*/).some((g) => g === wantGenre)) return false;
+              if (!classicsOnly) return true;
+              const y = Number((YEAR_4_RE.exec(t.year || t.released || '') ?? [])[1] ?? 0);
+              return y > 0 && y <= 2000;
+            }
           }
-          gPool = [...seen.values()];
-          this.putParsed(gKey, gPool);
-        }
-        let filtered = gPool.filter((t) => (t.genres ?? '').toLowerCase().split(/\s*·\s*/).some((g) => g === genreFlag.toLowerCase()));
-        if (flags.includes('sort=classics')) filtered = filterClassics(filtered);
-        if (sortNew) filtered.sort((a, b) => (b.released || b.year || '').localeCompare(a.released || a.year || ''));
-        else if (sortRated) filtered.sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
-        return filtered.slice(skip, skip + 50);
+        );
+        if (page === null) throw new Error('Catalog temporarily unavailable');
+        return page;
       }
       if (sortRated) {
         const langKey = `lang:${type}:${flags.includes('sort=classics') ? 'classics' : 'rated'}:${lang}`;
-        let pool = this.getParsed<CatalogTitle[]>(langKey);
-        if (!pool) {
-          pool = [...((await this.rank(type, `popular:${lang}`)) ?? [])];
+        const cachedPool = this.getParsed<CatalogTitle[]>(langKey);
+        if (cachedPool) return cachedPool.filter((t) => this.isReleased(t)).slice(skip, skip + 50);
+        const ranked = await this.rank(type, `popular:${lang}`);
+        if (ranked) {
+          let pool = [...ranked];
           if (flags.includes('sort=classics')) pool = filterClassics(pool);
+          pool = pool.filter((t) => this.isReleased(t));
           pool.sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
           if (pool.length) this.putParsed(langKey, pool);
+          return pool.slice(skip, skip + 50);
         }
-        if (pool.length || skip > 0) return pool.slice(skip, skip + 50);
       }
       if (sortNew) {
         const ranked = await this.rank(type, `new:${lang}`);
-        if (ranked?.length) return ranked.slice(skip, skip + 50);
-      } else {
-        const aioLangUrl = await this.aio.forLanguage(type, lang, skip);
-        if (aioLangUrl) {
-          const aioText = await this.get(aioLangUrl, true);
-          if (aioText) {
-            const parsed = parseAioList(aioText, type, country);
-            if (parsed.length) return parsed;
+        if (ranked) return ranked.slice(skip, skip + 50);
+      } else if (await this.aio.forLanguage(type, lang, 0)) {
+        const page = await this.filteredPaged(
+          `aio:lang:${type}:${lang}:${country}:${this.aio.base()}`,
+          skip,
+          async (rawSkip) => {
+            const url = await this.aio.catalogUrl(type, 'tmdb.language', lang, rawSkip);
+            return url ? this.aio.readUrlPage(url, type, country) : null;
           }
-        }
+        );
+        if (page === null) throw new Error('Catalog temporarily unavailable');
+        return page;
       }
-      const url = `${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${sortNew ? '&sort=new' : ''}${skip ? `&skip=${skip}` : ''}.json`;
-      const text = await this.get(url);
-      if (!text) {
-        if (sortNew) return null;
-        const ranked = await this.rank(type, `popular:${lang}`);
-        return ranked?.length ? ranked.slice(skip, skip + 50) : null;
-      }
-      const list = parseTmdbAddonList(text, type);
-      return sortNew ? [...list].sort((a, b) => b.released.localeCompare(a.released)) : list;
+      const tmdbPage = await this.filteredPaged(
+        `tmdb:lang:${type}:${lang}:${sortNew ? 'new' : ''}`,
+        skip,
+        async (rawSkip) => {
+          const url = `${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${sortNew ? '&sort=new' : ''}${rawSkip ? `&skip=${rawSkip}` : ''}.json`;
+          return tmdbPageFromText(await this.get(url), type);
+        },
+        sortNew ? { sort: (a: CatalogTitle, b: CatalogTitle): number => b.released.localeCompare(a.released) } : undefined
+      );
+      if (tmdbPage === null) throw new Error('Catalog temporarily unavailable');
+      return tmdbPage;
     }
     if (rest === 'rated' || rest === 'classics') return this.curated(type, rest, country, skip);
     if (rest === 'new' || rest === 'genre=New') {
@@ -568,14 +661,48 @@ export class CatalogService {
         if (!pending) this.freshInflight.set(fKey, run);
         all = await run;
       }
-      return all.slice(skip, skip + 50);
+      return all.filter((t) => this.isReleased(t)).slice(skip, skip + 50);
     }
 
-    const aioGot = await this.aio.readList(type, extra, country);
-    if (aioGot !== null && (aioGot.length > 0 || skip > 0)) return aioGot;
-    const mapped = cinemetaExtra(type, extra);
+    // Source selection is deterministic per request: a real AIO catalog URL
+    // means AIO for every skip; only a missing AIO catalog falls back to Cinemeta.
+    const { genreExtra, sort } = splitGenreExtra(rest);
+    const classicsOnly = sort === 'classics';
+    const sortFn = sort === 'new'
+      ? (a: CatalogTitle, b: CatalogTitle): number => (b.released || b.year || '').localeCompare(a.released || a.year || '')
+      : sort === 'rated' || classicsOnly
+        ? (a: CatalogTitle, b: CatalogTitle): number => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0)
+        : undefined;
+    if (await this.aio.forList(type, genreExtra)) {
+      const page = await this.filteredPaged(
+        `aio:list:${type}:${genreExtra}:${sort}:${country}:${this.aio.base()}`,
+        skip,
+        async (rawSkip) => {
+          const ex = genreExtra ? `${genreExtra}${rawSkip ? `&skip=${rawSkip}` : ''}` : rawSkip ? `skip=${rawSkip}` : '';
+          const url = await this.aio.forList(type, ex);
+          return url ? this.aio.readUrlPage(url, type, country) : null;
+        },
+        sortFn ? {
+          sort: sortFn,
+          accept: classicsOnly ? (t) => { const y = itemYear(t); return y > 0 && y <= 2000; } : undefined
+        } : undefined
+      );
+      if (page === null) throw new Error('Catalog temporarily unavailable');
+      return page;
+    }
+    const mapped = cinemetaExtra(type, genreExtra);
     const text = await this.get(`${CINEMETA}/catalog/${type}/top${mapped ? '/' + mapped : ''}.json`, true);
-    return text ? parseCinemetaList(text, type) : null;
+    if (!text) throw new Error('Catalog temporarily unavailable');
+    let parsedRows: CatalogTitle[] | null = null;
+    try {
+      const parsed = JSON.parse(text) as { metas?: unknown } | null;
+      if (parsed && Array.isArray(parsed.metas)) parsedRows = parseCinemetaList(text, type);
+    } catch { /* malformed upstream body is retryable */ }
+    if (!parsedRows) throw new Error('Catalog temporarily unavailable');
+    let rows = parsedRows.filter((t) => this.isReleased(t));
+    if (classicsOnly) rows = rows.filter((t) => { const y = itemYear(t); return y > 0 && y <= 2000; });
+    if (sortFn) rows = [...rows].sort(sortFn);
+    return rows.slice(skip, skip + 50);
   }
 
   /** An actor's filmography: fast-first parallel Cinemeta + TMDB + Wikidata/TVMaze credits with instant background upgrade. */
@@ -612,7 +739,8 @@ export class CatalogService {
 
     const buildFromRaw = async (sourceRaw: RawPersonCreditsResult, fastItems: CatalogTitle[]): Promise<CatalogTitle[]> => {
       if (!sourceRaw.items.length) return [];
-      const page = buildPersonCatalogTitles(type, sourceRaw.items, skip);
+      const releasedItems = sourceRaw.items.filter((e) => this.isReleased({ released: e.released } as CatalogTitle));
+      const page = buildPersonCatalogTitles(type, releasedItems, skip);
       if (!page.length) return [];
       const enriched = await this.enrichPersonTitles(type, page);
       return fastItems.length ? mergePersonCreditsLists(enriched, fastItems) : enriched;
@@ -794,12 +922,12 @@ export class CatalogService {
       if (yearText) buckets.push(parseCinemetaList(yearText, type));
       const merged = new Map<string, CatalogTitle>();
       for (const b of buckets) for (const t of b) if (t.id && !merged.has(t.id)) merged.set(t.id, t);
-      all = [...merged.values()];
+      all = [...merged.values()].filter((t) => this.isReleased(t));
       if (kind === 'classics') all = filterClassics(all);
       all.sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
       if (all.length) this.putParsed(cKey, all);
     }
-    return all.slice(skip, skip + 50);
+    return all.filter((t) => this.isReleased(t)).slice(skip, skip + 50);
   }
 
   async fresh(type: 'movie' | 'series', country = ''): Promise<CatalogTitle[]> {
@@ -816,7 +944,9 @@ export class CatalogService {
           for (const t of parseAioList(r.value, type, country)) if (this.isNew(t) && !found.has(t.id)) found.set(t.id, t);
         }
       }
-      if (found.size > 0) return [...found.values()].sort((a, b) => b.released.localeCompare(a.released));
+      if (found.size > 0) {
+        return [...found.values()].filter((t) => this.isReleased(t)).sort((a, b) => b.released.localeCompare(a.released));
+      }
     }
 
     const urls = years.flatMap((y) => [0, 50].map((s) => `${CINEMETA}/catalog/${type}/year/genre=${y}${s ? '&skip=' + s : ''}.json`));
@@ -826,7 +956,7 @@ export class CatalogService {
         for (const t of parseCinemetaList(r.value, type)) if (this.isNew(t)) found.set(t.id, t);
       }
     }
-    return [...found.values()].sort((a, b) => b.released.localeCompare(a.released));
+    return [...found.values()].filter((t) => this.isReleased(t)).sort((a, b) => b.released.localeCompare(a.released));
   }
 
   private isNew(t: CatalogTitle): boolean {
@@ -1097,6 +1227,103 @@ export class CatalogService {
     return [...out.values()];
   }
 
+  private pagedFilteredCache = new Map<string, {
+    at: number; items: CatalogTitle[]; seen: Set<string>; rawOffset: number; exhausted: boolean;
+    inflight: Promise<void> | null; transientFailed: boolean; frozen: number; lastSignature: string;
+  }>();
+
+  /**
+   * Paged upstream source whose pages are filtered (released/optional accept)
+   * before slicing. `skip` indexes the filtered sequence, so every page is
+   * contiguous even when the source drops or rejects entries.
+   * Sorted listings fetch a bounded snapshot (20 windows per pass) and merge
+   * only the unserved tail, so pages are stable and a request never scans the
+   * entire upstream catalog synchronously.
+   */
+  private async filteredPaged(
+    key: string,
+    skip: number,
+    fetchWindow: (rawSkip: number) => Promise<{ items: CatalogTitle[]; rawCount: number; rawSignature?: string } | null>,
+    opts?: { windowSize?: number; pageSize?: number; accept?: (t: CatalogTitle) => boolean; sort?: (a: CatalogTitle, b: CatalogTitle) => number }
+  ): Promise<CatalogTitle[] | null> {
+    const now = Date.now();
+    let entry = this.pagedFilteredCache.get(key);
+    if (!entry || now - entry.at > MEMO_MS) {
+      entry = { at: now, items: [], seen: new Set(), rawOffset: 0, exhausted: false, inflight: null, transientFailed: false, frozen: 0, lastSignature: '' };
+      this.pagedFilteredCache.set(key, entry);
+      if (this.pagedFilteredCache.size > 64) this.pagedFilteredCache.delete(this.pagedFilteredCache.keys().next().value as string);
+    }
+    const state = entry;
+    const pageSize = opts?.pageSize ?? 50;
+    const want = skip + pageSize;
+    const SORT_WINDOWS_PER_PASS = 20;
+    let stoppedEarly = false;
+    const takePage = (res: { items: CatalogTitle[]; rawCount: number; rawSignature?: string }, into: CatalogTitle[]): boolean => {
+      const rawCount = res.rawCount;
+      if (rawCount <= 0) { state.exhausted = true; return false; }
+      const signature = res.rawSignature || res.items.map((t) => t.id).join('\u0001') || `raw:${rawCount}`;
+      if (signature && signature === state.lastSignature) { state.exhausted = true; return false; }
+      state.lastSignature = signature;
+      state.rawOffset += rawCount;
+      if (opts?.windowSize && rawCount < opts.windowSize) state.exhausted = true;
+      for (const t of res.items) {
+        if (!t.id || state.seen.has(t.id) || !this.isReleased(t)) continue;
+        if (opts?.accept && !opts.accept(t)) continue;
+        state.seen.add(t.id);
+        into.push(t);
+      }
+      return true;
+    };
+    const pumpPlain = async (): Promise<void> => {
+      state.transientFailed = false;
+      while (!state.exhausted && state.items.length < want) {
+        const res = await fetchWindow(state.rawOffset);
+        if (!res) { state.transientFailed = true; break; }
+        const added: CatalogTitle[] = [];
+        takePage(res, added);
+        state.items.push(...added);
+      }
+      state.at = Date.now();
+    };
+    const pumpSorted = async (): Promise<void> => {
+      state.transientFailed = false;
+      let used = 0;
+      while (!state.exhausted && state.items.length < want && used < SORT_WINDOWS_PER_PASS) {
+        const batch: CatalogTitle[] = [];
+        const budget = SORT_WINDOWS_PER_PASS - used;
+        let fetched = 0;
+        while (!state.exhausted && fetched < budget) {
+          const res = await fetchWindow(state.rawOffset);
+          if (!res) { state.transientFailed = true; break; }
+          fetched += 1;
+          used += 1;
+          takePage(res, batch);
+        }
+        if (batch.length) {
+          batch.sort(opts!.sort!);
+          const prefixLen = Math.min(state.frozen, state.items.length);
+          const tail = state.items.slice(prefixLen).concat(batch).sort(opts!.sort!);
+          state.items = state.items.slice(0, prefixLen).concat(tail);
+        }
+        if (state.transientFailed || state.exhausted) break;
+      }
+      state.at = Date.now();
+    };
+    while (state.inflight) await state.inflight;
+    if (!state.exhausted && state.items.length < want) {
+      const pump = opts?.sort ? pumpSorted : pumpPlain;
+      state.inflight = pump();
+      try { await state.inflight; } finally { state.inflight = null; }
+    }
+    state.at = Date.now();
+    const page = state.items.slice(skip, skip + pageSize);
+    if (state.transientFailed && (opts?.sort || page.length === 0)) return null;
+    stoppedEarly = !state.exhausted && !state.transientFailed && state.items.length < want;
+    if (stoppedEarly && page.length === 0) return null;
+    if (opts?.sort) state.frozen = Math.max(state.frozen, skip + page.length);
+    return page;
+  }
+
   private animePagedCache = new Map<string, {
     at: number; items: CatalogTitle[]; seen: Set<string>; rawOffset: number; exhausted: boolean; inflight: Promise<void> | null;
     transientFailed: boolean;
@@ -1143,12 +1370,17 @@ export class CatalogService {
     // without holding the request forever. State is kept, so the UI's next
     // incremental request resumes exactly where this one stopped.
     const MAX_WINDOWS_PER_PASS = 40;
+    // A deep cursor (or a cache rebuilt after expiry) must be allowed to catch
+    // up in one call, but still under a finite window budget; larger cursors
+    // save state and remain retryable instead of fetching unbounded windows.
+    const deepCatchUp = skip > state.items.length;
+    const windowBudget = deepCatchUp ? 200 : MAX_WINDOWS_PER_PASS;
     let stoppedEarly = false;
     const pump = async (): Promise<void> => {
       let pages = 0;
       let lastSignature = '';
       state.transientFailed = false;
-      while (state.items.length < want && !state.exhausted && pages < MAX_WINDOWS_PER_PASS) {
+      while (state.items.length < want && !state.exhausted && pages < windowBudget) {
         const windowStart = state.rawOffset;
         const { ok, metas } = await this.kitsuPage(catalog, windowStart);
         // A transient upstream failure is NOT an end: leave the cursor and
@@ -1426,12 +1658,35 @@ export class CatalogService {
 
   async platformList(type: 'movie' | 'series', id: string, skip = 0, genre = '', country = ''): Promise<CatalogTitle[]> {
     if (BRAND_PLATFORMS.has(id)) return [];
-    const extra = `genre=platform:${id}${genre ? ':' + genre : ''}${skip > 0 ? '&skip=' + skip : ''}`;
-    const aioGot = await this.aio.readList(type, extra, country);
-    if (aioGot !== null && (aioGot.length > 0 || skip > 0)) return aioGot;
-    if (skip > 0) return [];
-    const text = await this.get(platformPath(type, id));
-    return text ? parseCinemetaList(text, type) : [];
+    const restExtra = `genre=platform:${id}${genre ? ':' + genre : ''}`;
+    if (await this.aio.forList(type, restExtra)) {
+      const page = await this.filteredPaged(
+        `aio:platform:${type}:${restExtra}:${country}:${this.aio.base()}`,
+        skip,
+        async (rawSkip) => {
+          const url = await this.aio.forList(type, rawSkip ? `${restExtra}&skip=${rawSkip}` : restExtra);
+          return url ? this.aio.readUrlPage(url, type, country) : null;
+        }
+      );
+      if (page === null) throw new Error('Platform catalog temporarily unavailable');
+      return page;
+    }
+    const pKey = `platform:${type}:${id}`;
+    let list = this.getParsed<CatalogTitle[]>(pKey);
+    if (!list) {
+      const text = await this.get(platformPath(type, id));
+      let parsed: CatalogTitle[] | null = null;
+      if (text) {
+        try {
+          const body = JSON.parse(text) as { metas?: unknown } | null;
+          if (body && Array.isArray(body.metas)) parsed = parseCinemetaList(text, type);
+        } catch { /* malformed body is retryable */ }
+      }
+      if (!parsed) throw new Error('Platform catalog temporarily unavailable');
+      list = parsed.filter((t) => this.isReleased(t));
+      if (list.length) this.putParsed(pKey, list);
+    }
+    return list.slice(skip, skip + 50);
   }
 
   async brands(platform: string): Promise<Brand[]> {

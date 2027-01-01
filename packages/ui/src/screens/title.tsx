@@ -12,7 +12,7 @@ import { SiteCard, hostOfSite, type SiteItem } from '../components/SiteCard';
 import { buildSourceChips, nextShowLimit, visibleSourceCount, manualChainOrder, SITES_SHOWN } from './source-kinds';
 import { AddIndexCard, goBack, lsGet, lsSet, openSafeExternalUrl, useBackClose } from './shared';
 import {
-  extractProviderOptions, filterAndSortStreams, formatEpisodeAirDate, pickHighestResStream, sortStreamCandidatesBest, streamQualityBucket, youtubeEmbedUrl
+  extractProviderOptions, filterAndSortStreams, formatEpisodeAirDate, pickHighestResStream, sortStreamCandidatesBest, streamHdrTag, streamQualityBucket, youtubeEmbedUrl
 } from '../ux-helpers';
 import {
   PICKER_INITIAL, backdropFor, buildPlayerReqFromCandidate, cleanHost, dedupeRacePool,
@@ -1029,7 +1029,10 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
         if (gen !== pickerGenRef.current || !cHit?.hit || !cHit.winner) return;
         const warmPool = dedupeRacePool(cHit.winner, cHit.backups);
         if (!warmPool.length) return;
-        setPicker((prev) => prev.open ? { ...prev, streams: mergeStreamLists(prev.streams, warmPool) } : prev);
+        const warmSorted = warmPool.length > 1
+          ? sortStreamCandidatesBest(warmPool, autoPlayProfile, Number(lsGet('easyplay.maxQuality', '0')) || 0)
+          : warmPool;
+        setPicker((prev) => prev.open ? { ...prev, streams: mergeStreamLists(prev.streams, warmSorted) } : prev);
       }).catch(() => undefined);
       let useLinks = seasonOverride !== undefined && seasonOverride !== season ? [] : rankedLinks;
       const needSeriesLinks = Boolean(t.type === 'series' && t.tmdb && (!useLinks.length || useEp !== (episode ?? 1)));
@@ -1385,7 +1388,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
       if (b === '4k') c4k++;
       else if (b === '1080') c1080++;
       else if (b === '720') c720++;
-      if (base[i].meta?.hdr) cHdr++;
+      if (streamHdrTag(base[i])) cHdr++;
       if (base[i].meta?.cached) cCached++;
     }
     return { all: base.length, '4k': c4k, '1080': c1080, '720': c720, hdr: cHdr, cached: cCached };
@@ -1399,7 +1402,8 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
       quality: picker.filter,
       provider: picker.provider,
       sort: picker.sort,
-      profile: autoPlayProfile
+      profile: autoPlayProfile,
+      maxQuality: Number(lsGet('easyplay.maxQuality', '0')) || 0
     }),
     [picker.streams, picker.filter, picker.provider, picker.sort, autoPlayProfile]
   );

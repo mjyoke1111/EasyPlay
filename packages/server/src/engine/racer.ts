@@ -366,11 +366,20 @@ export class StreamRacer {
     return site.has4k || peak >= 2100 ? 2160 : peak || 1080;
   }
 
-  private canUpgrade(sites: RaceSiteInput[], height: number, cap: number, had4kSites?: boolean): boolean {
+  private canUpgrade(
+    sites: RaceSiteInput[],
+    height: number,
+    cap: number,
+    potentialOf: (site: RaceSiteInput) => number = (site) => this.sitePotential(site)
+  ): boolean {
     if (height >= 2160 || (cap > 0 && height >= cap)) return false;
-    if (height >= 1080 && (had4kSites || (cap > 0 && cap < 2160))) return false;
-    const minimum = height >= 1080 ? 2160 : height + 1;
-    return sites.some((s) => this.sitePotential(s) >= minimum && this.hostPriority(s.host, s) > -500);
+    const minimum =
+      height >= 1440 ? 2160 :
+      height >= 1080 ? 1440 :
+      height >= 720 ? 1080 :
+      height >= 480 ? 720 :
+      height + 1;
+    return sites.some((s) => potentialOf(s) >= minimum && this.hostPriority(s.host, s) > -500);
   }
 
   /** Probes candidate source hosts in parallel with SSRF checks to warm cold-start RTT/liveness scoring. */
@@ -1000,7 +1009,7 @@ export class StreamRacer {
 
     const cacheQ = eligible[0].qualityHeight;
     if (hasVerified4kSites && !cached.had4kSites && cacheQ < 2160 && (!maxQuality || maxQuality >= 2160)) return null;
-    if (canUpgradeCached && cacheQ < 1080 && (!maxQuality || cacheQ < maxQuality)) return null;
+    if (canUpgradeCached) return null;
 
     if (age < RACE_CACHE_FRESH_ZERO_RTT_MS) {
       const winner = { ...eligible[0], elapsedMs: Math.max(1, Date.now() - startedAt), via: 'cache' as const };
@@ -1384,7 +1393,7 @@ export class StreamRacer {
     if (!c || Date.now() - c.at >= RACE_CACHE_TTL_MS) return { hasCached: false, cached: false };
     const hit = this.peekCached(cacheKey, req);
     if (!hit) return { hasCached: false, cached: false };
-    const canUpgrade = this.canUpgrade(req.sites ?? [], hit.winner.qualityHeight, raceQualityCap(req), c.had4kSites);
+    const canUpgrade = this.canUpgrade(req.sites ?? [], hit.winner.qualityHeight, raceQualityCap(req));
     return { hasCached: true, cached: !canUpgrade };
   }
 
@@ -1536,17 +1545,31 @@ export class StreamRacer {
     const maxQuality = raceQualityCap(req);
     const allow4k = maxQuality === 0 || maxQuality >= 2160;
     const deduped: RaceSiteInput[] = [];
+    const sitePotentials = new Map<RaceSiteInput, number>();
     const seenSite = new Set<string>();
     for (const s of req.sites ?? []) {
       if (!s || !HTTP_RE.test(s.url) || isBlockedUrlTarget(s.url, { allowLoopback })) continue;
       const item = { ...s, host: s.host || cleanHost(s.url) };
-      item.has4k = allow4k && this.sitePotential(item) >= 2160;
+      const potential = this.sitePotential(item);
+      item.has4k = allow4k && potential >= 2160;
       const k = siteKey(item);
       if (!seenSite.has(k)) {
         seenSite.add(k);
+        sitePotentials.set(item, potential);
         deduped.push(item);
       }
     }
+    const targetH = maxQuality > 0 ? Math.min(maxQuality, 1080) : 1080;
+    const peakH = maxQuality > 0 ? Math.min(maxQuality, 2160) : 2160;
+    const sitePotentialOf = (site: RaceSiteInput): number => sitePotentials.get(site) ?? this.sitePotential(site);
+    // True when a declared/known-healthy source could still deliver above `height` (capped by maxQuality).
+    const siteCanBeat = (height: number, excludeKey?: string): boolean =>
+      deduped.some(
+        (s) =>
+          siteKey(s) !== excludeKey &&
+          this.hostPriority(s.host, s) > -500 &&
+          Math.min(sitePotentialOf(s), peakH) > height
+      );
 
     let winnerSessionId = '';
     let tried = 0;
@@ -1624,12 +1647,22 @@ export class StreamRacer {
       const currentHad4kSites = deduped.some(isHealthy4kSite);
 
       const interleave4kSlots = (list: RaceSiteInput[], reserveTop?: number, winSize = 4): RaceSiteInput[] => {
-        if ((maxQuality > 0 && maxQuality < 2160) || list.length <= 1) return list;
-        const win = Math.min(winSize, list.length);
+        if (list.length <= 1) return list;
         const healthyIndices: number[] = [];
         for (let idx = 0; idx < list.length; idx++) {
-          if (isHealthy4kSite(list[idx])) healthyIndices.push(idx);
+          const s = list[idx];
+          if (this.hostPriority(s.host, s) > -500 && Math.min(sitePotentialOf(s), peakH) >= 1440) {
+            healthyIndices.push(idx);
+          }
         }
+        if (!healthyIndices.length) return list;
+        // 4K first, then 1440p, preserving input order within each tier.
+        healthyIndices.sort((a, b) => {
+          const ha = Math.min(sitePotentialOf(list[a]), peakH) >= 2160 ? 1 : 0;
+          const hb = Math.min(sitePotentialOf(list[b]), peakH) >= 2160 ? 1 : 0;
+          return hb - ha || a - b;
+        });
+        const win = Math.min(winSize, list.length);
         const wantReserve = reserveTop ?? (win >= 4 && healthyIndices.length >= 3 ? 3 : 2);
         const target = Math.min(wantReserve, healthyIndices.length);
         if (target === 0) return list;
@@ -1641,7 +1674,9 @@ export class StreamRacer {
 
       if (!req.enumerate && cacheKey && !req.forceFresh && !ac.signal.aborted) {
         const cachedWinner = this.peekCached(cacheKey, req)?.winner;
-        const upgradePotential = cachedWinner && cachedWinner.qualityHeight < 1080 && this.canUpgrade(deduped, cachedWinner.qualityHeight, maxQuality);
+        const upgradePotential = cachedWinner
+          ? this.canUpgrade(deduped, cachedWinner.qualityHeight, maxQuality, sitePotentialOf)
+          : false;
         const hit = await this.checkCache(cacheKey, maxQuality, t0, ac.signal, allowLoopback, req.autoPlayProfile, currentHad4kSites, upgradePotential);
         if (hit) {
           return {
@@ -1667,9 +1702,6 @@ export class StreamRacer {
       let addonsPending = hasAddonTargets;
       let debridPending = hasDebridResolver;
       const bgPromises: Array<Promise<void>> = [];
-      const targetH = maxQuality > 0 ? Math.min(maxQuality, 1080) : 1080;
-      const peakH = maxQuality > 0 ? Math.min(maxQuality, 2160) : 2160;
-      const has4kPotential = currentHad4kSites || (allow4k && (hasAddonTargets || hasDebridResolver));
       const enumerate = Boolean(req.enumerate);
       const minQ = Number(req.minQuality ?? 0) || 0;
       const onlyQ = Array.isArray(req.onlyQualities) && req.onlyQualities.length ? req.onlyQualities : null;
@@ -1708,19 +1740,28 @@ export class StreamRacer {
           if (isAutoPlayProfileViolation(v, rawH, req.autoPlayProfile)) continue;
           const isInstantSource =
             v.via === 'http' || v.via === 'cache' || v.via === 'sticky' || this.stats.isDirectPlay(v.host);
-          const isPeak = v.qualityHeight >= peakH || (maxQuality > 0 && v.qualityHeight >= maxQuality);
-          const hasSite4kPotential = currentHad4kSites || (allow4k && debridPending);
-          const canInstantHd = !hasSite4kPotential && !addonsPending;
+          const isPeak = v.qualityHeight >= peakH;
+          // Only short-circuit when no still-pending source could deliver a higher tier above this candidate.
+          const canInstantHd =
+            !addonsPending &&
+            !(debridPending && peakH > v.qualityHeight) &&
+            !siteCanBeat(v.qualityHeight);
           const ok = isPeak
             ? true
             : debridBatch.instantEligibleUrls.has(v.url)
-              ? (canInstantHd && (v.qualityHeight >= targetH || (v.qualityHeight === 0 && !hasSite4kPotential && !addonsPending)))
+              ? (canInstantHd && (v.qualityHeight >= targetH || v.qualityHeight === 0))
               : isInstantSource
                 ? (!req.hdSettleMs && canInstantHd && v.qualityHeight >= targetH)
                 : (canInstantHd && v.qualityHeight >= targetH);
           if (ok && (!instant || v.score > instant.score)) instant = v;
         }
         if (!instant) return null;
+        // A higher-quality verified candidate (even if not instant-eligible) must never lose to a lower instant tier.
+        for (const cand of verified) {
+          if (cand === instant || cand.qualityHeight <= instant.qualityHeight) continue;
+          const candRawH = rawHeightByUrl.get(cand.url) ?? cand.qualityHeight;
+          if (!isAutoPlayProfileViolation(cand, candRawH, req.autoPlayProfile)) return null;
+        }
         const ordered = [...verified].sort((a, b) => b.score - a.score);
         const backups = ordered.filter((v) => v.url !== instant.url).slice(0, 4);
         this.putCache(cacheKey, instant, backups, allowLoopback, currentHad4kSites);
@@ -1768,6 +1809,8 @@ export class StreamRacer {
       const httpHitHosts = new Set<string>();
       const httpChallengedHosts = new Set<string>();
       const pendingSites = new Set<RaceSiteInput>();
+      const finishedSites = new Set<RaceSiteInput>();
+      const browserCapable = this.isBrowserAvailable();
       let httpPs: Array<Promise<void>> = [];
       const launchHttpTargets = (targets: RaceSiteInput[], totalCount: number): void => {
         if (!targets.length || ac.signal.aborted) return;
@@ -1793,6 +1836,8 @@ export class StreamRacer {
             }, () => undefined)
             .finally(() => {
               pendingSites.delete(item);
+              const ch = cleanHost(item.host);
+              if (!browserCapable || httpHitHosts.has(ch) || httpChallengedHosts.has(ch)) finishedSites.add(item);
               notifySettle?.();
             });
         });
@@ -1960,10 +2005,13 @@ export class StreamRacer {
             this.recordHostOutcome(match.host, 'win', stickyRace.cand.elapsedMs, stickyRace.cand.qualityHeight, stickyRace.cand.ttfbMs);
             const stickyRawH = rawHeightByUrl.get(stickyRace.cand.url) ?? stickyRace.cand.qualityHeight;
             const stickyBlocked = isAutoPlayProfileViolation(stickyRace.cand, stickyRawH, req.autoPlayProfile);
+            const stickyH = stickyRace.cand.qualityHeight;
+            const pendingCanBeatSticky = peakH > stickyH && (addonsPending || debridPending);
+            // Accept the sticky winner only when no pending/peer source could still deliver a higher tier.
             const stickyTooLow =
-              hasOthers &&
-              ((has4kPotential && stickyRace.cand.qualityHeight < peakH) ||
-                (!has4kPotential && (stickyRace.cand.qualityHeight > 0 ? stickyRace.cand.qualityHeight < targetH : addonsPending)));
+              (hasOthers && stickyH < targetH) ||
+              pendingCanBeatSticky ||
+              (hasOthers && siteCanBeat(stickyH, mKey));
             if (!stickyBlocked && !stickyTooLow) {
               const finalSticky = promoteWinnerSession(stickyRace.cand);
               this.putCache(cacheKey, finalSticky, [], allowLoopback, currentHad4kSites);
@@ -2017,7 +2065,6 @@ export class StreamRacer {
       }
 
       const browserCap = enumerate ? 10 : 12;
-      const browserCapable = this.isBrowserAvailable();
 
       // Give fast HTTP extraction a brief head-start so instant HTTP winners avoid opening
       // Chromium tabs; any unresolved or SPA targets remain at the head of browserQueue in priority order.
@@ -2086,13 +2133,20 @@ export class StreamRacer {
         const hasPending4kOrHd = (minRes: number): boolean => {
           if (minRes > peakH) return false;
           if ((addonsPending || debridPending) && minRes <= 2160) return true;
-          for (const site of pendingSites) if (this.sitePotential(site) >= minRes) return true;
-          for (const site of activeSites) if (this.sitePotential(site) >= minRes) return true;
+          for (const site of pendingSites) if (sitePotentialOf(site) >= minRes) return true;
+          for (const site of activeSites) if (sitePotentialOf(site) >= minRes) return true;
           for (let i = cursor; i < browserQueue.length; i++) {
             const bItem = browserQueue[i];
             const ch = cleanHost(bItem.host);
             if (httpHitHosts.has(ch) || httpChallengedHosts.has(ch)) continue;
-            if (this.sitePotential(bItem) >= minRes) return true;
+            if (sitePotentialOf(bItem) >= minRes) return true;
+          }
+          // Unlaunched tail sites cut off by the HTTP/browser queue caps can still supply a higher tier.
+          for (const site of remaining) {
+            if (finishedSites.has(site)) continue;
+            const ch = cleanHost(site.host);
+            if (httpHitHosts.has(ch) || httpChallengedHosts.has(ch)) continue;
+            if (Math.min(sitePotentialOf(site), peakH) >= minRes) return true;
           }
           return false;
         };
@@ -2101,10 +2155,21 @@ export class StreamRacer {
         const evaluateSettle = (): void => {
           if (raceDone || !verified.length) return;
           if (enumerate) {
-            if (verified.length >= enumTarget) { finishRace(); return; }
-            if (verified.length >= 2 && settleMode === 'none') {
+            const enumTop = pickTopScored(verified);
+            const pendingHigher = hasPending4kOrHd((enumTop?.qualityHeight ?? 0) + 1);
+            if (verified.length >= enumTarget && !pendingHigher) {
+              finishRace();
+              return;
+            }
+            if (verified.length >= 2 && !pendingHigher && settleMode === 'none') {
               settleMode = 'grace';
-              graceTimer = setTimeout(finishRace, 3_000);
+              graceTimer = setTimeout(() => {
+                graceTimer = null;
+                settleMode = 'none';
+                const t = pickTopScored(verified);
+                if (hasPending4kOrHd((t?.qualityHeight ?? 0) + 1)) return;
+                finishRace();
+              }, 3_000);
               graceTimer.unref?.();
             }
             return;
@@ -2124,22 +2189,24 @@ export class StreamRacer {
             rawHeightByUrl.get(top.url) ?? top.qualityHeight,
             req.autoPlayProfile
           );
-          if (!topViolatesProfile && (top.qualityHeight >= 2160 || (maxQuality > 0 && top.qualityHeight >= maxQuality))) {
+          const topH = top.qualityHeight;
+          // Any still-pending source could deliver a tier above the current top (bounded by maxQuality)?
+          const pendingHigher = hasPending4kOrHd(topH + 1);
+          if (!topViolatesProfile && topH >= peakH) {
             finishRace();
             return;
           }
           const isInstantFast =
             top.via === 'http' || top.via === 'cache' || top.via === 'sticky' || this.stats.isDirectPlay(top.host);
-          if (!topViolatesProfile && top.qualityHeight >= targetH && (isInstantFast || top.ttfbMs <= 2500)) {
-            const wait4k = hasPending4kOrHd(2160);
-            if (!wait4k && req.hdSettleMs === undefined) {
+          if (!topViolatesProfile && topH >= targetH && (isInstantFast || top.ttfbMs <= 2500)) {
+            if (!pendingHigher && req.hdSettleMs === undefined) {
               finishRace();
               return;
             }
             if (settleMode !== 'hd') {
               if (graceTimer) clearTimeout(graceTimer);
               settleMode = 'hd';
-              graceForHeight = top.qualityHeight;
+              graceForHeight = topH;
               this.triggerPrewarm(top, [], allowLoopback);
               const elapsed = Date.now() - t0;
               const waitMs = req.hdSettleMs !== undefined ? req.hdSettleMs : Math.min(3500, Math.max(1200, 7500 - elapsed));
@@ -2151,14 +2218,14 @@ export class StreamRacer {
             }
             return;
           }
-          if (!topViolatesProfile && top.qualityHeight >= 720 && req.graceMs === undefined) {
-            if (!hasPending4kOrHd(targetH)) {
+          if (!topViolatesProfile && topH >= 720 && req.graceMs === undefined) {
+            if (!pendingHigher) {
               finishRace();
               return;
             }
             if (settleMode === 'none') {
               settleMode = 'grace';
-              graceForHeight = top.qualityHeight;
+              graceForHeight = topH;
               const elapsed = Date.now() - t0;
               const waitMs = Math.min(2800, Math.max(1000, 6500 - elapsed));
               if (waitMs <= 0) finishRace();
@@ -2169,18 +2236,20 @@ export class StreamRacer {
             }
             return;
           }
+          if (!topViolatesProfile && !pendingHigher && req.graceMs === undefined) {
+            finishRace();
+            return;
+          }
           if (settleMode === 'none') {
             settleMode = 'grace';
-            graceForHeight = top.qualityHeight;
+            graceForHeight = topH;
             const elapsed = Date.now() - t0;
             const dynGrace =
               req.graceMs !== undefined
                 ? graceMs
-                : hasPending4kOrHd(2160)
+                : hasPending4kOrHd(peakH)
                   ? Math.min(2000, Math.max(800, 5500 - elapsed))
-                  : hasPending4kOrHd(Math.min(720, targetH))
-                    ? Math.min(2800, Math.max(1000, 6500 - elapsed))
-                    : (Date.now() - raceT0 > 2500 ? Math.min(graceMs, 400) : graceMs);
+                  : Math.min(2800, Math.max(1000, 6500 - elapsed));
             graceTimer = setTimeout(finishRace, dynGrace);
             graceTimer.unref?.();
           }
@@ -2227,14 +2296,15 @@ export class StreamRacer {
                   });
                 } finally {
                   activeSites.delete(item);
+                  finishedSites.add(item);
                   evaluateSettle();
                 }
               }
             } finally {
               activeWorkers = Math.max(0, activeWorkers - 1);
               if (!raceDone && !enumerate) {
-                if (settleMode === 'hd' && req.hdSettleMs === undefined && !hasPending4kOrHd(2160)) finishRace();
-                else if (settleMode === 'grace' && req.graceMs === undefined && !hasPending4kOrHd(graceForHeight >= 720 ? targetH : Math.min(720, targetH))) finishRace();
+                if (settleMode === 'hd' && req.hdSettleMs === undefined && !hasPending4kOrHd(graceForHeight + 1)) finishRace();
+                else if (settleMode === 'grace' && req.graceMs === undefined && !hasPending4kOrHd(graceForHeight + 1)) finishRace();
               }
             }
           })());

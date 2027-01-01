@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { isKidSafeTitle, type Brand as BrandInfo, type CatalogTitle } from '@easyplay/core';
 import { navigate } from '../store';
 import { PosterCard } from './catalog-cards';
 import { ChipBar, gridPrefetchMargin, useInfiniteSentinel } from './shared';
-import { useCatalogFeed, type CatalogFeed } from './catalog-feed';
+import { hasLoadableCatalogFeed, loadMoreCatalogFeeds, useCatalogFeed, type CatalogFeed } from './catalog-feed';
 import { BrandLogo, brandHubStyle } from '../brand-logos';
 
 const KIDS_PLATFORMS = new Set(['kids', 'kidseries']);
@@ -68,17 +68,6 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
     accept: (t) => t.type === 'series',
     fetchPage: (from) => api.catalog.list('series', `brand=${id}/series`, from)
   });
-  const movieMore = movieFeed.loadMore;
-  const seriesMore = seriesFeed.loadMore;
-  useEffect(() => {
-    if (enabledM && !movieFeed.loading && !movieFeed.done && !movieFeed.stalled && movieFeed.items.length === 0) movieMore();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabledM, movieFeed.items.length, movieFeed.loading, movieFeed.done, movieFeed.stalled]);
-  useEffect(() => {
-    if (enabledS && !seriesFeed.loading && !seriesFeed.done && !seriesFeed.stalled && seriesFeed.items.length === 0) seriesMore();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabledS, seriesFeed.items.length, seriesFeed.loading, seriesFeed.done, seriesFeed.stalled]);
-
   const rawMovies = movieFeed.items;
   const rawSeries = seriesFeed.items;
 
@@ -106,29 +95,31 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
     ...(kind !== 'series' ? [{ kind: 'movie' as const, feed: movieFeed }] : []),
     ...(kind !== 'movie' ? [{ kind: 'series' as const, feed: seriesFeed }] : [])
   ];
+  const pagerFeeds = feeds.map((f) => f.feed);
   const canLoadMore = feeds.some((f) => !f.feed.done);
   const stalled = feeds.filter((f) => f.feed.stalled);
   const loadingAny = feeds.some((f) => f.feed.loading);
-  const anyError = brandsError || (rawMovies.length === 0 && movieFeed.stalled) || (rawSeries.length === 0 && seriesFeed.stalled);
+  const canAutoLoad = hasLoadableCatalogFeed(pagerFeeds);
+  const anyError = brandsError || (!canAutoLoad && stalled.length > 0 && baseTitles.length === 0);
 
   const retryStalled = (): void => {
     for (const f of stalled) f.feed.retry();
   };
 
-  const loadMore = useCallback((): void => {
-    if (loadingAny || !canLoadMore || stalled.length > 0) return;
-    for (const f of feeds) if (!f.feed.done) f.feed.loadMore();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loadingAny, canLoadMore, stalled.length, kind]);
+  const loadMore = (): void => {
+    if (!canLoadMore) return;
+    loadMoreCatalogFeeds(pagerFeeds);
+  };
 
   // Sentinel auto-paging re-arms as the raw rows grow; a failed/stopped feed
-  // needs a manual retry (no infinite retry loop).
+  // needs a manual retry (no infinite retry loop), but a healthy sibling keeps
+  // paging even while the other sibling is stalled.
   useInfiniteSentinel(
     sentinelRef,
-    canLoadMore && !loadingAny && stalled.length === 0 && !anyError,
+    canAutoLoad && !brandsError,
     loadMore,
     gridPrefetchMargin(),
-    `${kind}|${rawMovies.length}|${rawSeries.length}|${group}|${brandInfo?.titles?.length ?? 0}`
+    `${kind}|${rawMovies.length}|${rawSeries.length}|${group}|${brandInfo?.titles?.length ?? 0}|${movieFeed.loading}|${seriesFeed.loading}|${movieFeed.stalled}|${seriesFeed.stalled}`
   );
 
   const groups = brandInfo?.groups ?? [];

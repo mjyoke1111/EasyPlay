@@ -1269,3 +1269,241 @@ test('standalone upgrades cached 480p to delayed HD and declared UHD, with bound
     g.window = origWindow;
   }
 });
+test('quality-first race: delayed 1440p site beats fast 1080p, and maxQuality=1080 cap settles fast at 1080p', async () => {
+  const g = globalThis as unknown as { fetch: typeof fetch; window?: unknown };
+  const origFetch = g.fetch;
+  const origWindow = g.window;
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  g.window = {
+    setTimeout: (fn: () => void, ms: number) => {
+      const t = setTimeout(fn, ms);
+      (t as { unref?: () => void }).unref?.();
+      timers.push(t);
+      return t;
+    },
+    clearTimeout: (t: ReturnType<typeof setTimeout>) => clearTimeout(t)
+  };
+  g.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const makeRes = (status: number, body: string) =>
+      ({ ok: status >= 200 && status < 300, status, text: async () => body }) as unknown as Response;
+    if (url.includes('fast-1080q.example/e')) {
+      return makeRes(200, '<html><video src="https://cdn.race-quality.example/movie-1080p.mp4"></video></html>');
+    }
+    if (url.includes('slow-1440q.example/e')) {
+      return await new Promise<Response>((resolve) => {
+        const t = setTimeout(() => resolve(makeRes(200, '<html><video src="https://cdn.race-quality.example/master-1440.m3u8"></video></html>')), 160);
+        (t as { unref?: () => void }).unref?.();
+        timers.push(t);
+        init?.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(makeRes(404, '')); }, { once: true });
+      });
+    }
+    if (url === 'https://cdn.race-quality.example/master-1440.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=2560x1440\n1440-v.m3u8\n');
+    }
+    if (url === 'https://cdn.race-quality.example/1440-v.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:1800.0,\nseg.ts\n#EXT-X-ENDLIST\n');
+    }
+    return makeRes(404, '');
+  }) as typeof fetch;
+  try {
+    const sites = [
+      { url: 'https://slow-1440q.example/e', host: 'slow-1440q.example', maxHeight: 1440 },
+      { url: 'https://fast-1080q.example/e', host: 'fast-1080q.example' }
+    ];
+    const res = (await handleRaceRoutes('/api/site/race', 'POST', {
+      cacheKey: 'sa-quality-1440-beats-fast-1080', forceFresh: true, sites
+    })) as { ok: boolean; winner?: { host: string; qualityHeight: number } };
+    assert.equal(res.ok, true);
+    assert.equal(res.winner?.host, 'slow-1440q.example', 'delayed 1440p must beat fast 1080p');
+    assert.equal(res.winner?.qualityHeight, 1440);
+
+    const t0 = Date.now();
+    const capped = (await handleRaceRoutes('/api/site/race', 'POST', {
+      cacheKey: 'sa-quality-1440-capped-1080', forceFresh: true, maxQuality: 1080, sites
+    })) as { ok: boolean; winner?: { host: string; qualityHeight: number } };
+    const elapsed = Date.now() - t0;
+    assert.equal(capped.ok, true);
+    assert.equal(capped.winner?.host, 'fast-1080q.example');
+    assert.equal(capped.winner?.qualityHeight, 1080);
+    assert.ok(elapsed < 400, `cap should not wait for higher 1440p site, took ${elapsed}ms`);
+  } finally {
+    for (const t of timers) clearTimeout(t);
+    g.fetch = origFetch;
+    g.window = origWindow;
+  }
+});
+
+test('site race verifies beyond the first two URL-ranked streams and settles as soon as a 4K manifest is viable', async () => {
+  const g = globalThis as unknown as { fetch: typeof fetch; window?: unknown };
+  const origFetch = g.fetch;
+  const origWindow = g.window;
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  g.window = {
+    setTimeout: (fn: () => void, ms: number) => {
+      const t = setTimeout(fn, ms);
+      (t as { unref?: () => void }).unref?.();
+      timers.push(t);
+      return t;
+    },
+    clearTimeout: (t: ReturnType<typeof setTimeout>) => clearTimeout(t)
+  };
+  g.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const makeRes = (status: number, body: string) =>
+      ({ ok: status >= 200 && status < 300, status, text: async () => body }) as unknown as Response;
+    if (url.includes('verify-4kq.example/e')) {
+      return makeRes(200, '<html><body>'
+        + '<video src="https://cdn.verify-4kq.example/one.m3u8"></video>'
+        + '<video src="https://cdn.verify-4kq.example/two.m3u8"></video>'
+        + '<video src="https://cdn.verify-4kq.example/three.m3u8"></video>'
+        + '<video src="https://cdn.verify-4kq.example/four.m3u8"></video>'
+        + '</body></html>');
+    }
+    if (url === 'https://cdn.verify-4kq.example/one.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\none-v.m3u8\n');
+    }
+    if (url === 'https://cdn.verify-4kq.example/one-v.m3u8' || url === 'https://cdn.verify-4kq.example/two-v.m3u8' || url === 'https://cdn.verify-4kq.example/three-v.m3u8' || url === 'https://cdn.verify-4kq.example/four-v.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:1800.0,\nseg.ts\n#EXT-X-ENDLIST\n');
+    }
+    if (url === 'https://cdn.verify-4kq.example/two.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\ntwo-v.m3u8\n');
+    }
+    if (url === 'https://cdn.verify-4kq.example/three.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=14000000,RESOLUTION=3840x2160\nthree-v.m3u8\n');
+    }
+    if (url === 'https://cdn.verify-4kq.example/four.m3u8') {
+      return await new Promise<Response>((resolve) => {
+        const t = setTimeout(() => resolve(makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=854x480\nfour-v.m3u8\n')), 1500);
+        (t as { unref?: () => void }).unref?.();
+        timers.push(t);
+        init?.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(makeRes(404, '')); }, { once: true });
+      });
+    }
+    return makeRes(404, '');
+  }) as typeof fetch;
+  try {
+    const t0 = Date.now();
+    const res = (await handleRaceRoutes('/api/site/race', 'POST', {
+      cacheKey: 'sa-verify-all-streams-4k', forceFresh: true,
+      sites: [{ url: 'https://verify-4kq.example/e', host: 'verify-4kq.example', maxHeight: 2160 }]
+    })) as { ok: boolean; winner?: { host: string; qualityHeight: number; qualityLabel: string } };
+    const elapsed = Date.now() - t0;
+    assert.equal(res.ok, true);
+    assert.equal(res.winner?.qualityHeight, 2160, '4K manifest three.m3u8 must be verified instead of stopping at first two streams');
+    assert.equal(res.winner?.qualityLabel, '4K');
+    assert.ok(elapsed < 700, `expected immediate settle on viable 4K without waiting for hung 480p sibling (<700ms), got ${elapsed}ms`);
+  } finally {
+    for (const t of timers) clearTimeout(t);
+    g.fetch = origFetch;
+    g.window = origWindow;
+  }
+});
+test('standalone racer prefers in-cap 720p over over-cap 4K addon under maxQuality=1080', async () => {
+  const g = globalThis as unknown as { fetch: typeof fetch; window?: unknown };
+  const origFetch = g.fetch;
+  const origWindow = g.window;
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  g.window = {
+    setTimeout: (fn: () => void, ms: number) => {
+      const t = setTimeout(fn, ms);
+      (t as { unref?: () => void }).unref?.();
+      timers.push(t);
+      return t;
+    },
+    clearTimeout: (t: ReturnType<typeof setTimeout>) => clearTimeout(t)
+  };
+  g.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('cap-addon.example/stream/')) {
+      return new Response(JSON.stringify({
+        streams: [
+          { name: '4K DV', title: '2160p HDR', url: 'https://cdn.cap.example/4k.m3u8' },
+          { name: '720p', title: '720p WEB-DL', url: 'https://cdn.cap.example/720.m3u8' }
+        ]
+      }), { status: 200 });
+    }
+    return new Response('', { status: 404 });
+  }) as typeof fetch;
+  try {
+    const res = (await handleRaceRoutes('/api/site/race', 'POST', {
+      cacheKey: 'sa-cap-filter-720-over-4k', forceFresh: true, enumerate: true, maxResults: 8,
+      imdb: 'tt1234567', mediaType: 'movie', streamAddons: ['https://cap-addon.example'],
+      sites: [], maxQuality: 1080
+    })) as { ok: boolean; winner?: { url: string; qualityHeight: number } };
+    assert.equal(res.ok, true);
+    assert.equal(res.winner?.url, 'https://cdn.cap.example/720.m3u8', 'in-cap 720p must outrank over-cap 4K');
+    assert.equal(res.winner?.qualityHeight, 720);
+  } finally {
+    for (const t of timers) clearTimeout(t);
+    memTextCache.clear();
+    g.fetch = origFetch;
+    g.window = origWindow;
+  }
+});
+
+test('standalone racer upgrades cached 1080p to healthy 1440p even when cached race had 4K contenders', async () => {
+  const g = globalThis as unknown as { fetch: typeof fetch; window?: unknown };
+  const origFetch = g.fetch;
+  const origWindow = g.window;
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  g.window = {
+    setTimeout: (fn: () => void, ms: number) => {
+      const t = setTimeout(fn, ms);
+      (t as { unref?: () => void }).unref?.();
+      timers.push(t);
+      return t;
+    },
+    clearTimeout: (t: ReturnType<typeof setTimeout>) => clearTimeout(t)
+  };
+  const makeRes = (status: number, body: string) =>
+    ({ ok: status >= 200 && status < 300, status, text: async () => body }) as unknown as Response;
+  g.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('cached-1080u.example/e')) {
+      return makeRes(200, '<html><video src="https://cdn.upgrade-u.example/movie-1080p.mp4"></video></html>');
+    }
+    if (url.includes('dead-4ku.example/e')) {
+      return makeRes(404, '');
+    }
+    if (url.includes('healthy-1440u.example/e')) {
+      return await new Promise<Response>((resolve) => {
+        const t = setTimeout(() => resolve(makeRes(200, '<html><video src="https://cdn.upgrade-u.example/master-1440.m3u8"></video></html>')), 140);
+        (t as { unref?: () => void }).unref?.();
+        timers.push(t);
+        init?.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(makeRes(404, '')); }, { once: true });
+      });
+    }
+    if (url === 'https://cdn.upgrade-u.example/master-1440.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=2560x1440\n1440-v.m3u8\n');
+    }
+    if (url === 'https://cdn.upgrade-u.example/1440-v.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:1800.0,\nseg.ts\n#EXT-X-ENDLIST\n');
+    }
+    return makeRes(404, '');
+  }) as typeof fetch;
+  try {
+    const key = 'sa-cached-1080-to-1440-had4k';
+    const hd = { url: 'https://cached-1080u.example/e', host: 'cached-1080u.example', maxHeight: 1080 };
+    const dead4k = { url: 'https://dead-4ku.example/e', host: 'dead-4ku.example', maxHeight: 2160, has4k: true };
+    const first = (await handleRaceRoutes('/api/site/race', 'POST', {
+      sites: [hd, dead4k], cacheKey: key, forceFresh: true
+    })) as { ok: boolean; winner?: { host: string; qualityHeight: number } };
+    assert.equal(first.ok, true);
+    assert.equal(first.winner?.qualityHeight, 1080);
+    const upgraded = { url: 'https://healthy-1440u.example/e', host: 'healthy-1440u.example', maxHeight: 1440 };
+    const t0 = Date.now();
+    const second = (await handleRaceRoutes('/api/site/race', 'POST', {
+      sites: [hd, upgraded], cacheKey: key
+    })) as { ok: boolean; winner?: { host: string; qualityHeight: number }; fromCache?: boolean };
+    const elapsed = Date.now() - t0;
+    assert.equal(second.ok, true);
+    assert.equal(second.winner?.host, 'healthy-1440u.example', 'healthy 1440p must upgrade a cached 1080p with prior 4K contenders');
+    assert.equal(second.winner?.qualityHeight, 1440);
+    assert.ok(elapsed >= 110, `expected cache miss/upgrade to wait for delayed 1440p, got ${elapsed}ms`);
+  } finally {
+    for (const t of timers) clearTimeout(t);
+    g.fetch = origFetch;
+    g.window = origWindow;
+  }
+});

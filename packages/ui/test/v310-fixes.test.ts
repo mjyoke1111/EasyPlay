@@ -114,14 +114,17 @@ test('per-title audio/subtitle preference memory, Home swipe and MUBI platform a
   assert.match(catalogCore, /\['mbi', 'MUBI', '#6F9BFF', ''\]/);
 });
 
-test('film series, anime genres, Continue grid, site player modes, pinch and X reels are wired', () => {
+test('film series, unified catalog listings/genres, Continue grid, site player modes, pinch and X reels are wired', () => {
   const coreCatalog = readSrc('../core/src/catalog.ts');
   assert.match(coreCatalog, /export const ANIME_GENRES = \[/);
   assert.equal((coreCatalog.match(/'[^']+'/g) || []).length > 0, true);
   const seriesRail = readSrc('src/screens/series-rail.tsx');
   assert.match(seriesRail, /api\.catalog\.brands\(platform\)/);
-  assert.match(readSrc('src/screens/catalog.tsx'), /SeriesRail platform="filmseries"/);
-  assert.match(readSrc('src/screens/catalog.tsx'), /SeriesRail platform="matureseries"/);
+  const catalog = readSrc('src/screens/catalog.tsx');
+  assert.match(catalog, /const LISTINGS = \[[\s\S]*Popular[\s\S]*Latest[\s\S]*Top rated[\s\S]*Classics/);
+  assert.match(catalog, /ANIME_GENRES/);
+  assert.doesNotMatch(catalog, /SeriesRail platform="filmseries"/);
+  assert.doesNotMatch(catalog, /SeriesRail platform="matureseries"/);
   assert.match(readSrc('src/screens/kids.tsx'), /SeriesRail platform="kidseries"/);
   assert.match(readSrc('src/screens/search.tsx'), /Film series/);
   assert.match(readSrc('src/screens/continue.tsx'), /ContinueScreen/);
