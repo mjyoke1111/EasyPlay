@@ -142,8 +142,20 @@ PROFILES_XML="${HOME}/tizen-studio-data/profile/profiles.xml"
 mkdir -p "$CERT_DIR"
 
 cert_log="${OUT_DIR}/tizen-certificate.log"
+dump_cert_error() {
+  echo "[tizen-10] --- certificate generator diagnostics ---"
+  local cli_log
+  for cli_log in "${HOME}/.tizen/cli.log" "${HOME}/tizen-studio-data/cli.log" "${TIZEN_HOME}/cli.log"; do
+    [ -f "$cli_log" ] || continue
+    echo "--- $cli_log (tail 40) ---"
+    tail -40 "$cli_log"
+  done
+  ls -la "${CERT_DIR}" || true
+  echo "[tizen-10] --- end certificate diagnostics ---"
+}
 if ! tizen certificate -a EasyPlayCI -p "$CERT_PASS" -c US -s CA -ct SanFrancisco -o EasyPlay -n "EasyPlay CI" -e "ci@easyplay.app" -f EasyPlayCI 2>&1 | tee "$cert_log"; then
   echo "[tizen-10] tizen certificate failed; restarting the keyring and retrying once"
+  dump_cert_error
   start_keyring
   tizen certificate -a EasyPlayCI -p "$CERT_PASS" -c US -s CA -ct SanFrancisco -o EasyPlay -n "EasyPlay CI" -e "ci@easyplay.app" -f EasyPlayCI 2>&1 | tee -a "$cert_log" || true
 fi
@@ -153,7 +165,7 @@ if [ -z "$AUTHOR_P12" ]; then
   # Tizen signs WGTs with the profile's author key and the public distributor
   # certificate, so a keytool-generated PKCS12 with the same alias and password
   # works when the Tizen certificate generator cannot run.
-  echo "[tizen-10] WARNING: tizen certificate produced no author certificate; generating one with keytool"
+  echo "[tizen-10] WARNING: tizen certificate produced no author certificate; generating one with keytool (self-signed, so a Tizen emulator may reject the signature chain)"
   keytool_bin="${TIZEN_HOME}/jdk/bin/keytool"
   [ -x "$keytool_bin" ] || keytool_bin=keytool
   rm -f "${CERT_DIR}/EasyPlayCI.p12"
