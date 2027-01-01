@@ -196,8 +196,15 @@ AUTHOR_P12=$(find "${HOME}/tizen-studio-data" -name 'EasyPlayCI.p12' | head -1)
 # ships inside Tizen Studio (with its published password), the generator signs
 # the author certificate with it, and that chain is what the emulator trusts.
 make_author_cert() {
-  local dist_p12="${DIST_BASE}/sdk-public/tizen-distributor-signer-new.p12"
-  local dist_ca="${DIST_BASE}/sdk-public/tizen-distributor-ca-new.cer"
+  # Two public distributor pairs ship with Studio: the plain one and the "-new"
+  # one. The emulator only trusts chains that root in a CA it carries, so try
+  # the plain pair first and fall back to "-new".
+  local dist_p12="${DIST_BASE}/sdk-public/tizen-distributor-signer.p12"
+  local dist_ca="${DIST_BASE}/sdk-public/tizen-distributor-ca.cer"
+  if [ "${TIZEN_DIST_NEW:-0}" = "1" ]; then
+    dist_p12="${DIST_BASE}/sdk-public/tizen-distributor-signer-new.p12"
+    dist_ca="${DIST_BASE}/sdk-public/tizen-distributor-ca-new.cer"
+  fi
   local work flags
   work="$(mktemp -d)"
   # Tizen ships the distributor keystore with its old RC2/3DES PKCS12 encryption,
