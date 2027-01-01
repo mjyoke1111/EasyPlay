@@ -1,4 +1,4 @@
-import { Suspense, lazy, memo, useEffect, useState, type MutableRefObject, type RefObject } from 'react';
+import { Suspense, lazy, memo, useCallback, useEffect, useRef, useState, type MutableRefObject, type RefObject } from 'react';
 import type { CatalogEpisode, CatalogTitle, PlayerBarControlId, SiteSubtitle } from '@easyplay/core';
 import type { Level } from 'hls.js';
 import type { PlayerRequest, SiteSnapshot } from '../api';
@@ -195,6 +195,22 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
   });
   const toggleMenu = (target: PlayerMenu): void => p.setMenu(p.menu === target ? 'none' : target);
   const visiblePins = getVisiblePlayerBarPins(p.barPins, { isTvClassic: p.isTvClassic, live: p.live });
+
+  // Stable handlers so memoized overlays skip re-renders on 4 Hz time updates.
+  const pRef = useRef(p);
+  pRef.current = p;
+  const closeParty = useCallback(() => pRef.current.setPartyOpen(false), []);
+  const reopenParty = useCallback(() => pRef.current.setPartyOpen(true), []);
+  const partyTime = useCallback(() => pRef.current.lastTimeRef.current, []);
+  const syncParty = useCallback((targetSec: number, shouldPlay: boolean, rate: number) => {
+    const cur = pRef.current;
+    if (Math.abs(targetSec - cur.lastTimeRef.current) > 1.2) cur.mediaSeek(targetSec);
+    if (rate && Math.abs(rate - cur.speedRef.current) > 0.05) cur.setSpeed(rate);
+    if (shouldPlay && !cur.playingRef.current) cur.mediaPlay();
+    else if (!shouldPlay && cur.playingRef.current) cur.mediaPause();
+  }, []);
+  const closeEpg = useCallback(() => pRef.current.setEpgOpen(() => false), []);
+  const closeShortcuts = useCallback(() => pRef.current.setShortcutsOpen(false), []);
 
   type CornerBtnSpec = {
     cls?: string;
@@ -716,20 +732,15 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
         <Suspense fallback={null}>
           <LazyWatchPartyOverlay
             open={p.partyOpen}
-            onClose={() => p.setPartyOpen(false)}
-            onReopen={() => p.setPartyOpen(true)}
+            onClose={closeParty}
+            onReopen={reopenParty}
             onLeaveParty={p.onPartyExited}
             req={p.req}
             playing={p.playing}
-            getTime={() => p.lastTimeRef.current}
+            getTime={partyTime}
             speed={p.speed}
             onPartyChange={p.setPartyBadge}
-            onSyncApply={(targetSec, shouldPlay, rate) => {
-              if (Math.abs(targetSec - p.lastTimeRef.current) > 1.2) p.mediaSeek(targetSec);
-              if (rate && Math.abs(rate - p.speedRef.current) > 0.05) p.setSpeed(rate);
-              if (shouldPlay && !p.playingRef.current) p.mediaPlay();
-              else if (!shouldPlay && p.playingRef.current) p.mediaPause();
-            }}
+            onSyncApply={syncParty}
           />
         </Suspense>
       )}
@@ -738,7 +749,7 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
         <Suspense fallback={null}>
           <LazyMiniEpgDrawer
             open={p.epgOpen}
-            onClose={() => p.setEpgOpen(() => false)}
+            onClose={closeEpg}
             channels={p.siblingChannels}
             activeChannelId={p.req.channelId}
             activeUrl={p.req.url}
@@ -752,7 +763,7 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
           <LazyPlayerShortcutsOverlay
             open={p.shortcutsOpen}
             live={p.live}
-            onClose={() => p.setShortcutsOpen(false)}
+            onClose={closeShortcuts}
           />
         </Suspense>
       )}

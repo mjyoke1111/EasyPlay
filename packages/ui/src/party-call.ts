@@ -60,22 +60,22 @@ export function captureSupported(): boolean {
 
 function setTimer(fn: () => void, ms: number): number {
   if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') return Number(window.setTimeout(fn, ms));
-  return Number(globalThis.setTimeout(fn, ms));
+  return Number(setTimeout(fn, ms));
 }
 
 function clearTimer(id: number): void {
   if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') window.clearTimeout(id);
-  else globalThis.clearTimeout(id);
+  else clearTimeout(id);
 }
 
 function setPoll(fn: () => void, ms: number): number {
   if (typeof window !== 'undefined' && typeof window.setInterval === 'function') return Number(window.setInterval(fn, ms));
-  return Number(globalThis.setInterval(fn, ms));
+  return Number(setInterval(fn, ms));
 }
 
 function clearPoll(id: number): void {
   if (typeof window !== 'undefined' && typeof window.clearInterval === 'function') window.clearInterval(id);
-  else globalThis.clearInterval(id);
+  else clearInterval(id);
 }
 
 function waitIceComplete(pc: RTCPeerConnection, timeoutMs: number): Promise<void> {
@@ -115,6 +115,7 @@ export class PartyMeshCall {
   private readonly speakingLevels = new Map<string, number>();
   private readonly speakingTimers = new Map<string, number>();
   private readonly levelListeners = new Set<(levels: Record<string, number>) => void>();
+  private readonly levelIdListeners = new Map<string, Set<(level: number) => void>>();
   private readonly vadTimers = new Map<string, number>();
   private readonly statsActivePeers = new Set<string>();
   private sharedStatsTimer = 0;
@@ -162,6 +163,29 @@ export class PartyMeshCall {
     this.levelListeners.add(fn);
     try { fn(this.getLevelsSnapshot()); } catch { /* listener error */ }
     return () => { this.levelListeners.delete(fn); };
+  }
+
+  /** Subscribe to one participant's voice level without building or fanning out a full snapshot. */
+  subscribeLevel(id: string, fn: (level: number) => void): () => void {
+    let set = this.levelIdListeners.get(id);
+    if (!set) {
+      set = new Set();
+      this.levelIdListeners.set(id, set);
+    }
+    set.add(fn);
+    try { fn(this.getSpeakingLevel(id)); } catch { /* listener error */ }
+    return () => {
+      const cur = this.levelIdListeners.get(id);
+      if (!cur) return;
+      cur.delete(fn);
+      if (!cur.size) this.levelIdListeners.delete(id);
+    };
+  }
+
+  private emitLevel(id: string, level: number): void {
+    const set = this.levelIdListeners.get(id);
+    if (!set || !set.size) return;
+    for (const fn of set) { try { fn(level); } catch { /* listener error */ } }
   }
 
   private emitLevels(): void {
@@ -224,6 +248,7 @@ export class PartyMeshCall {
     if (levelChanged || speakingFlipped) {
       if (next === 0) this.lastEmittedLevels.delete(id);
       else this.lastEmittedLevels.set(id, next);
+      this.emitLevel(id, next);
       this.emitLevels();
     }
   }
@@ -238,6 +263,7 @@ export class PartyMeshCall {
     const hadLevel = this.speakingLevels.delete(id) || this.lastEmittedLevels.delete(id);
     const hadSpeaking = this.speakingIds.delete(id);
     if (hadSpeaking) this.emit();
+    if (hadLevel) this.emitLevel(id, 0);
     if (hadLevel || hadSpeaking) this.emitLevels();
   }
 
@@ -471,6 +497,8 @@ export class PartyMeshCall {
     this.rawWebLevels.clear();
     this.rawStatsLevels.clear();
     this.lastEmittedLevels.clear();
+    for (const id of [...this.levelIdListeners.keys()]) this.emitLevel(id, 0);
+    this.levelIdListeners.clear();
     this.emitLevels();
     this.levelListeners.clear();
     if (this.vadCtx) { try { void Promise.resolve(this.vadCtx.close()).catch(() => undefined); } catch { /* ignore */ } this.vadCtx = null; }

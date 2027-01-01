@@ -4,6 +4,7 @@ import {
   cleanHost,
   DEFAULT_PLAYER_BAR_PINS,
   detectStreamType,
+  isAudioLabel,
   normalizePlayerBarPins,
   normalizeVideoHeight,
   PLAYER_BAR_CONTROL_IDS,
@@ -332,6 +333,56 @@ export function formatAudioBadge(lang?: string, name?: string, fallback = 'AUD')
     if (alnum.length >= 2) return alnum.slice(0, 3).toUpperCase();
   }
   return fallback;
+}
+
+const QUALITY_LABEL_RE = /^(\d{3,4}[pi](\d{2})?|4k|8k|2k|uhd|fhd|hd|sd|auto(\s*\(.*\))?|original|full\s*hd|high|medium|low|best|worst|source)$/i;
+const SERVER_LABEL_RE = /\.(com|net|org|io|tv|me|to|cc|xyz|vip|top|site|club|live|pro|info|co)$|^server\s*\d|^srv\s*\d|^vids?stream|^filemoon|^streamtape|^mp4upload|^dood/i;
+
+/** "1. Hindi" / "2) English" -> "Hindi" / "English" so language badges never show a list number. */
+export const cleanAudioLabel = (label: string): string => (label ?? '').trim().replace(/^\d+\s*[.)\-:]\s*/, '');
+
+export const looksLikeQualityOrServer = (label: string): boolean => {
+  const v = (label ?? '').trim();
+  return QUALITY_LABEL_RE.test(v) || SERVER_LABEL_RE.test(v);
+};
+
+export interface PageServerLike {
+  k: string;
+  label: string;
+  kind: string;
+  on?: boolean;
+}
+
+export interface PageServerOptions<T extends PageServerLike> {
+  qualities: T[];
+  dubs: T[];
+  currentDub: T | undefined;
+  activeServerCount: number;
+  activeServerLabel: string;
+}
+
+/** Single pass over a site's server list instead of four filter/find passes per render. */
+export function derivePageServerOptions<T extends PageServerLike>(servers: readonly T[]): PageServerOptions<T> {
+  const qualities: T[] = [];
+  const dubs: T[] = [];
+  let currentDub: T | undefined;
+  let activeServerCount = 0;
+  let activeServerLabel = '';
+  let activeServerFound = false;
+  for (let i = 0; i < servers.length; i++) {
+    const s = servers[i];
+    if (s.kind === 'q') qualities.push(s);
+    else if (s.kind === 'a') {
+      if (isAudioLabel(cleanAudioLabel(s.label)) && !looksLikeQualityOrServer(s.label)) {
+        dubs.push(s);
+        if (!currentDub || (s.on && !currentDub.on)) currentDub = s;
+      }
+    } else if (s.kind === 's') {
+      activeServerCount += 1;
+      if (s.on && !activeServerFound) { activeServerFound = true; activeServerLabel = s.label; }
+    }
+  }
+  return { qualities, dubs, currentDub, activeServerCount, activeServerLabel };
 }
 
 export function formatQualityBadge(opts: {

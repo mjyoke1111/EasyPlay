@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type JSX, type React
 import type HlsType from 'hls.js';
 import type { Level } from 'hls.js';
 import {
-  api, clientIdentity, desktopBridge, getPlatformInfo, isStandaloneMode, nativeAndroidBridge, peekCache, playUrl, screenClients,
+  api, clientIdentity, desktopBridge, getPlatformInfo, isStandaloneMode, nativeAndroidBridge, playUrl, screenClients,
   type CastDeviceInfo, type PlayerRequest, type RaceResult, type SiteSnapshot
 } from './api';
 import { SUB_STYLE_KEY, loadSubStyle, useTheme, type SubStyle } from './theme';
@@ -12,7 +12,7 @@ import type {
 } from '@easyplay/core';
 import {
   cleanHost, cleanSubtitleQuery, continueTitle, decodeSubtitleBytes, detectStreamType,
-  findActiveSubtitleCue, inferHeightFromBandwidth, isAudioLabel, normalizeAndConvertSubtitleToVtt,
+  findActiveSubtitleCue, inferHeightFromBandwidth, normalizeAndConvertSubtitleToVtt,
   normalizePlayerBarPins, normalizeVideoHeight, parseStreamMetaTags, parseSubtitleCues, subLangMatches
 } from '@easyplay/core';
 import { IconBack, IconCheck } from './icons';
@@ -20,7 +20,7 @@ import { t } from './i18n';
 import { isLowMemoryTv } from './nav';
 import {
   AMBIENT_SAMPLE_MS, AMBIENT_STEP_MS, AmbientSampleBuffer, stepAmbientRgb,
-  AUDIO_DSP_DEFAULTS, AudioDspRack, EQ_PRESET_GAINS, EQ_PRESET_LABELS, VIDEO_DEFAULTS,
+  AudioDspRack, EQ_PRESET_GAINS, EQ_PRESET_LABELS, VIDEO_DEFAULTS,
   VIDEO_PRESETS, VIDEO_PRESET_LABELS, buildVideoCssFilter, formatBoostLabel, gammaExponent,
   isDspActive, isVideoEnhanceActive, loadAudioDsp, loadVideoEnhance, saveAudioDsp, saveVideoEnhance,
   sharpenMatrixValues, syncAndroidAudioDsp, syncAndroidVideoFilter, syncIosAudioDsp, syncIosVideoFilter,
@@ -38,8 +38,11 @@ import {
   PLAYER_BAR_PINS_KEY,
   buildExternalQuickActions,
   buildTimelineSegments,
+  cleanAudioLabel,
+  clampVal as clamp,
   computeStreamSpecMeta,
   computeVideoAspectStyle,
+  derivePageServerOptions,
   formatAudioBadge,
   formatNowPlayingMeta,
   isLocalOrBlobStreamUrl,
@@ -98,8 +101,6 @@ const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const SLEEP_PRESETS = [15, 30, 45, 60, 90];
 let persistedSleep: { mode: 'off' | 'timer' | 'end'; targetMs: number; presetMin: number } = { mode: 'off', targetMs: 0, presetMin: 0 };
 const RETRY_WAIT = [2000, 4000, 8000, 15000, 30000];
-const QUALITY_LABEL = /^(\d{3,4}[pi](\d{2})?|4k|8k|2k|uhd|fhd|hd|sd|auto(\s*\(.*\))?|original|full\s*hd|high|medium|low|best|worst|source)$/i;
-const SERVER_LABEL = /\.(com|net|org|io|tv|me|to|cc|xyz|vip|top|site|club|live|pro|info|co)$|^server\s*\d|^srv\s*\d|^vids?stream|^filemoon|^streamtape|^mp4upload|^dood/i;
 
 const AUDIO_LANG_ALIASES: Record<string, string[]> = {
   english: ['en', 'eng', 'english'], japanese: ['ja', 'jpn', 'japanese'], hindi: ['hi', 'hin', 'hindi'],
@@ -114,7 +115,6 @@ const MEDIA = {
   infoTizen: 457, captionTizen: 10221, menuTizen: 10133
 };
 
-const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v));
 function safeVideoPlay(v: HTMLVideoElement | null | undefined): void {
   if (!v) return;
   try {
@@ -239,18 +239,6 @@ function matchesAudioPref(pref: string, lang?: string, name?: string): boolean {
   if (!p) return false;
   const l = (lang ?? '').toLowerCase(), n = (name ?? '').toLowerCase();
   return (AUDIO_LANG_ALIASES[p] ?? [p]).some((term) => l === term || l.startsWith(`${term}-`) || n === term || n.includes(term));
-}
-
-const looksLikeQualityOrServer = (label: string): boolean => {
-  const v = (label ?? '').trim();
-  return QUALITY_LABEL.test(v) || SERVER_LABEL.test(v);
-};
-
-/** "1. Hindi" / "2) English" -> "Hindi" / "English" so language badges never show a list number. */
-const cleanAudioLabel = (label: string): string => (label ?? '').trim().replace(/^\d+\s*[.)\-:]\s*/, '');
-
-function parseVtt(text: string): Cue[] {
-  return parseSubtitleCues(text);
 }
 
 function fmt(sec: number): string {
@@ -745,7 +733,10 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const autoNextEpisodeRef = useRef(autoNextEpisode); autoNextEpisodeRef.current = autoNextEpisode;
   const onCloseRef = useRef(onClose); onCloseRef.current = onClose;
 
-  const { url, proxied } = playUrl(forcedProxy && !req.forceProxy ? { ...req, forceProxy: true } : req);
+  const { url, proxied } = useMemo(
+    () => playUrl(forcedProxy && !req.forceProxy ? { ...req, forceProxy: true } : req),
+    [req, forcedProxy]
+  );
   const urlRef = useRef(url); urlRef.current = url;
   const proxiedRef = useRef(proxied); proxiedRef.current = proxied;
   const siteServers = useStoreSelector(ui, (s) => s.siteServers);
@@ -915,12 +906,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       }
     }
     if (sleepModeRef.current === 'end') {
-      mediaPause();
-      sleepTargetMsRef.current = 0;
-      persistedSleep = { mode: 'off', targetMs: 0, presetMin: 0 };
-      setSleepMode('off'); setSleepPresetMin(0); setSleepRemainingSec(0); setUpNextSec(null);
-      bumpControlsRef.current(); setControlsVisible(true);
-      toast('Sleep timer — playback paused', 'info');
+      resetSleepOnPause();
     } else if (req.next) {
       const nextItem = req.next;
       onCloseRef.current();
@@ -940,7 +926,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     closeMenuAfter = false,
     slot: 'primary' | 'secondary' = 'primary'
   ): void => {
-    const parsed = parseVtt(vtt);
+    const parsed = parseSubtitleCues(vtt);
     if (slot === 'secondary') {
       const savedSecTiming = loadRememberedSubTiming(subVideoKeys(req), `sec:${subKey}`) ?? 0;
       secSubTimingRef.current = savedSecTiming;
@@ -1094,6 +1080,14 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     const cur = exoActiveRef.current || iosAvActiveRef.current ? lastTimeRef.current : (v?.currentTime ?? time);
     mediaSeek(cur + dir * step);
     showHud(dir > 0 ? 'Frame +1' : 'Frame −1');
+  };
+  const resetSleepOnPause = (): void => {
+    mediaPause();
+    sleepTargetMsRef.current = 0;
+    persistedSleep = { mode: 'off', targetMs: 0, presetMin: 0 };
+    setSleepMode('off'); setSleepPresetMin(0); setSleepRemainingSec(0); setUpNextSec(null);
+    bumpControlsRef.current(); setControlsVisible(true);
+    toast('Sleep timer — playback paused', 'info');
   };
 
   /* Download speed indicator while loading or buffering */
@@ -3492,15 +3486,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     const tick = (): void => {
       const left = Math.max(0, Math.ceil((sleepTargetMsRef.current - Date.now()) / 1000));
       if (left <= 0) {
-        sleepTargetMsRef.current = 0;
-        persistedSleep = { mode: 'off', targetMs: 0, presetMin: 0 };
-        setSleepRemainingSec(0);
-        setSleepPresetMin(0);
-        setSleepMode('off');
-        mediaPause();
-        bumpControlsRef.current();
-        setControlsVisible(true);
-        toast('Sleep timer — playback paused', 'info');
+        resetSleepOnPause();
       } else {
         setSleepRemainingSec(left);
       }
@@ -3602,34 +3588,35 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
   const onTimeUpdate = (): void => {
     const v = videoRef.current!;
+    const ct = v.currentTime;
     const nowMs = Date.now();
     if (controlsVisibleRef.current || nowMs - lastUiTimeRef.current >= 950) {
       lastUiTimeRef.current = nowMs;
-      setTime(v.currentTime);
+      setTime(ct);
     }
-    if (v.currentTime > 0 && !v.paused && (videoRef.current?.videoWidth || 0) > 0) {
+    if (ct > 0 && !v.paused && (v.videoWidth || 0) > 0) {
       setReady((r) => (r ? r : true));
-    } else if (!live && v.currentTime > 2.5 && !v.paused && (v.videoWidth === 0 && v.videoHeight === 0)
+    } else if (!live && ct > 2.5 && !v.paused && (v.videoWidth === 0 && v.videoHeight === 0)
       && !/\.(?:mp3|aac|flac|ogg|m4a|wav|opus)(?:$|[?#])/i.test(url) && !errorRef.current) {
       // Audio plays with zero decoded video frames -> fail over to compatible mirror instead of permanent black screen
       void handleFatalPlaybackErrorRef.current(undefined, 'Video decoder produced no frames', 'decode');
     }
-    lastTimeRef.current = v.currentTime; lastDurRef.current = v.duration || 0;
+    lastTimeRef.current = ct; lastDurRef.current = v.duration || 0;
     if (nowMs - lastMsPosUpdateRef.current >= 1000) { lastMsPosUpdateRef.current = nowMs; syncMediaSessionPosition(); }
-    const line = activeSubText(v, v.currentTime);
+    const line = activeSubText(v, ct);
     setSubText((cur) => (cur === line ? cur : line));
     if (secCuesRef.current.length) {
-      const secLine = findCueBinary(secCuesRef.current, v.currentTime - secSubTimingRef.current);
+      const secLine = findCueBinary(secCuesRef.current, ct - secSubTimingRef.current);
       setSecSubText((cur) => (cur === secLine ? cur : secLine));
     }
-    if (loopARef.current !== null && loopBRef.current !== null && loopBRef.current > loopARef.current && v.currentTime >= loopBRef.current) {
+    if (loopARef.current !== null && loopBRef.current !== null && loopBRef.current > loopARef.current && ct >= loopBRef.current) {
       v.currentTime = loopARef.current;
     }
-    if (!live && !trackedRef.current && v.duration > 0 && (req.imdb || req.tmdb) && v.currentTime / v.duration >= 0.8) {
+    if (!live && !trackedRef.current && v.duration > 0 && (req.imdb || req.tmdb) && ct / v.duration >= 0.8) {
       trackedRef.current = true;
       void api.tracking.mark({
         imdb: req.imdb, type: req.episode ? 'series' : 'movie', season: req.season, episode: req.episode,
-        anime: req.anime, progress: Math.round((v.currentTime / v.duration) * 100)
+        anime: req.anime, progress: Math.round((ct / v.duration) * 100)
       }).then(() => toast(t('pl.marked'), 'ok')).catch(() => undefined);
     }
   };
@@ -3971,11 +3958,15 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
   const hasNextBtn = !live && duration > 0 && Boolean(req.next || nextEp) && (atCredits || (duration - time < 30 && duration - time > 0));
   skipActionRef.current = hasSkipBtn ? triggerSkip : hasNextBtn ? triggerNextAction : null;
 
-  const pageServers = (siteNow?.servers?.length ? siteNow.servers : siteServers) ?? [];
+  const pageServers = useMemo(
+    () => (siteNow?.servers?.length ? siteNow.servers : siteServers) ?? [],
+    [siteNow?.servers, siteServers]
+  );
+  const pageServerOptions = useMemo(() => derivePageServerOptions(pageServers), [pageServers]);
   pageServersRef.current = pageServers; switchServerRef.current = switchServer;
-  const pageQualities = pageServers.filter((s) => s.kind === 'q');
-  const dubOptions = pageServers.filter((s) => s.kind === 'a' && isAudioLabel(cleanAudioLabel(s.label)) && !looksLikeQualityOrServer(s.label));
-  const currentDub = dubOptions.find((s) => s.on) ?? dubOptions[0];
+  const pageQualities = pageServerOptions.qualities;
+  const dubOptions = pageServerOptions.dubs;
+  const currentDub = pageServerOptions.currentDub;
   const audioFromPage = dubOptions.length >= 2 && (Boolean(req.anime) || audioTracks.length < 2);
   const currentAudioTrack = audioTracks[audioIdx >= 0 ? audioIdx : 0];
   const langLabelFull = cleanAudioLabel(audioFromPage ? (currentDub?.label ?? 'Sub') : (currentAudioTrack?.name ?? currentDub?.label ?? ''));
@@ -3999,7 +3990,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
 
   const seekPct = duration > 0 ? (time / duration) * 100 : 0;
   const bufPct = duration > 0 ? (buffered / duration) * 100 : 0;
-  const activePageSrv = pageServers.find((s) => s.on && s.kind === 's')?.label ?? '';
+  const activePageSrv = pageServerOptions.activeServerLabel;
   const hasHdrCap = Boolean(androidCaps?.hdr || tvCaps?.hdr);
   const currentActiveLevel = hlsRef.current?.currentLevel ?? dashRef.current?.getQualityFor?.('video') ?? -1;
   const { lvlHeight, qualityBadge, qualityLabel, streamSpecText } = computeStreamSpecMeta({
@@ -4026,7 +4017,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     cueSource ? `CC ${cueSource}` : '', activePageSrv, speed !== 1 ? `${speed}×` : ''
   ].filter(Boolean);
   const canShelf = Boolean(prevEp || nextEp || flatEpisodes.length > 0 || pageServers.length > 0 || moreLike.length > 0 || siblingChannels.length > 1);
-  const activeServerCount = pageServers.filter((s) => s.kind === 's').length;
+  const activeServerCount = pageServerOptions.activeServerCount;
   const effectiveSubText = subText || (menu === 'substyle' ? 'Subtitles show here' : '');
   const videoFilter = buildVideoCssFilter(effectiveVideoCfg, lowMemTv, 'ep-cinema-sharpen', 'ep-cinema-gamma');
   const videoAspectStyle = useMemo(() => {
@@ -4205,16 +4196,7 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           if (req.imdb) punch('stop');
           if (videoRef.current) saveContinueEntry(videoRef.current, true);
           if (sleepModeRef.current === 'end') {
-            if (videoRef.current) videoRef.current.pause();
-            sleepTargetMsRef.current = 0;
-            persistedSleep = { mode: 'off', targetMs: 0, presetMin: 0 };
-            setSleepMode('off');
-            setSleepPresetMin(0);
-            setSleepRemainingSec(0);
-            setUpNextSec(null);
-            bumpControlsRef.current();
-            setControlsVisible(true);
-            toast('Sleep timer — playback paused', 'info');
+            resetSleepOnPause();
             return;
           }
           if (req.next) {

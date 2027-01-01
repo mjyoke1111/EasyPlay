@@ -332,6 +332,7 @@ const VideoTile = memo(function VideoTile({
     }
     const initLvl = typeof call.getSpeakingLevel === 'function' ? call.getSpeakingLevel(levelId) : 0;
     applyLevel(initLvl);
+    if (typeof call.subscribeLevel === 'function') return call.subscribeLevel(levelId, applyLevel);
     return call.subscribeLevels((levels) => {
       applyLevel(levels[levelId] ?? 0);
     });

@@ -191,6 +191,11 @@ function clonePoll(poll: PartyPoll | null | undefined): PartyPoll | null {
   };
 }
 
+function sanitizeQueue(raw: unknown): PartyQueueItem[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((q) => q && isValidPartyUrl(String((q as { url?: unknown }).url ?? ''))) as PartyQueueItem[];
+}
+
 // ---------------- minimal MQTT 3.1.1 over WebSocket (QoS 0) ----------------
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -1870,7 +1875,7 @@ export class RelayRoom {
       if (env.host === true || !this.meta?.allowGuestControl) {
         if (!this.verifyHostFrame('all', env as unknown as Record<string, unknown>)) return;
       }
-      const safeQueue = Array.isArray(env.queue) ? env.queue.filter((q) => q && isValidPartyUrl(String(q.url ?? ''))) : [];
+      const safeQueue = sanitizeQueue(env.queue);
       if (this.meta) this.meta = { ...this.meta, queue: safeQueue };
       emit('easyplay:party-queue', { code: this.code, queue: safeQueue });
     } else if (env.k === 'media-change') {
@@ -1879,7 +1884,7 @@ export class RelayRoom {
       if (env.host === true || !this.meta?.allowGuestControl) {
         if (!this.verifyHostFrame('all', env as unknown as Record<string, unknown>)) return;
       }
-      const safeQueue = Array.isArray(env.queue) ? env.queue.filter((q) => q && isValidPartyUrl(String(q.url ?? ''))) : [];
+      const safeQueue = sanitizeQueue(env.queue);
       if (this.meta) {
         const nextMeta: RelayRoomMeta = { ...this.meta, title: env.title, url: env.url, type: env.type, queue: safeQueue };
         delete nextMeta.headers;
@@ -1943,7 +1948,7 @@ export class RelayRoom {
 // ---------------- public API (mirrors /api/party/* and WS party:* frames) ----------------
 const rooms = new Map<string, RelayRoom>();
 function roomFor(code: string): RelayRoom {
-  const c = code.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const c = normalizePartyCode(code);
   let r = rooms.get(c);
   if (!r) { r = new RelayRoom(c); rooms.set(c, r); }
   return r;
