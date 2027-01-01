@@ -89,6 +89,7 @@ const SEG_CACHE_MAX_ITEMS = 28;
 const SEG_CACHE_MAX_BYTES = 128 * 1024 * 1024;
 const SEG_MAX_SINGLE = 28 * 1024 * 1024;
 const HEAD_RANGE_RE = /^bytes\s+0-0\/(\d+)$/i;
+const M3U8_HEAD_RE = /^\s*#EXTM3U/;
 const IMMUTABLE_SEG_RE = /\.(ts|m4s|mp4|m4v|aac|m4a|vtt|srt)(\?|#|$)/i;
 const VIDEO_MP2T_RE = /^video\/mp2t/i;
 const LIVE_PREWARM_MANIFEST_TTL = 3_000;
@@ -145,8 +146,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
   let proxyMisses = 0;
   let avgSegFetchMs = 0;
 
-  const segKeyOf = (u: string, m: ReqMeta): string => `${u}\0${m.ua}\0${m.ref}\0${m.origin}\0${m.ck}`;
-  const manifestKeyOf = (u: string, m: ReqMeta): string => `${u}\0${m.ua}\0${m.ref}\0${m.origin}\0${m.ck}`;
+  const metaKeyOf = (u: string, m: ReqMeta): string => `${u}\0${m.ua}\0${m.ref}\0${m.origin}\0${m.ck}`;
   const seedKeyOf = (u: string, ck: string): string => `seed:${u}\0${ck}`;
 
   const putManifestCache = (
@@ -164,7 +164,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
   const prefetchSegment = (
     segUrl: string, m: ReqMeta, allowLoopback = false, opts?: { prewarmed?: boolean; signal?: AbortSignal }
   ): Promise<SegEntry | null> => {
-    const key = segKeyOf(segUrl, m);
+    const key = metaKeyOf(segUrl, m);
     const cached = segCache.get(key);
     if (cached) return Promise.resolve(cached);
     const existing = segInflight.get(key);
@@ -220,7 +220,7 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     const depth = adaptiveLookaheadDepth(cur.durMs);
     for (let i = 0; i < depth && cur; i++) {
       void prefetchSegment(cur.url, cur.meta, allowLoopback);
-      cur = nextSegMap.get(segKeyOf(cur.url, cur.meta));
+      cur = nextSegMap.get(metaKeyOf(cur.url, cur.meta));
     }
   };
 
@@ -231,10 +231,18 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
   ): Promise<void> => {
     const { initUrl, segUrls, avgDurMs, keyUrls } = extracted;
     const baseHost = hostOfUrl(finalUrl);
-    const metaFor = (u: string): ReqMeta => ({ ...m, ck: sameHostCookie(u, baseHost, m.ck) });
+    const metaCache = new Map<string, ReqMeta>();
+    const metaFor = (u: string): ReqMeta => {
+      let mm = metaCache.get(u);
+      if (!mm) {
+        mm = { ...m, ck: sameHostCookie(u, baseHost, m.ck) };
+        metaCache.set(u, mm);
+      }
+      return mm;
+    };
     const limit = Math.min(segUrls.length - 1, NEXT_SEG_MAX);
     for (let i = 0; i < limit; i++) {
-      setBoundedMap(nextSegMap, segKeyOf(segUrls[i], metaFor(segUrls[i])), { url: segUrls[i + 1], meta: metaFor(segUrls[i + 1]), durMs: avgDurMs }, NEXT_SEG_MAX);
+      setBoundedMap(nextSegMap, metaKeyOf(segUrls[i], metaFor(segUrls[i])), { url: segUrls[i + 1], meta: metaFor(segUrls[i + 1]), durMs: avgDurMs }, NEXT_SEG_MAX);
     }
     const criticalTasks: Array<Promise<SegEntry | null>> = [];
     if (keyUrls?.length) for (const ku of keyUrls) criticalTasks.push(prefetchSegment(ku, metaFor(ku), allowLoopback, opts));
@@ -279,10 +287,10 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     depth: number, allowLoopback = false, prewarmed = false, signal?: AbortSignal, onManifestCached?: () => void
   ): Promise<boolean> => {
     const clean = rawText.replace(/^\uFEFF/, '');
-    const cacheKey = manifestKeyOf(targetUrl, m);
+    const cacheKey = metaKeyOf(targetUrl, m);
     const seedKey = alsoSeedKey ? seedKeyOf(targetUrl, m.ck) : '';
     const childAllowLoopback = allowLoopback && isLoopbackUrl(targetUrl) && isLoopbackUrl(finalUrl);
-    if (clean.trimStart().startsWith('#EXTM3U')) {
+    if (M3U8_HEAD_RE.test(clean)) {
       const combined = rewriteAndExtractM3u8(rawText, finalUrl, m.ua, m.ref, m.origin, pin, m.ck);
       const keyUrls = extractHlsKeyUrls(rawText, finalUrl);
       const rewrittenText = combined.isMaster ? sortHlsMasterHighestFirst(combined.rewritten) : combined.rewritten;
@@ -328,8 +336,8 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
       return Promise.resolve(false);
     }
     const m = metaFromHeaders(reqHeaders);
-    const cacheKey = manifestKeyOf(targetUrl, m);
-    const segKey = segKeyOf(targetUrl, m);
+    const cacheKey = metaKeyOf(targetUrl, m);
+    const segKey = cacheKey;
     const chunk0Key = chunkKeyOf(segKey, 0);
 
     const existingManifest = manifestCache.get(cacheKey);
@@ -539,8 +547,8 @@ export function proxyHandler(log: Logger, dispatcherFor?: (host: string) => Disp
     const ref = String(req.query.ref ?? req.query.referer ?? '');
     const m: ReqMeta = { ua: String(req.query.ua ?? req.query.UA ?? ''), ref, origin: deriveOrigin(String(req.query.origin ?? ''), ref), ck: String(req.query.ck ?? '') };
     const pin = String(req.query.pin ?? '');
-    const cacheKey = manifestKeyOf(target, m);
-    const segKey = segKeyOf(target, m);
+    const cacheKey = metaKeyOf(target, m);
+    const segKey = cacheKey;
     const childAllowLoopback = allowLoopback && isLoopbackUrl(target);
     const recordRangeStat = (fromCache: boolean, prewarmed: boolean): void => {
       if (fromCache) { proxyHits += 1; ring.rangeHits += 1; if (prewarmed) ring.prewarmHits += 1; }

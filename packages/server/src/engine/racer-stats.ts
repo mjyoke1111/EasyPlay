@@ -25,10 +25,16 @@ export interface HostStatsStore {
 }
 
 const MAX_HOST_STATS = 512;
+const MAX_TOTAL_TRIALS = Math.floor(Number.MAX_SAFE_INTEGER / 2);
+
+function trialsOf(st: HostStats): number {
+  return safeFiniteNonNeg(st.wins, MAX_TRIAL_COUNT) + safeFiniteNonNeg(st.fails, MAX_TRIAL_COUNT);
+}
 
 export class HostStatsTracker {
   private readonly hostStats = new Map<string, HostStats>();
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private totalTrials = 0;
 
   constructor(
     private readonly getSiteRules: () => NonNullable<AppSettings['siteRules']>,
@@ -68,6 +74,15 @@ export class HostStatsTracker {
         ...(raw.directPlay === true ? { directPlay: true } : {})
       });
     }
+    let total = 0;
+    for (const st of this.hostStats.values()) {
+      total += trialsOf(st);
+      if (total > MAX_TOTAL_TRIALS) {
+        total = MAX_TOTAL_TRIALS;
+        break;
+      }
+    }
+    this.totalTrials = total;
   }
 
   private schedulePersist(): void {
@@ -107,6 +122,7 @@ export class HostStatsTracker {
 
   resetHostStats(): void {
     this.hostStats.clear();
+    this.totalTrials = 0;
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
@@ -164,7 +180,11 @@ export class HostStatsTracker {
         oldestKey = k;
       }
     }
-    if (oldestKey !== undefined) this.hostStats.delete(oldestKey);
+    if (oldestKey !== undefined) {
+      const removed = this.hostStats.get(oldestKey);
+      if (removed) this.totalTrials = Math.max(0, this.totalTrials - trialsOf(removed));
+      this.hostStats.delete(oldestKey);
+    }
   }
 
   recordHostProbe(host: string, ok: boolean, ms: number, challenged = false): void {
@@ -201,6 +221,7 @@ export class HostStatsTracker {
     const { h, st } = entry;
     const now = Date.now();
     st.lastSeenAt = now;
+    const trialsBefore = trialsOf(st);
     const alpha = 0.35;
     if (outcome === 'win') {
       st.wins = Math.min(MAX_TRIAL_COUNT, Math.floor(safeFiniteNonNeg(st.wins, MAX_TRIAL_COUNT)) + 1);
@@ -229,6 +250,7 @@ export class HostStatsTracker {
       const exp = Math.min(4, Math.max(0, st.fails - 1));
       st.cooldownUntil = now + Math.min(30, 2 * Math.pow(2, exp)) * 60_000;
     }
+    this.totalTrials = Math.min(MAX_TOTAL_TRIALS, Math.max(0, this.totalTrials + trialsOf(st) - trialsBefore));
     this.evictIfFull(h);
     this.hostStats.set(h, st);
     this.schedulePersist();
@@ -243,17 +265,10 @@ export class HostStatsTracker {
     const h = cleanHost(host);
     const now = Date.now();
     const st = this.hostStats.get(h);
-    if (this.isChallenged(host) || (st && (st.challengedUntil > now || st.cooldownUntil > now))) return -1000;
+    if (this.getSiteRules()[h]?.challenged || (st && (st.challengedUntil > now || st.cooldownUntil > now))) return -1000;
     if (st?.probeOk === false && st.probeAt && now - st.probeAt < 30 * 60_000) return -600;
 
-    let totalTrials = 0;
-    for (const s of this.hostStats.values()) {
-      totalTrials += safeFiniteNonNeg(s.wins, MAX_TRIAL_COUNT) + safeFiniteNonNeg(s.fails, MAX_TRIAL_COUNT);
-      if (totalTrials > Number.MAX_SAFE_INTEGER / 2) {
-        totalTrials = Math.floor(Number.MAX_SAFE_INTEGER / 2);
-        break;
-      }
-    }
+    const totalTrials = this.totalTrials;
     const logTerm = Math.log(Math.max(2, totalTrials + 2));
 
     const wins = st ? safeFiniteNonNeg(st.wins, MAX_TRIAL_COUNT) : 0;
@@ -315,8 +330,16 @@ export class HostStatsTracker {
   winRateFor(host: string): number {
     const rules = this.getSiteRules();
     const clean = cleanHost(host);
-    const stem = siteStem(clean);
-    const rule = rules[clean] ?? Object.entries(rules).find(([k]) => siteStem(k) === stem)?.[1];
+    let rule = rules[clean];
+    if (!rule) {
+      const stem = siteStem(clean);
+      for (const k in rules) {
+        if (Object.prototype.hasOwnProperty.call(rules, k) && siteStem(k) === stem) {
+          rule = rules[k];
+          break;
+        }
+      }
+    }
     const st = this.hostStats.get(clean);
     const wins = safeFiniteNonNeg(rule?.wins, MAX_TRIAL_COUNT) + safeFiniteNonNeg(st?.wins, MAX_TRIAL_COUNT);
     const fails = safeFiniteNonNeg(rule?.fails, MAX_TRIAL_COUNT) + safeFiniteNonNeg(st?.fails, MAX_TRIAL_COUNT);

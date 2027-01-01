@@ -40,17 +40,22 @@ export function isSafeKey(key: unknown, maxLen = 256): key is string {
   return typeof key === 'string' && key.length > 0 && key.length <= maxLen && !FORBIDDEN_KEYS.has(key);
 }
 
-function serverPolicy(opts?: SsrfOptions): IpBlockPolicy {
-  const envLoopback = opts?.allowEnvOverride !== false && process.env.EASYPLAY_ALLOW_LOOPBACK_PROXY === '1';
-  const envPrivate = opts?.allowEnvOverride !== false && process.env.EASYPLAY_ALLOW_PRIVATE_PROXY === '1';
-  return {
-    allowLoopback: Boolean(opts?.allowLoopback || envLoopback),
-    allowPrivate: Boolean(opts?.allowPrivate || envPrivate),
+const POLICIES: readonly IpBlockPolicy[] = [false, true].flatMap((allowLoopback) =>
+  [false, true].map((allowPrivate) => Object.freeze({
+    allowLoopback,
+    allowPrivate,
     blockAllNat64: true,
     blockMulticast: true,
     blockSiteLocal: true,
     blockEc2Imds: true
-  };
+  }))
+);
+
+function serverPolicy(opts?: SsrfOptions): IpBlockPolicy {
+  const envOk = opts?.allowEnvOverride !== false;
+  const allowLoopback = Boolean(opts?.allowLoopback || (envOk && process.env.EASYPLAY_ALLOW_LOOPBACK_PROXY === '1'));
+  const allowPrivate = Boolean(opts?.allowPrivate || (envOk && process.env.EASYPLAY_ALLOW_PRIVATE_PROXY === '1'));
+  return POLICIES[(allowLoopback ? 2 : 0) + (allowPrivate ? 1 : 0)];
 }
 
 /**
@@ -85,37 +90,41 @@ export function isLoopbackUrl(urlStr: string): boolean {
  * Validate an outbound URL string against SSRF (scheme, control chars, cloud metadata hostnames,
  * literal IPv4/IPv6/decimal/hex/octal/mapped/NAT64/link-local/private/loopback).
  */
-export function isBlockedUrlTarget(urlStr: string, opts?: SsrfOptions): string | null {
-  if (typeof urlStr !== 'string') return 'invalid URL';
+function checkUrlTarget(urlStr: string, opts?: SsrfOptions): { reason: string | null; parsed?: URL } {
+  if (typeof urlStr !== 'string') return { reason: 'invalid URL' };
   const trimmed = urlStr.trim();
-  if (!trimmed || CTRL_CHARS_RE.test(trimmed)) return 'invalid URL';
+  if (!trimmed || CTRL_CHARS_RE.test(trimmed)) return { reason: 'invalid URL' };
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return 'invalid URL';
+    return { reason: 'invalid URL' };
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return `only http(s) URLs are allowed (${parsed.protocol})`;
+    return { reason: `only http(s) URLs are allowed (${parsed.protocol})` };
   }
   const host = normalizeRawHost(parsed.hostname);
-  if (!host) return 'missing hostname';
+  if (!host) return { reason: 'missing hostname' };
 
   const policy = serverPolicy(opts);
   const hostReason = classifyHostname(host, policy);
-  if (hostReason) return hostReason;
+  if (hostReason) return { reason: hostReason };
   if (host.includes(':') || isIP(host) !== 0) {
-    return classifyIp(host, policy);
+    return { reason: classifyIp(host, policy), parsed };
   }
-  return null;
+  return { reason: null, parsed };
+}
+
+export function isBlockedUrlTarget(urlStr: string, opts?: SsrfOptions): string | null {
+  return checkUrlTarget(urlStr, opts).reason;
 }
 
 export const isBlockedProxyTarget = isBlockedUrlTarget;
 
 export function assertSafeUrl(urlStr: string, opts?: SsrfOptions): URL {
-  const blocked = isBlockedUrlTarget(urlStr, opts);
-  if (blocked) throw new SsrfError(blocked);
-  return new URL(urlStr.trim());
+  const { reason, parsed } = checkUrlTarget(urlStr, opts);
+  if (reason) throw new SsrfError(reason);
+  return parsed!;
 }
 
 /* -------------------------------------------------------------------------- DNS-Rebinding-Proof Safe Lookup */

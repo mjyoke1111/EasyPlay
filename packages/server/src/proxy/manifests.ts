@@ -20,7 +20,6 @@ export const MPD_EXT_RE = /\.mpd(\?|#|$)/i;
 export const MPD_TAG_RE = /<MPD\b/i;
 export const MPD_DYN_RE = /type\s*=\s*"dynamic"|minimumUpdatePeriod\s*=/i;
 export const MPD_HEAD_RE = /^<\?xml[\s\S]*?<MPD\b|^<MPD\b/i;
-export const HLS_ENDLIST_RE = /#EXT-X-ENDLIST\b|^\s*\uFEFF?#EXT-X-PLAYLIST-TYPE:\s*VOD\s*$/im;
 export const HLS_MASTER_RE = /#EXT-X-STREAM-INF\b/i;
 export const NEXT_SEG_MAX = 512;
 
@@ -38,6 +37,7 @@ const HLS_AVG_BW_ATTR_RE = /\bAVERAGE-BANDWIDTH=(\d+)/i;
 const HLS_CODECS_ATTR_RE = /\bCODECS="([^"]+)"/i;
 const HLS_AUDIO_ATTR_RE = /\bAUDIO="([^"]+)"/i;
 const HLS_GROUP_ID_RE = /\bGROUP-ID="([^"]+)"/i;
+const BOM_RE = /^\uFEFF/;
 
 const BASE_URL_RE = /<BaseURL\b[^>]*>([^<]+)<\/BaseURL>/i;
 const BASE_URL_G_RE = /<BaseURL\b([^>]*)>([^<]+)<\/BaseURL>/gi;
@@ -127,36 +127,23 @@ function proxyTail(ua: string, ref: string, origin = '', pin = '', ck = ''): str
   return s ? `&${s}` : '';
 }
 
-export function extractVodSegments(rawText: string, baseUrl: string): { initUrl: string | null; segUrls: string[]; avgDurMs: number } {
-  let initUrl: string | null = null;
-  const segUrls: string[] = [];
-  let durSum = 0;
-  let durCount = 0;
-  let targetDur = 0;
-  for (const rawLine of rawText.split(LINE_SPLIT_RE)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    if (line.charCodeAt(0) === 35 /* # */) {
-      if (!initUrl && EXT_X_MAP_RE.test(line)) {
-        const m = URI_ATTR_RE.exec(line);
-        if (m) initUrl = resolveAbsUrl(m[1], baseUrl);
-      } else {
-        const em = EXTINF_RE.exec(line);
-        if (em) {
-          const v = parseFloat(em[1]);
-          if (Number.isFinite(v) && v > 0) { durSum += v; durCount += 1; }
-        } else if (!targetDur) {
-          const tm = TARGET_DUR_RE.exec(line);
-          if (tm) targetDur = parseFloat(tm[1]) || 0;
-        }
-      }
-      continue;
-    }
-    const abs = resolveAbsUrl(line, baseUrl);
-    if (abs) segUrls.push(abs);
+function resolveProxyTarget(
+  raw: string,
+  baseUrl: string,
+  baseHost: string,
+  tailNoCk: string,
+  tailWithCk: string,
+  ck: string
+): { href: string; proxied: string } | null {
+  try {
+    const u = new URL(raw, baseUrl);
+    const href = u.toString();
+    if (!HTTP_RE.test(href)) return null;
+    const tail = ck && baseHost && u.hostname.toLowerCase() === baseHost ? tailWithCk : tailNoCk;
+    return { href, proxied: `/api/proxy?url=${encodeURIComponent(href)}${tail}` };
+  } catch {
+    return null;
   }
-  const avgSec = durCount > 0 ? durSum / durCount : targetDur > 0 ? targetDur : 4;
-  return { initUrl, segUrls, avgDurMs: Math.max(1000, Math.min(30_000, Math.round(avgSec * 1000))) };
 }
 
 /** Reorder #EXT-X-STREAM-INF variants highest resolution/bitrate first for Frame-1 peak quality. */
@@ -168,7 +155,7 @@ export function sortHlsMasterHighestFirst(text: string): string {
   const variants: VariantBlock[] = [];
 
   for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim().replace(/^\uFEFF/, '');
+    const trimmed = lines[i].trim().replace(BOM_RE, '');
     if (HLS_STREAM_INF_LINE_RE.test(trimmed)) {
       const block = [lines[i]];
       let j = i + 1;
@@ -228,7 +215,7 @@ export function pickPeakHlsVariant(rawText: string, baseUrl: string): { url: str
   let bestUrl = '', bestGroup = '', bestH = -1, bestBw = -1;
   let pendingAttr = '', pendingBw = 0, pendingGroup = '', expectUri = false;
   for (const rawLine of rawText.split(LINE_SPLIT_RE)) {
-    const line = rawLine.trim().replace(/^\uFEFF/, '');
+    const line = rawLine.trim().replace(BOM_RE, '');
     if (!line) continue;
     if (HLS_STREAM_INF_LINE_RE.test(line)) {
       pendingAttr = line.slice(line.indexOf(':') + 1);
@@ -480,19 +467,11 @@ export function extractDashPrimeUrls(rawMpd: string, baseUrl: string): string[] 
   return urls;
 }
 
-export function rewriteM3u8Js(text: string, baseUrl: string, ua: string, ref: string, origin = '', pin = '', ck = ''): string {
-  const baseHost = hostOfUrl(baseUrl);
-  const tailNoCk = proxyTail(ua, ref, origin, pin);
-  const tailWithCk = ck ? proxyTail(ua, ref, origin, pin, ck) : tailNoCk;
-  const resolveAbs = (raw: string): string => {
-    try {
-      const u = new URL(raw, baseUrl);
-      const href = u.toString();
-      if (!HTTP_RE.test(href)) return raw;
-      const tail = ck && baseHost && u.hostname.toLowerCase() === baseHost ? tailWithCk : tailNoCk;
-      return `/api/proxy?url=${encodeURIComponent(href)}${tail}`;
-    } catch { return raw; }
-  };
+function rewriteM3u8JsCore(
+  text: string, baseUrl: string, baseHost: string, tailNoCk: string, tailWithCk: string, ck: string
+): string {
+  const resolve = (raw: string): string =>
+    resolveProxyTarget(raw, baseUrl, baseHost, tailNoCk, tailWithCk, ck)?.proxied ?? raw;
   const lines = text.split(LINE_SPLIT_RE);
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trim();
@@ -500,34 +479,29 @@ export function rewriteM3u8Js(text: string, baseUrl: string, ua: string, ref: st
     const tagTrimmed = trimmed.charCodeAt(0) === 0xfeff ? trimmed.slice(1) : trimmed;
     if (!tagTrimmed) continue;
     if (tagTrimmed.charCodeAt(0) === 35 /* # */) {
-      if (URI_ATTR_RE.test(lines[i])) {
-        lines[i] = lines[i].replace(URI_ATTR_G_RE, (_m, uri: string) => `URI="${resolveAbs(uri)}"`);
-      }
+      lines[i] = lines[i].replace(URI_ATTR_G_RE, (_m, uri: string) => `URI="${resolve(uri)}"`);
     } else {
-      lines[i] = resolveAbs(trimmed);
+      lines[i] = resolve(trimmed);
     }
   }
   return lines.join('\n');
 }
 
-const PLAYLIST_VOD_LINE_RE = /^#EXT-X-ENDLIST\b|^#EXT-X-PLAYLIST-TYPE:\s*VOD\s*$/i;
-const STREAM_INF_TAG_RE = /^#EXT-X-STREAM-INF\b/i;
-
-export function rewriteAndExtractM3u8Js(
-  text: string, baseUrl: string, ua: string, ref: string, origin = '', pin = '', ck = '', maxSegs = NEXT_SEG_MAX + 8
-): NativeRewriteExtractM3u8Result {
+export function rewriteM3u8Js(text: string, baseUrl: string, ua: string, ref: string, origin = '', pin = '', ck = ''): string {
   const baseHost = hostOfUrl(baseUrl);
   const tailNoCk = proxyTail(ua, ref, origin, pin);
   const tailWithCk = ck ? proxyTail(ua, ref, origin, pin, ck) : tailNoCk;
-  const resolveProxyAbs = (raw: string): string => {
-    try {
-      const u = new URL(raw, baseUrl);
-      const href = u.toString();
-      if (!HTTP_RE.test(href)) return raw;
-      const tail = ck && baseHost && u.hostname.toLowerCase() === baseHost ? tailWithCk : tailNoCk;
-      return `/api/proxy?url=${encodeURIComponent(href)}${tail}`;
-    } catch { return raw; }
-  };
+  return rewriteM3u8JsCore(text, baseUrl, baseHost, tailNoCk, tailWithCk, ck);
+}
+
+const PLAYLIST_VOD_LINE_RE = /^#EXT-X-ENDLIST\b|^#EXT-X-PLAYLIST-TYPE:\s*VOD\s*$/i;
+const STREAM_INF_TAG_RE = /^#EXT-X-STREAM-INF\b/i;
+
+function rewriteAndExtractM3u8JsCore(
+  text: string, baseUrl: string, baseHost: string, tailNoCk: string, tailWithCk: string, ck: string, maxSegs: number
+): NativeRewriteExtractM3u8Result {
+  const resolve = (raw: string): string =>
+    resolveProxyTarget(raw, baseUrl, baseHost, tailNoCk, tailWithCk, ck)?.proxied ?? raw;
 
   const lines = text.split(LINE_SPLIT_RE);
   let isVod = false;
@@ -559,24 +533,12 @@ export function rewriteAndExtractM3u8Js(
           if (tm) targetDur = parseFloat(tm[1]) || 0;
         }
       }
-      if (URI_ATTR_RE.test(lines[i])) {
-        lines[i] = lines[i].replace(URI_ATTR_G_RE, (_m, uri: string) => `URI="${resolveProxyAbs(uri)}"`);
-      }
+      lines[i] = lines[i].replace(URI_ATTR_G_RE, (_m, uri: string) => `URI="${resolve(uri)}"`);
     } else {
-      let resolvedHref = '';
-      try {
-        const u = new URL(trimmed, baseUrl);
-        const href = u.toString();
-        if (HTTP_RE.test(href)) {
-          resolvedHref = href;
-          const tail = ck && baseHost && u.hostname.toLowerCase() === baseHost ? tailWithCk : tailNoCk;
-          lines[i] = `/api/proxy?url=${encodeURIComponent(href)}${tail}`;
-        }
-      } catch {
-        // leave unparseable lines unchanged
-      }
-      if (resolvedHref && (!isMaster || rawSegs.length === 0)) {
-        rawSegs.push(resolvedHref);
+      const resolved = resolveProxyTarget(trimmed, baseUrl, baseHost, tailNoCk, tailWithCk, ck);
+      if (resolved) {
+        lines[i] = resolved.proxied;
+        if (!isMaster || rawSegs.length === 0) rawSegs.push(resolved.href);
       }
     }
   }
@@ -591,6 +553,15 @@ export function rewriteAndExtractM3u8Js(
   return { rewritten, initUrl, segUrls, avgDurMs, isVod, isMaster };
 }
 
+export function rewriteAndExtractM3u8Js(
+  text: string, baseUrl: string, ua: string, ref: string, origin = '', pin = '', ck = '', maxSegs = NEXT_SEG_MAX + 8
+): NativeRewriteExtractM3u8Result {
+  const baseHost = hostOfUrl(baseUrl);
+  const tailNoCk = proxyTail(ua, ref, origin, pin);
+  const tailWithCk = ck ? proxyTail(ua, ref, origin, pin, ck) : tailNoCk;
+  return rewriteAndExtractM3u8JsCore(text, baseUrl, baseHost, tailNoCk, tailWithCk, ck, maxSegs);
+}
+
 export function rewriteAndExtractM3u8(
   text: string, baseUrl: string, ua: string, ref: string, origin = '', pin = '', ck = '', maxSegs = NEXT_SEG_MAX + 8
 ): NativeRewriteExtractM3u8Result {
@@ -599,21 +570,19 @@ export function rewriteAndExtractM3u8(
   const tailWithCk = ck ? proxyTail(ua, ref, origin, pin, ck) : tailNoCk;
   const nativeRes = rewriteAndExtractM3u8Native(text, baseUrl, baseHost, tailNoCk, tailWithCk, maxSegs);
   if (nativeRes) return nativeRes;
-  return rewriteAndExtractM3u8Js(text, baseUrl, ua, ref, origin, pin, ck, maxSegs);
+  return rewriteAndExtractM3u8JsCore(text, baseUrl, baseHost, tailNoCk, tailWithCk, ck, maxSegs);
 }
 
 export function rewriteM3u8(text: string, baseUrl: string, ua: string, ref: string, origin = '', pin = '', ck = ''): string {
   const baseHost = hostOfUrl(baseUrl);
   const tailNoCk = proxyTail(ua, ref, origin, pin);
   const tailWithCk = ck ? proxyTail(ua, ref, origin, pin, ck) : tailNoCk;
-  return rewriteM3u8Native(text, baseUrl, baseHost, tailNoCk, tailWithCk) ?? rewriteM3u8Js(text, baseUrl, ua, ref, origin, pin, ck);
+  return rewriteM3u8Native(text, baseUrl, baseHost, tailNoCk, tailWithCk) ?? rewriteM3u8JsCore(text, baseUrl, baseHost, tailNoCk, tailWithCk, ck);
 }
 
-export function rewriteMpdJs(text: string, baseUrl: string, ua: string, ref: string, origin = '', pin = '', ck = ''): string {
-  const baseHost = hostOfUrl(baseUrl);
-  const tailNoCk = proxyTail(ua, ref, origin, pin);
-  const tailWithCk = ck ? proxyTail(ua, ref, origin, pin, ck) : tailNoCk;
-
+function rewriteMpdJsCore(
+  text: string, baseUrl: string, baseHost: string, tailNoCk: string, tailWithCk: string, ck: string
+): string {
   const proxyDashUrl = (raw: string, baseForUrl: string): string => {
     const trimmed = raw.trim();
     if (!trimmed || trimmed.startsWith('/api/proxy') || trimmed.startsWith('#') || DATA_RE.test(trimmed)) return raw;
@@ -696,6 +665,13 @@ export function rewriteMpdJs(text: string, baseUrl: string, ua: string, ref: str
   return out;
 }
 
+export function rewriteMpdJs(text: string, baseUrl: string, ua: string, ref: string, origin = '', pin = '', ck = ''): string {
+  const baseHost = hostOfUrl(baseUrl);
+  const tailNoCk = proxyTail(ua, ref, origin, pin);
+  const tailWithCk = ck ? proxyTail(ua, ref, origin, pin, ck) : tailNoCk;
+  return rewriteMpdJsCore(text, baseUrl, baseHost, tailNoCk, tailWithCk, ck);
+}
+
 export function rewriteMpd(text: string, baseUrl: string, ua: string, ref: string, origin = '', pin = '', ck = ''): string {
   const baseHost = hostOfUrl(baseUrl);
   const tailNoCk = proxyTail(ua, ref, origin, pin);
@@ -706,5 +682,5 @@ export function rewriteMpd(text: string, baseUrl: string, ua: string, ref: strin
     const nativeRes = rewriteMpdNative(text, baseUrl, baseHost, tailNoCk, tailWithCk);
     if (nativeRes !== null) return nativeRes;
   }
-  return rewriteMpdJs(text, baseUrl, ua, ref, origin, pin, ck);
+  return rewriteMpdJsCore(text, baseUrl, baseHost, tailNoCk, tailWithCk, ck);
 }

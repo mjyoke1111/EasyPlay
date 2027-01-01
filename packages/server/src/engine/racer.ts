@@ -573,53 +573,57 @@ export class StreamRacer {
       items: T[]
     ): T[] => {
       if (items.length <= 1) return items;
+      if (!profileActive) {
+        return items
+          .map((it, idx) => ({ it, idx, tier: tierOf(it) }))
+          .sort((a, b) => b.tier - a.tier || a.idx - b.idx)
+          .map((x) => x.it);
+      }
       let profileOrder = items;
       const profileScoreByIdx = new Map<T, number>();
-      if (profileActive) {
-        let usedNative = false;
-        try {
-          const payload = items.map((a, idx) => ({
-            index: idx,
-            url: a.url,
-            label: a.label,
-            quality: a.qualityLabel,
-            qualityHeight: a.qualityHeight,
-            source: a.addonHost,
-            meta: a.meta
-          }));
-          const rawOut = scoreRankStreamsNative(JSON.stringify(payload), JSON.stringify(req.autoPlayProfile));
-          if (typeof rawOut === 'string' && rawOut.length > 0) {
-            const parsed = JSON.parse(rawOut) as Array<{ index?: number; url?: string; score?: number }>;
-            if (Array.isArray(parsed) && parsed.length > 0) {
-              const mapped: T[] = [];
-              const seenIdx = new Set<number>();
-              for (const row of parsed) {
-                const idx = typeof row?.index === 'number' ? row.index : items.findIndex((it) => it.url === row?.url);
-                if (idx >= 0 && idx < items.length && !seenIdx.has(idx)) {
-                  seenIdx.add(idx);
-                  mapped.push(items[idx]);
-                  if (typeof row?.score === 'number') profileScoreByIdx.set(items[idx], row.score);
-                }
-              }
-              if (mapped.length === items.length) {
-                profileOrder = mapped;
-                usedNative = true;
+      let usedNative = false;
+      try {
+        const payload = items.map((a, idx) => ({
+          index: idx,
+          url: a.url,
+          label: a.label,
+          quality: a.qualityLabel,
+          qualityHeight: a.qualityHeight,
+          source: a.addonHost,
+          meta: a.meta
+        }));
+        const rawOut = scoreRankStreamsNative(JSON.stringify(payload), JSON.stringify(req.autoPlayProfile));
+        if (typeof rawOut === 'string' && rawOut.length > 0) {
+          const parsed = JSON.parse(rawOut) as Array<{ index?: number; url?: string; score?: number }>;
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            const mapped: T[] = [];
+            const seenIdx = new Set<number>();
+            for (const row of parsed) {
+              const idx = typeof row?.index === 'number' ? row.index : items.findIndex((it) => it.url === row?.url);
+              if (idx >= 0 && idx < items.length && !seenIdx.has(idx)) {
+                seenIdx.add(idx);
+                mapped.push(items[idx]);
+                if (typeof row?.score === 'number') profileScoreByIdx.set(items[idx], row.score);
               }
             }
+            if (mapped.length === items.length) {
+              profileOrder = mapped;
+              usedNative = true;
+            }
           }
-        } catch { /* fall back to O(N) JS ranking */ }
-        if (!usedNative) {
-          for (const it of items) {
-            profileScoreByIdx.set(
-              it,
-              scoreStreamForProfile(
-                { url: it.url, label: it.label, quality: it.qualityLabel, qualityHeight: it.qualityHeight, source: it.addonHost, meta: it.meta },
-                req.autoPlayProfile
-              )
-            );
-          }
-          profileOrder = [...items].sort((a, b) => (profileScoreByIdx.get(b) ?? 0) - (profileScoreByIdx.get(a) ?? 0));
         }
+      } catch { /* fall back to O(N) JS ranking */ }
+      if (!usedNative) {
+        for (const it of items) {
+          profileScoreByIdx.set(
+            it,
+            scoreStreamForProfile(
+              { url: it.url, label: it.label, quality: it.qualityLabel, qualityHeight: it.qualityHeight, source: it.addonHost, meta: it.meta },
+              req.autoPlayProfile
+            )
+          );
+        }
+        profileOrder = [...items].sort((a, b) => (profileScoreByIdx.get(b) ?? 0) - (profileScoreByIdx.get(a) ?? 0));
       }
       return profileOrder
         .map((it, idx) => ({
@@ -628,7 +632,7 @@ export class StreamRacer {
           tier: tierOf(it),
           pScore: profileScoreByIdx.get(it) ?? 0
         }))
-        .sort((a, b) => b.tier - a.tier || (profileActive ? b.pScore - a.pScore : 0) || a.idx - b.idx)
+        .sort((a, b) => b.tier - a.tier || b.pScore - a.pScore || a.idx - b.idx)
         .map((x) => x.it);
     };
 
@@ -968,22 +972,29 @@ export class StreamRacer {
     );
   }
 
+  private cachedEligible(
+    cacheKey: string,
+    maxQ: number,
+    autoPlayProfile?: AutoPlayProfile
+  ): { cached: { winner: RaceStreamCandidate; backups: RaceStreamCandidate[]; at: number; had4kSites?: boolean }; eligible: RaceStreamCandidate[] } | null {
+    if (!cacheKey) return null;
+    const cached = this.cache.get(cacheKey);
+    if (!cached || Date.now() - cached.at >= RACE_CACHE_TTL_MS) return null;
+    const eligible = [cached.winner, ...cached.backups].filter(
+      (c) => !(maxQ > 0 && c.qualityHeight > maxQ) && !isAutoPlayProfileViolation(c, c.qualityHeight, autoPlayProfile)
+    );
+    return eligible.length ? { cached, eligible } : null;
+  }
+
   peekCached(
     cacheKey: string,
     opts?: { maxQuality?: number; autoPlayProfile?: AutoPlayProfile }
   ): { winner: RaceStreamCandidate; backups: RaceStreamCandidate[] } | null {
-    if (!cacheKey) return null;
-    const cached = this.cache.get(cacheKey);
-    if (!cached || Date.now() - cached.at >= RACE_CACHE_TTL_MS) return null;
-    const maxQ = raceQualityCap(opts ?? {});
-    const allCached = [cached.winner, ...cached.backups];
-    const eligible = allCached.filter(
-      (c) => !(maxQ > 0 && c.qualityHeight > maxQ) && !isAutoPlayProfileViolation(c, c.qualityHeight, opts?.autoPlayProfile)
-    );
-    if (!eligible.length) return null;
+    const hit = this.cachedEligible(cacheKey, raceQualityCap(opts ?? {}), opts?.autoPlayProfile);
+    if (!hit) return null;
     return {
-      winner: { ...eligible[0], via: 'cache' as const },
-      backups: eligible.slice(1).map((b) => ({ ...b }))
+      winner: { ...hit.eligible[0], via: 'cache' as const },
+      backups: hit.eligible.slice(1).map((b) => ({ ...b }))
     };
   }
 
@@ -997,15 +1008,10 @@ export class StreamRacer {
     hasVerified4kSites = false,
     canUpgradeCached = false
   ): Promise<{ winner: RaceStreamCandidate; backups: RaceStreamCandidate[] } | null> {
-    if (!cacheKey) return null;
-    const cached = this.cache.get(cacheKey);
-    const age = cached ? Date.now() - cached.at : Infinity;
-    if (!cached || age >= RACE_CACHE_TTL_MS) return null;
-    const allCached = [cached.winner, ...cached.backups];
-    const eligible = allCached.filter(
-      (c) => !(maxQuality > 0 && c.qualityHeight > maxQuality) && !isAutoPlayProfileViolation(c, c.qualityHeight, autoPlayProfile)
-    );
-    if (!eligible.length) return null;
+    const match = this.cachedEligible(cacheKey, maxQuality, autoPlayProfile);
+    if (!match) return null;
+    const { cached, eligible } = match;
+    const age = Date.now() - cached.at;
 
     const cacheQ = eligible[0].qualityHeight;
     if (hasVerified4kSites && !cached.had4kSites && cacheQ < 2160 && (!maxQuality || maxQuality >= 2160)) return null;
@@ -1033,7 +1039,7 @@ export class StreamRacer {
     );
     const aliveIdx = probes.findIndex((p) => p.ok);
     if (aliveIdx < 0) {
-      if (!signal?.aborted && eligible.length === allCached.length) this.cache.delete(cacheKey);
+      if (!signal?.aborted && eligible.length === cached.backups.length + 1) this.cache.delete(cacheKey);
       return null;
     }
     const chosen = candidates[aliveIdx];
@@ -1085,13 +1091,14 @@ export class StreamRacer {
         return null;
       }
       this.recordHttpAttempt(item.host, true);
-      const top = [...res.streams]
-        .sort((a, b) => {
-          const ha = inferHeightFromUrl(a.url) + (a.type === 'hls' ? 20 : a.type === 'dash' ? 10 : 0);
-          const hb = inferHeightFromUrl(b.url) + (b.type === 'hls' ? 20 : b.type === 'dash' ? 10 : 0);
-          return hb - ha;
-        })
-        .slice(0, 6);
+      const top = res.streams
+        .map((s) => ({
+          s,
+          rank: inferHeightFromUrl(s.url) + (s.type === 'hls' ? 20 : s.type === 'dash' ? 10 : 0)
+        }))
+        .sort((a, b) => b.rank - a.rank)
+        .slice(0, 6)
+        .map((x) => x.s);
       const instantH = maxQuality > 0 ? Math.min(maxQuality, 2160) : 2160;
       const probeAc = new AbortController();
       const unlinkProbe = linkAbort(signal, probeAc);
@@ -1577,8 +1584,8 @@ export class StreamRacer {
     const unlinkBg = linkAbort(ac.signal, bgAc);
 
     const emitProgress = (activeHosts: string[], verified: RaceStreamCandidate[], total: number): void => {
-        const top = pickTopScored(verified);
       const sortedStreams = verified.length ? [...verified].sort((a, b) => b.score - a.score).slice(0, 16) : undefined;
+      const top = sortedStreams?.[0];
       const payload: RaceProgressSnapshot = {
         raceId,
         cacheKey,
@@ -1673,9 +1680,9 @@ export class StreamRacer {
       };
 
       if (!req.enumerate && cacheKey && !req.forceFresh && !ac.signal.aborted) {
-        const cachedWinner = this.peekCached(cacheKey, req)?.winner;
-        const upgradePotential = cachedWinner
-          ? this.canUpgrade(deduped, cachedWinner.qualityHeight, maxQuality, sitePotentialOf)
+        const cachedMatch = this.cachedEligible(cacheKey, maxQuality, req.autoPlayProfile);
+        const upgradePotential = cachedMatch
+          ? this.canUpgrade(deduped, cachedMatch.eligible[0].qualityHeight, maxQuality, sitePotentialOf)
           : false;
         const hit = await this.checkCache(cacheKey, maxQuality, t0, ac.signal, allowLoopback, req.autoPlayProfile, currentHad4kSites, upgradePotential);
         if (hit) {
@@ -1693,9 +1700,12 @@ export class StreamRacer {
 
       const skippedKeys = new Set<string>();
       const verified: RaceStreamCandidate[] = [];
+      const verifiedUrls = new Set<string>();
       const rawHeightByUrl = new Map<string, number>(debridBatch.rawHeights);
       const addVerified = (cand: RaceStreamCandidate): void => {
-        if (!verified.some((v) => v.url === cand.url)) verified.push(cand);
+        if (verifiedUrls.has(cand.url)) return;
+        verifiedUrls.add(cand.url);
+        verified.push(cand);
       };
       let notifySettle: (() => void) | null = null;
       let onDebridPeakCheck: (() => void) | null = null;
@@ -1932,21 +1942,10 @@ export class StreamRacer {
         if (fast) return fast;
       }
 
-      if (!enumerate && !req.skipSticky && (safePreferredUrl || req.preferredHost)) {
-        const prefClean = cleanHost(req.preferredHost ?? '');
-        const prefStem = siteStem(prefClean);
-        const match =
-          deduped.find((s) => safePreferredUrl && s.url === safePreferredUrl) ??
-          deduped.find((s) => {
-            const h = cleanHost(s.host);
-            return Boolean(prefClean && (h === prefClean || (prefStem && siteStem(h) === prefStem)));
-          }) ??
-          (safePreferredUrl
-            ? { url: safePreferredUrl, host: prefClean || cleanHost(safePreferredUrl) }
-            : undefined);
-
-        const stickySpeed = match ? this.stats.speedMsFor(match.host) : 0;
-        if (match && !this.isChallenged(match.host) && this.hostPriority(match.host) >= 0 && (stickySpeed === 0 || stickySpeed <= 5500)) {
+      if (!enumerate && !req.skipSticky && stickyPrefMatch) {
+        const match = stickyPrefMatch;
+        const stickySpeed = this.stats.speedMsFor(match.host);
+        if (!this.isChallenged(match.host) && this.hostPriority(match.host) >= 0 && (stickySpeed === 0 || stickySpeed <= 5500)) {
           tried += 1;
           const mKey = siteKey(match);
           skippedKeys.add(mKey);

@@ -1,6 +1,5 @@
 import {
   cleanHost,
-  detectStreamType,
   formatQualityLabel,
   inferHeightFromTextLoose,
   isTrailerOrPromoUrl,
@@ -41,6 +40,23 @@ export interface ProbeQualityResult {
 }
 
 const PROBE_MAX_BYTES = 256 * 1024;
+const MODERN_CODEC_RE = /hev1|hvc1|av01|vp09/i;
+const RESOLUTION_ATTR_RE = /^"?(\d+)\s*[xX]\s*(\d+)/;
+const STREAM_INF_LINE_RE = /^#ext-x-stream-inf(?::|$)/i;
+const ENDLIST_LINE_RE = /^#ext-x-endlist\b/i;
+const PLAYLIST_VOD_LINE_RE = /^#ext-x-playlist-type:\s*vod\b/i;
+const EXTINF_PREFIX_RE = /^#extinf:/i;
+const EXTINF_DUR_RE = /^#extinf:\s*([0-9]+(?:\.[0-9]+)?)/i;
+const XML_DECL_RE = /^<\?xml/i;
+const MPD_ROOT_RE = /^<mpd(?:\s|>|$)/i;
+const XML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+const MPD_OPEN_TAG_RE = /<mpd\b([^>]*)>/i;
+const MPD_TYPE_ATTR_RE = /\btype\s*=\s*["']([^"']+)["']/i;
+const MPD_DURATION_ATTR_RE = /\bmediaPresentationDuration\s*=\s*["']([^"']+)["']/i;
+const ATTR_WIDTH_RE = /\bwidth\s*=\s*["'](\d+)["']/i;
+const ATTR_HEIGHT_RE = /\bheight\s*=\s*["'](\d+)["']/i;
+const ATTR_CODECS_RE = /\bcodecs\s*=\s*["']([^"']+)["']/i;
+const ATTR_BANDWIDTH_RE = /\bbandwidth\s*=\s*["'](\d+)["']/i;
 const QUAL_RES: ReadonlyArray<[RegExp, number]> = [
   [/(?:^|[^\d])(?:2160p?|4k|uhd)(?:[^\da-z]|$)/i, 2160],
   [/(?:^|[^\d])(?:1440p?|2k)(?:[^\da-z]|$)/i, 1440],
@@ -58,7 +74,7 @@ export function inferHeightFromUrl(u: string): number {
 }
 
 function containsModern4kCodec(codecs: string): boolean {
-  return /hev1|hvc1|av01|vp09/i.test(codecs);
+  return MODERN_CODEC_RE.test(codecs);
 }
 
 function inferHeightFromBitrate(bandwidth: number, modernCodec: boolean): number {
@@ -110,7 +126,7 @@ function parseStreamInfAttrsJs(attrs: string): { height: number; width: number; 
       val = attrs.slice(vs, i).trim();
     }
     if (key === 'RESOLUTION') {
-      const rm = /^"?(\d+)\s*[xX]\s*(\d+)/.exec(val);
+      const rm = RESOLUTION_ATTR_RE.exec(val);
       if (rm) {
         const w = Number(rm[1]) || 0;
         const h = Number(rm[2]) || 0;
@@ -186,7 +202,7 @@ function parseHlsMasterVariantsJs(
     const line = rawLine.trim();
     if (!line) continue;
     if (line[0] === '#') {
-      if (/^#ext-x-stream-inf(?::|$)/i.test(line)) {
+      if (STREAM_INF_LINE_RE.test(line)) {
         pending = parseStreamInfAttrsJs(line.length > 18 ? line.slice(18) : '');
       }
       continue;
@@ -219,9 +235,9 @@ function parseDashRepresentationsJs(
         asetH = 0;
         asetModern = false;
       } else {
-        const wm = /\bwidth\s*=\s*["'](\d+)["']/i.exec(body);
-        const hm = /\bheight\s*=\s*["'](\d+)["']/i.exec(body);
-        const cm = /\bcodecs\s*=\s*["']([^"']+)["']/i.exec(body);
+        const wm = ATTR_WIDTH_RE.exec(body);
+        const hm = ATTR_HEIGHT_RE.exec(body);
+        const cm = ATTR_CODECS_RE.exec(body);
         asetW = wm ? Number(wm[1]) || 0 : 0;
         asetH = hm ? Number(hm[1]) || 0 : 0;
         asetModern = Boolean(cm && containsModern4kCodec(cm[1]));
@@ -232,10 +248,10 @@ function parseDashRepresentationsJs(
         }
       }
     } else if (tagName === 'representation' && !closing) {
-      const wm = /\bwidth\s*=\s*["'](\d+)["']/i.exec(body);
-      const hm = /\bheight\s*=\s*["'](\d+)["']/i.exec(body);
-      const bm = /\bbandwidth\s*=\s*["'](\d+)["']/i.exec(body);
-      const cm = /\bcodecs\s*=\s*["']([^"']+)["']/i.exec(body);
+      const wm = ATTR_WIDTH_RE.exec(body);
+      const hm = ATTR_HEIGHT_RE.exec(body);
+      const bm = ATTR_BANDWIDTH_RE.exec(body);
+      const cm = ATTR_CODECS_RE.exec(body);
       const rw = wm ? Number(wm[1]) || 0 : asetW;
       const rh = hm ? Number(hm[1]) || 0 : asetH;
       const rbw = bm ? Number(bm[1]) || 0 : 0;
@@ -264,15 +280,15 @@ export function parseManifestProbeJs(text: string, baseUrl: string): NativeManif
       const line = rawLine.trim();
       if (!line) continue;
       if (line[0] === '#') {
-        if (/^#ext-x-stream-inf(?::|$)/i.test(line)) {
+        if (STREAM_INF_LINE_RE.test(line)) {
           isMaster = true;
           pending = parseStreamInfAttrsJs(line.length > 18 ? line.slice(18) : '');
-        } else if (/^#ext-x-endlist\b/i.test(line)) {
+        } else if (ENDLIST_LINE_RE.test(line)) {
           isVod = true;
-        } else if (/^#ext-x-playlist-type:\s*vod\b/i.test(line)) {
+        } else if (PLAYLIST_VOD_LINE_RE.test(line)) {
           isVod = true;
-        } else if (/^#extinf:/i.test(line)) {
-          const dm = /^#extinf:\s*([0-9]+(?:\.[0-9]+)?)/i.exec(line);
+        } else if (EXTINF_PREFIX_RE.test(line)) {
+          const dm = EXTINF_DUR_RE.exec(line);
           if (dm) {
             const d = Number(dm[1]);
             if (Number.isFinite(d) && d > 0) totalDurationSec += d;
@@ -308,19 +324,19 @@ export function parseManifestProbeJs(text: string, baseUrl: string): NativeManif
   }
 
   let dashBody = trimmedBom;
-  if (/^<\?xml/i.test(dashBody)) {
+  if (XML_DECL_RE.test(dashBody)) {
     const endIdx = dashBody.indexOf('?>');
     if (endIdx >= 0) dashBody = dashBody.slice(endIdx + 2).trimStart();
   }
-  if (/^<mpd(?:\s|>|$)/i.test(dashBody)) {
-    const cleanedDash = dashBody.replace(/<!--[\s\S]*?-->/g, '');
-    const mpdOpen = /<mpd\b([^>]*)>/i.exec(cleanedDash);
+  if (MPD_ROOT_RE.test(dashBody)) {
+    const cleanedDash = dashBody.replace(XML_COMMENT_RE, '');
+    const mpdOpen = MPD_OPEN_TAG_RE.exec(cleanedDash);
     let isVod = false;
     let totalDurationSec = 0;
     if (mpdOpen) {
       const attrs = mpdOpen[1];
-      const tm = /\btype\s*=\s*["']([^"']+)["']/i.exec(attrs);
-      const dm = /\bmediaPresentationDuration\s*=\s*["']([^"']+)["']/i.exec(attrs);
+      const tm = MPD_TYPE_ATTR_RE.exec(attrs);
+      const dm = MPD_DURATION_ATTR_RE.exec(attrs);
       if (dm) totalDurationSec = parseIso8601DurationSec(dm[1]);
       const typeLow = tm ? tm[1].trim().toLowerCase() : '';
       if (typeLow === 'static') isVod = true;
@@ -582,7 +598,7 @@ export async function probeStreamQuality(
       let best: { height: number; nativeHeight: number; bandwidth: number };
       let repCount = probe.isMaster ? 2 : 0;
       if (cap > 0 && probe.maxHeight > cap) {
-        const reps = parseDashRepresentationsJs(text.replace(/<!--[\s\S]*?-->/g, ''));
+        const reps = parseDashRepresentationsJs(text.replace(XML_COMMENT_RE, ''));
         repCount = reps.length;
         best = reps.length
           ? pickBestVariant(reps, cap)
@@ -736,8 +752,4 @@ export function pickBackups(ordered: RaceStreamCandidate[], winner: RaceStreamCa
     }
   }
   return backups;
-}
-
-export function detectStreamTypeOrMedia(url: string): StreamType {
-  return detectStreamType(url);
 }

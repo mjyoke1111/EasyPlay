@@ -226,15 +226,10 @@ function addedAtMs(addedAt?: string): number {
 }
 
 export function sortCloudItems(items: DebridCloudItem[]): DebridCloudItem[] {
-  return [...items].sort((a, b) => {
-    const sr = statusRank(a.status) - statusRank(b.status);
-    if (sr !== 0) return sr;
-    const tr = addedAtMs(b.addedAt) - addedAtMs(a.addedAt);
-    if (tr !== 0) return tr;
-    const sz = (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0);
-    if (sz !== 0) return sz;
-    return a.name.localeCompare(b.name);
-  });
+  return items
+    .map((item) => ({ item, rank: statusRank(item.status), at: addedAtMs(item.addedAt), size: item.sizeBytes ?? 0 }))
+    .sort((a, b) => a.rank - b.rank || b.at - a.at || b.size - a.size || a.item.name.localeCompare(b.item.name))
+    .map((d) => d.item);
 }
 
 export function cloneCloudItems(items: DebridCloudItem[]): DebridCloudItem[] {

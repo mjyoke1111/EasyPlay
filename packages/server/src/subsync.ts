@@ -55,6 +55,12 @@ const DSP_DRIFT_Z_MARGIN = 0.5;
 const DRIFT_NTSC_TO_PAL = 25.0 / 23.976023976023978;
 const DRIFT_PAL_TO_NTSC = 23.976023976023978 / 25.0;
 
+/** Typed 16-bit view over the PCM buffer (copies only when the byte offset is odd). */
+function int16Samples(pcm: Buffer): Int16Array {
+  const b = (pcm.byteOffset & 1) === 0 ? pcm : Buffer.from(pcm);
+  return new Int16Array(b.buffer, b.byteOffset, Math.floor(b.length / 2));
+}
+
 function parseVttTimestamp(raw: string): number {
   const m = VTT_TS_RE.exec(raw);
   if (!m) return NaN;
@@ -305,11 +311,13 @@ export function envelope(pcm: Buffer, frameMs = FRAME_MS): Float32Array {
   const samplesPerFrame = Math.max(1, Math.round((8000 * frameMs) / 1000));
   const frames = Math.floor(pcm.length / 2 / samplesPerFrame);
   const out = new Float32Array(frames);
+  const samples = int16Samples(pcm);
+  const invScale = 1 / 32768;
   for (let f = 0; f < frames; f++) {
     let sum = 0;
     const base = f * samplesPerFrame;
     for (let i = 0; i < samplesPerFrame; i++) {
-      const s = pcm.readInt16LE((base + i) * 2) / 32768;
+      const s = samples[base + i] * invScale;
       sum += s * s;
     }
     out[f] = Math.sqrt(sum / samplesPerFrame);
@@ -434,6 +442,7 @@ function voiceBandZclipPrefixJs(pcm: Buffer): { prefix: Float64Array; frames: nu
   const bytesPerFrame = samplesPerFrame * 2;
   const frames = Math.floor(pcm.length / bytesPerFrame);
   if (frames === 0) return null;
+  const samples = int16Samples(pcm);
 
   const rawLog = new Float64Array(frames);
   const [s0, s1, s2] = SOS_STAGES;
@@ -448,9 +457,9 @@ function voiceBandZclipPrefixJs(pcm: Buffer): { prefix: Float64Array; frames: nu
 
   for (let f = 0; f < frames; f++) {
     let sumSq = 0;
-    const byteBase = f * bytesPerFrame;
+    const sampleBase = f * samplesPerFrame;
     for (let i = 0; i < samplesPerFrame; i++) {
-      const x0 = pcm.readInt16LE(byteBase + i * 2) * invScale;
+      const x0 = samples[sampleBase + i] * invScale;
       const y0 = s0[0] * x0 + z1_0;
       z1_0 = s0[1] * x0 - s0[3] * y0 + z2_0;
       z2_0 = s0[2] * x0 - s0[4] * y0;
