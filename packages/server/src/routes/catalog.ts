@@ -51,20 +51,20 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
       if (hit) { sendPrecompressed(req, res, hit, 'public, max-age=180, stale-while-revalidate=900'); return; }
     }
     if (req.params.type === 'anime') {
+      const skipExtra = rawSkip ? `skip=${rawSkip}` : '';
+      let rows: CatalogTitle[];
       if (extra.startsWith('animegenre=')) {
         const [rawGenre, ...rest] = extra.slice('animegenre='.length).split('&');
         const sort = rest.find((x) => x.startsWith('sort='))?.slice(5) ?? 'popular';
-        const rows = await ctx.catalog.animeGenre(decodeURIComponent(rawGenre), sort, rawSkip ? `skip=${rawSkip}` : '');
-        const out = compact ? rows.map(compactCard) : rows;
-        sendPrecompressed(req, res, catalogResponseCache.set(catKey, out, { rev: catRev }), 'public, max-age=180, stale-while-revalidate=900');
-        return;
+        rows = await ctx.catalog.animeGenre(decodeURIComponent(rawGenre), sort, skipExtra);
+      } else {
+        const key = extra === 'new' ? 'animeNew'
+          : extra === 'popular' ? 'animePopular'
+          : extra === 'rated' ? 'animeRated'
+          : extra === 'classics' ? 'animeClassics'
+          : 'animeTrending';
+        rows = await ctx.catalog[key](skipExtra);
       }
-      const key = extra === 'new' ? 'animeNew'
-        : extra === 'popular' ? 'animePopular'
-        : extra === 'rated' ? 'animeRated'
-        : extra === 'classics' ? 'animeClassics'
-        : 'animeTrending';
-      const rows = await ctx.catalog[key](rawSkip ? `skip=${rawSkip}` : '');
       const out = compact ? rows.map(compactCard) : rows;
       sendPrecompressed(req, res, catalogResponseCache.set(catKey, out, { rev: catRev }), 'public, max-age=180, stale-while-revalidate=900');
       return;

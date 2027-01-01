@@ -180,16 +180,23 @@ export function parseAioTitle(
   };
 }
 
-export function parseAioList(json: string, catalogType: string, country?: string): CatalogTitle[] {
+function parseAioMetas(metas: unknown, catalogType: string, country?: string): CatalogTitle[] {
+  if (!Array.isArray(metas)) return [];
+  const out: CatalogTitle[] = [];
   try {
-    const metas = (JSON.parse(json) as { metas?: Array<Record<string, unknown>> }).metas;
-    if (!Array.isArray(metas)) return [];
-    const out: CatalogTitle[] = [];
     for (const m of metas) {
-      const t = parseAioTitle(m, catalogType, country);
+      const t = parseAioTitle(m as Record<string, unknown>, catalogType, country);
       if (t) out.push(t);
     }
-    return out;
+  } catch {
+    return [];
+  }
+  return out;
+}
+
+export function parseAioList(json: string, catalogType: string, country?: string): CatalogTitle[] {
+  try {
+    return parseAioMetas((JSON.parse(json) as { metas?: unknown }).metas, catalogType, country);
   } catch {
     return [];
   }
@@ -198,6 +205,7 @@ export function parseAioList(json: string, catalogType: string, country?: string
 export class AioService {
   private cachedManifest: { url: string; data: CachedManifest; at: number } | null = null;
   private manifestInflight: { url: string; promise: Promise<CachedManifest | null> } | null = null;
+  private ownCache: { raw: string; clean: string } | null = null;
 
   constructor(
     private readonly getOwnUrl: () => string | undefined,
@@ -205,7 +213,9 @@ export class AioService {
   ) {}
 
   own(): string {
-    return cleanAioUrl(this.getOwnUrl() ?? '');
+    const raw = this.getOwnUrl() ?? '';
+    if (this.ownCache?.raw !== raw) this.ownCache = { raw, clean: cleanAioUrl(raw) };
+    return this.ownCache.clean;
   }
 
   base(): string {
@@ -340,18 +350,25 @@ export class AioService {
     return text ? parseAioList(text, type, country) : null;
   }
 
-  async listSpec(spec: string, country?: string): Promise<CatalogTitle[] | null> {
+  private specTarget(spec: string, skipOverride?: number): { url: string; type: string } | null {
     const base = this.base();
     if (!base) return null;
     const [head, skipVal] = spec.split('&skip=', 2);
     const parts = head.split('/', 3);
     if (parts.length < 2) return null;
     const [rawType, rawId, rawRest] = parts;
-    const later = Boolean(skipVal && /^\d+$/.test(skipVal) && skipVal !== '0');
-    const extraPath = rawRest ? `/${rawRest}${later ? `&skip=${skipVal}` : ''}` : later ? `/skip=${skipVal}` : '';
-    const url = `${base}/catalog/${encodeURIComponent(rawType)}/${encodeURIComponent(rawId)}${extraPath}.json`;
-    const text = await this.fetchText(url, true);
-    return text ? parseAioList(text, rawType, country) : null;
+    const skipStr = skipOverride !== undefined
+      ? (skipOverride > 0 ? String(skipOverride) : '')
+      : (skipVal && /^\d+$/.test(skipVal) && skipVal !== '0' ? skipVal : '');
+    const extraPath = rawRest ? `/${rawRest}${skipStr ? `&skip=${skipStr}` : ''}` : skipStr ? `/skip=${skipStr}` : '';
+    return { url: `${base}/catalog/${encodeURIComponent(rawType)}/${encodeURIComponent(rawId)}${extraPath}.json`, type: rawType };
+  }
+
+  async listSpec(spec: string, country?: string): Promise<CatalogTitle[] | null> {
+    const target = this.specTarget(spec);
+    if (!target) return null;
+    const text = await this.fetchText(target.url, true);
+    return text ? parseAioList(text, target.type, country) : null;
   }
 
   /** One upstream AIO catalog page plus raw entry count (for filtered paging). */
@@ -364,7 +381,7 @@ export class AioService {
       if (!parsed || !Array.isArray(parsed.metas)) return null;
       const arr = parsed.metas as Array<Record<string, unknown>>;
       return {
-        items: parseAioList(text, type, country),
+        items: parseAioMetas(arr, type, country),
         rawCount: arr.length,
         rawSignature: arr.map((m) => String(m?.id ?? m?.imdb_id ?? '')).join('\u0001')
       };
@@ -374,15 +391,8 @@ export class AioService {
   }
 
   async listSpecPage(spec: string, rawSkip: number, country?: string): Promise<{ items: CatalogTitle[]; rawCount: number; rawSignature: string } | null> {
-    const base = this.base();
-    if (!base) return null;
-    const [head] = spec.split('&skip=', 2);
-    const parts = head.split('/', 3);
-    if (parts.length < 2) return null;
-    const [rawType, rawId, rawRest] = parts;
-    const extraPath = rawRest ? `/${rawRest}${rawSkip > 0 ? `&skip=${rawSkip}` : ''}` : rawSkip > 0 ? `/skip=${rawSkip}` : '';
-    const url = `${base}/catalog/${encodeURIComponent(rawType)}/${encodeURIComponent(rawId)}${extraPath}.json`;
-    return this.readUrlPage(url, rawType, country);
+    const target = this.specTarget(spec, rawSkip);
+    return target ? this.readUrlPage(target.url, target.type, country) : null;
   }
 
   async meta(type: 'movie' | 'series', id: string, country?: string): Promise<CatalogTitle | null> {

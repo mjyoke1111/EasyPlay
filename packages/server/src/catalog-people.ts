@@ -474,26 +474,3 @@ export function buildPersonCatalogTitles(type: 'movie' | 'series', raw: RawPerso
     episodes: []
   }));
 }
-
-export async function fetchPersonCredits(
-  dispatcher: Dispatcher,
-  fetchMetaText: (type: 'movie' | 'series', imdb: string) => Promise<string | null>,
-  type: 'movie' | 'series',
-  name: string,
-  skip = 0
-): Promise<CatalogTitle[]> {
-  const raw = await fetchRawPersonCredits(dispatcher, type, name);
-  const page = buildPersonCatalogTitles(type, raw.items, skip);
-  const unlabeled = page.filter((t) => !t.name).slice(0, 6);
-  if (unlabeled.length) {
-    await Promise.allSettled(unlabeled.map(async (item) => {
-      const txt = await withTimeoutFallback(fetchMetaText(type, item.id), 1800, null);
-      if (!txt) return;
-      try {
-        const meta = (JSON.parse(txt) as { meta?: Record<string, unknown> }).meta;
-        if (meta && typeof meta.name === 'string' && meta.name) item.name = meta.name;
-      } catch { /* ignore */ }
-    }));
-  }
-  return page.filter((t) => t.name);
-}

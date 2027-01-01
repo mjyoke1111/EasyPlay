@@ -47,6 +47,8 @@ const TMPL_TMDB_RE = /\{tmdb\}/g;
 const TMPL_IMDB_RE = /\{imdb\}/g;
 let catalogTmpSeq = 0;
 
+type FilteredPageOpts = { windowSize?: number; pageSize?: number; accept?: (t: CatalogTitle) => boolean; sort?: (a: CatalogTitle, b: CatalogTitle) => number };
+
 export const GENRES = [
   'Action', 'Adventure', 'Animation', 'Biography', 'Comedy', 'Crime', 'Documentary', 'Drama', 'Family',
   'Fantasy', 'History', 'Horror', 'Mystery', 'Romance', 'Sci-Fi', 'Sport', 'Thriller', 'War', 'Western'
@@ -74,11 +76,6 @@ export function parseOmdb(text: string | null): { rt?: string; metascore?: strin
   }
 }
 
-function animeOffsets(extra: string): number[] {
-  const skip = Number(/skip=(\d+)/.exec(extra)?.[1] ?? 0);
-  return [skip, skip + 20, skip + 40];
-}
-
 function animeSkipOf(extra: string): number {
   return Number(/skip=(\d+)/.exec(extra)?.[1] ?? 0);
 }
@@ -98,6 +95,32 @@ function itemYear(t: CatalogTitle): number {
   return Number((YEAR_4_RE.exec(t.year || t.released || '') ?? [])[1] ?? 0);
 }
 
+/** Parse one fixed-size brand window (array or `{titles}`) with its raw entry count. */
+function parseBrandWindow(text: string | null): { items: CatalogTitle[]; rawCount: number } | null {
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    const arr = Array.isArray(parsed) ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { titles?: unknown }).titles)
+        ? (parsed as { titles: unknown[] }).titles
+        : null;
+    if (!arr) return null;
+    return {
+      items: arr.map((x) => parseBrandTitle(x as Record<string, unknown>)).filter((t): t is CatalogTitle => t !== null),
+      rawCount: arr.length
+    };
+  } catch {
+    return null;
+  }
+}
+
+let yearCacheMs = -1, yearCacheValue = 0;
+/** Hot per-item release checks reuse the UTC year for the same timestamp. */
+function utcYearOf(nowMs: number): number {
+  if (nowMs !== yearCacheMs) { yearCacheMs = nowMs; yearCacheValue = new Date(nowMs).getUTCFullYear(); }
+  return yearCacheValue;
+}
+
 function tmdbPageFromText(text: string | null, type: 'movie' | 'series'): { items: CatalogTitle[]; rawCount: number } | null {
   if (!text) return null;
   try {
@@ -111,7 +134,7 @@ function tmdbPageFromText(text: string | null, type: 'movie' | 'series'): { item
 
 function filterClassics(list: CatalogTitle[], maxYear = 2000): CatalogTitle[] {
   return list.filter((t) => {
-    const y = Number((YEAR_4_RE.exec(t.year || t.released || '') ?? [])[1] ?? 0);
+    const y = itemYear(t);
     return y > 0 && y <= maxYear;
   });
 }
@@ -303,21 +326,26 @@ export class CatalogService {
     }
   }
 
+  private cachePath(fullUrl: string): string {
+    return path.join(this.cacheDir, crypto.createHash('sha1').update(fullUrl).digest('hex'));
+  }
+
   private async get(
     fullUrl: string,
     keep = true,
     force = false,
     opts?: { allowLoopback?: boolean }
   ): Promise<string | null> {
-    const f = path.join(this.cacheDir, crypto.createHash('sha1').update(fullUrl).digest('hex'));
     const memoKey = 'text:' + fullUrl;
-    const hit = !force ? this.memo.get(memoKey) : undefined;
-    if (hit !== undefined) return hit;
-
+    if (!force) {
+      const hit = this.memo.get(memoKey);
+      if (hit !== undefined) return hit;
+    }
     const failed = !force ? this.failedAt.get(fullUrl) : undefined;
     if (failed !== undefined) {
       if (Date.now() - failed < FAILURE_COOLDOWN_MS) {
         try {
+          const f = this.cachePath(fullUrl);
           const text = await fs.promises.readFile(f, 'utf8');
           this.memo.set(memoKey, text, Buffer.byteLength(text, 'utf8'));
           return text;
@@ -327,6 +355,7 @@ export class CatalogService {
       }
       this.failedAt.delete(fullUrl);
     }
+    const f = this.cachePath(fullUrl);
     const allowLoopback = Boolean(opts?.allowLoopback ?? this.serviceOpts?.allowLoopback);
     const inflightKey = `${fullUrl}|${keep ? 1 : 0}|${allowLoopback ? 1 : 0}`;
     if (!force) {
@@ -401,22 +430,27 @@ export class CatalogService {
   async local(type: 'movie' | 'series', country: string, skip = 0): Promise<CatalogTitle[] | null> {
     const langs = languagesForCountry(country);
     if (langs.length) {
-      const lists = await Promise.all(langs.slice(0, 5).map((l) => this.rank(type, `new:${l}`)));
-      const merged = new Map<string, CatalogTitle>();
-      const maxLen = Math.max(0, ...lists.map((l) => l?.length ?? 0));
-      for (let i = 0; i < maxLen; i++) {
-        for (const l of lists) {
-          const item = l?.[i];
-          if (item && !merged.has(item.id)) merged.set(item.id, item);
+      const mKey = `local:merged:${type}:${country}`;
+      let released = this.getParsed<CatalogTitle[]>(mKey);
+      if (!released) {
+        const lists = await Promise.all(langs.slice(0, 5).map((l) => this.rank(type, `new:${l}`)));
+        const merged = new Map<string, CatalogTitle>();
+        const maxLen = Math.max(0, ...lists.map((l) => l?.length ?? 0));
+        for (let i = 0; i < maxLen; i++) {
+          for (const l of lists) {
+            const item = l?.[i];
+            if (item && !merged.has(item.id)) merged.set(item.id, item);
+          }
         }
+        released = this.filterReleased([...merged.values()]);
+        if (released.length) this.putParsed(mKey, released);
       }
-      const released = [...merged.values()].filter((t) => this.isReleased(t));
       if (released.length > 0) return released.slice(skip, skip + 50);
     }
     const fallbackLang = langs[0] || 'English';
     const byNewest = (a: CatalogTitle, b: CatalogTitle): number => b.released.localeCompare(a.released);
     if (await this.aio.forLanguage(type, fallbackLang, 0)) {
-      const page = await this.filteredPaged(
+      return this.pagedOrThrow(
         `local:aio:${type}:${country}:${fallbackLang}:${this.aio.base()}`,
         skip,
         async (rawSkip) => {
@@ -425,10 +459,8 @@ export class CatalogService {
         },
         { sort: byNewest }
       );
-      if (page === null) throw new Error('Catalog temporarily unavailable');
-      return page;
     }
-    const page = await this.filteredPaged(
+    return this.pagedOrThrow(
       `local:tmdb:${type}:${country}:${fallbackLang}`,
       skip,
       async (rawSkip) => {
@@ -437,8 +469,6 @@ export class CatalogService {
       },
       { sort: byNewest }
     );
-    if (page === null) throw new Error('Catalog temporarily unavailable');
-    return page;
   }
 
   async brandPage(extra: string): Promise<CatalogTitle[] | null> {
@@ -448,33 +478,17 @@ export class CatalogService {
     // Brand feeds are fixed 100-title window files (`brand-<kind>-N.json`).
     // Windows are filtered first, concatenated, then sliced by `skip` so an
     // unreleased drop never shifts the client cursor or overlaps pages.
-    const page = await this.filteredPaged(
+    return this.pagedOrThrow(
       `brand:${brandPath}`,
       skip,
       async (rawSkip) => {
         const pageNum = Math.floor(rawSkip / 100) + 1;
         const text = await this.getMirror(BRAND_BASE_MIRRORS.map((base) => `${base}${brandPath}-${pageNum}.json`), true);
-        if (!text) return null;
-        try {
-          const parsed = JSON.parse(text) as unknown;
-          let arr: unknown[] | null = null;
-          if (Array.isArray(parsed)) arr = parsed;
-          else if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { titles?: unknown }).titles)) {
-            arr = (parsed as { titles: unknown[] }).titles;
-          }
-          if (!arr) return null;
-          return {
-            items: arr.map((x) => parseBrandTitle(x as Record<string, unknown>)).filter((t): t is CatalogTitle => t !== null),
-            rawCount: arr.length
-          };
-        } catch {
-          return null;
-        }
+        return parseBrandWindow(text);
       },
-      { windowSize: 100, pageSize: 100 }
+      { windowSize: 100, pageSize: 100 },
+      'Brand catalog temporarily unavailable'
     );
-    if (page === null) throw new Error('Brand catalog temporarily unavailable');
-    return page;
   }
 
   private kidsPagedCache = new Map<string, {
@@ -489,22 +503,7 @@ export class CatalogService {
     const text = force && urls.length
       ? await this.get(urls[0], true, true) // bypass memo + failure cooldown for the one retry
       : await this.getMirror(urls, true);
-    if (!text) return null;
-    try {
-      const parsed = JSON.parse(text) as unknown;
-      let arr: unknown[] | null = null;
-      if (Array.isArray(parsed)) arr = parsed;
-      else if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { titles?: unknown }).titles)) {
-        arr = (parsed as { titles: unknown[] }).titles;
-      }
-      if (!arr) return null;
-      return {
-        items: arr.map((x) => parseBrandTitle(x as Record<string, unknown>)).filter((t): t is CatalogTitle => t !== null),
-        rawCount: arr.length
-      };
-    } catch {
-      return null;
-    }
+    return parseBrandWindow(text);
   }
 
   /**
@@ -533,10 +532,11 @@ export class CatalogService {
     const MAX_WINDOWS_PER_PASS = 40;
     const want = skip + PAGE_SIZE;
     const append = (list: CatalogTitle[], safeTail: boolean): void => {
+      const nowMs = Date.now();
       for (const t of list) {
         if (!t.id) continue;
         const k = `${t.type}:${t.id}`;
-        if (state.seen.has(k) || !this.isReleased(t)) continue;
+        if (state.seen.has(k) || !this.isReleased(t, nowMs)) continue;
         if (safeTail && !isKidSafeTitle(t, type === 'series')) continue;
         state.seen.add(k);
         state.items.push(t);
@@ -621,7 +621,7 @@ export class CatalogService {
       if (hit !== undefined) return hit;
     }
     const rawRes = await this.listUncached(type, extra, country, skip, rest, opts);
-    const res = rawRes ? rawRes.filter((t) => this.isReleased(t)) : rawRes;
+    const res = rawRes ? this.filterReleased(rawRes) : rawRes;
     if (parsedKey && res && res.length > 0) this.putParsed(parsedKey, res);
     return res;
   }
@@ -637,13 +637,11 @@ export class CatalogService {
     if (extra.startsWith(AIO_ROW_PREFIX)) {
       const spec = extra.slice(AIO_ROW_PREFIX.length).split('&skip=')[0];
       if (!this.aio.base()) return [];
-      const page = await this.filteredPaged(
+      return this.pagedOrThrow(
         `aio:row:${type}:${spec}:${country}:${this.aio.base()}`,
         skip,
         (rawSkip) => this.aio.listSpecPage(spec, rawSkip, country)
       );
-      if (page === null) throw new Error('Catalog temporarily unavailable');
-      return page;
     }
     if (rest === 'kids' || rest.startsWith('kids=')) {
       const spec = rest.startsWith('kids=') ? rest.slice(5).split('&')[0] : '';
@@ -670,8 +668,7 @@ export class CatalogService {
           skip,
           (rawSkip) => this.aio.listSpecPage(specPath, rawSkip, country)
         );
-        if (page && page.length) return page;
-        if (page !== null && skip > 0) return page;
+        if (page && (page.length > 0 || skip > 0)) return page;
       }
       return this.personCredits(type, person, skip, opts);
     }
@@ -700,7 +697,7 @@ export class CatalogService {
         } else {
           result = await cinemetaP;
         }
-        if (result) result = result.filter((t) => this.isReleased(t));
+        if (result) result = this.filterReleased(result);
         if (result && result.length > 0) setBoundedMap(this.searchCache, sKey, { at: Date.now(), value: result }, 128);
         return result;
       })().finally(() => {
@@ -727,7 +724,7 @@ export class CatalogService {
           : sortRated
             ? (a: CatalogTitle, b: CatalogTitle): number => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0)
             : undefined;
-        const page = await this.filteredPaged(
+        return this.pagedOrThrow(
           gKey,
           skip,
           async (rawSkip) => {
@@ -740,23 +737,21 @@ export class CatalogService {
             accept: (t) => {
               if (!(t.genres ?? '').toLowerCase().split(/\s*·\s*/).some((g) => g === wantGenre)) return false;
               if (!classicsOnly) return true;
-              const y = Number((YEAR_4_RE.exec(t.year || t.released || '') ?? [])[1] ?? 0);
+              const y = itemYear(t);
               return y > 0 && y <= 2000;
             }
           }
         );
-        if (page === null) throw new Error('Catalog temporarily unavailable');
-        return page;
       }
       if (sortRated) {
         const langKey = `lang:${type}:${flags.includes('sort=classics') ? 'classics' : 'rated'}:${lang}`;
         const cachedPool = this.getParsed<CatalogTitle[]>(langKey);
-        if (cachedPool) return cachedPool.filter((t) => this.isReleased(t)).slice(skip, skip + 50);
+        if (cachedPool) return this.filterReleased(cachedPool).slice(skip, skip + 50);
         const ranked = await this.rank(type, `popular:${lang}`);
         if (ranked) {
           let pool = [...ranked];
           if (flags.includes('sort=classics')) pool = filterClassics(pool);
-          pool = pool.filter((t) => this.isReleased(t));
+          pool = this.filterReleased(pool);
           pool.sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
           if (pool.length) this.putParsed(langKey, pool);
           return pool.slice(skip, skip + 50);
@@ -766,7 +761,7 @@ export class CatalogService {
         const ranked = await this.rank(type, `new:${lang}`);
         if (ranked) return ranked.slice(skip, skip + 50);
       } else if (await this.aio.forLanguage(type, lang, 0)) {
-        const page = await this.filteredPaged(
+        return this.pagedOrThrow(
           `aio:lang:${type}:${lang}:${country}:${this.aio.base()}`,
           skip,
           async (rawSkip) => {
@@ -774,10 +769,8 @@ export class CatalogService {
             return url ? this.aio.readUrlPage(url, type, country) : null;
           }
         );
-        if (page === null) throw new Error('Catalog temporarily unavailable');
-        return page;
       }
-      const tmdbPage = await this.filteredPaged(
+      return this.pagedOrThrow(
         `tmdb:lang:${type}:${lang}:${sortNew ? 'new' : ''}`,
         skip,
         async (rawSkip) => {
@@ -786,8 +779,6 @@ export class CatalogService {
         },
         sortNew ? { sort: (a: CatalogTitle, b: CatalogTitle): number => b.released.localeCompare(a.released) } : undefined
       );
-      if (tmdbPage === null) throw new Error('Catalog temporarily unavailable');
-      return tmdbPage;
     }
     if (rest === 'rated' || rest === 'classics') return this.curated(type, rest, country, skip);
     if (rest === 'new' || rest === 'genre=New') {
@@ -803,7 +794,7 @@ export class CatalogService {
         if (!pending) this.freshInflight.set(fKey, run);
         all = await run;
       }
-      return all.filter((t) => this.isReleased(t)).slice(skip, skip + 50);
+      return this.filterReleased(all).slice(skip, skip + 50);
     }
 
     // Source selection is deterministic per request: a real AIO catalog URL
@@ -816,7 +807,7 @@ export class CatalogService {
         ? (a: CatalogTitle, b: CatalogTitle): number => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0)
         : undefined;
     if (await this.aio.forList(type, genreExtra)) {
-      const page = await this.filteredPaged(
+      return this.pagedOrThrow(
         `aio:list:${type}:${genreExtra}:${sort}:${country}:${this.aio.base()}`,
         skip,
         async (rawSkip) => {
@@ -829,12 +820,10 @@ export class CatalogService {
           accept: classicsOnly ? (t) => { const y = itemYear(t); return y > 0 && y <= 2000; } : undefined
         } : undefined
       );
-      if (page === null) throw new Error('Catalog temporarily unavailable');
-      return page;
     }
     const mapped = cinemetaExtra(type, genreExtra);
     if (!sortFn) {
-      const page = await this.filteredPaged(
+      return this.pagedOrThrow(
         `cinemeta:genre:${type}:${rest}:${country}`,
         skip,
         async (rawSkip) => {
@@ -852,17 +841,13 @@ export class CatalogService {
           };
           let text = await this.get(url, true);
           if (!text) return null;
-          let out = read(text);
+          const out = read(text);
           if (out) return out;
           // A CDN/gateway HTML 200 may have been cached as a "successful"
           // response. Refetch once with force instead of pinning the bad body.
-          text = await this.get(url, true, true);
-          out = read(text);
-          return out;
+          return read(await this.get(url, true, true));
         }
       );
-      if (page === null) throw new Error('Catalog temporarily unavailable');
-      return page;
     }
     const text = await this.get(`${CINEMETA}/catalog/${type}/top${mapped ? '/' + mapped : ''}.json`, true);
     if (!text) throw new Error('Catalog temporarily unavailable');
@@ -872,7 +857,7 @@ export class CatalogService {
       if (parsed && Array.isArray(parsed.metas)) parsedRows = parseCinemetaList(text, type);
     } catch { /* malformed upstream body is retryable */ }
     if (!parsedRows) throw new Error('Catalog temporarily unavailable');
-    let rows = parsedRows.filter((t) => this.isReleased(t));
+    let rows = this.filterReleased(parsedRows);
     if (classicsOnly) rows = rows.filter((t) => { const y = itemYear(t); return y > 0 && y <= 2000; });
     if (sortFn) rows = [...rows].sort(sortFn);
     return rows.slice(skip, skip + 50);
@@ -912,7 +897,8 @@ export class CatalogService {
 
     const buildFromRaw = async (sourceRaw: RawPersonCreditsResult, fastItems: CatalogTitle[]): Promise<CatalogTitle[]> => {
       if (!sourceRaw.items.length) return [];
-      const releasedItems = sourceRaw.items.filter((e) => this.isReleased({ released: e.released } as CatalogTitle));
+      const nowMs = Date.now();
+      const releasedItems = sourceRaw.items.filter((e) => this.isReleased(e as unknown as CatalogTitle, nowMs));
       const page = buildPersonCatalogTitles(type, releasedItems, skip);
       if (!page.length) return [];
       const enriched = await this.enrichPersonTitles(type, page);
@@ -1095,16 +1081,17 @@ export class CatalogService {
       if (yearText) buckets.push(parseCinemetaList(yearText, type));
       const merged = new Map<string, CatalogTitle>();
       for (const b of buckets) for (const t of b) if (t.id && !merged.has(t.id)) merged.set(t.id, t);
-      all = [...merged.values()].filter((t) => this.isReleased(t));
+      all = this.filterReleased([...merged.values()]);
       if (kind === 'classics') all = filterClassics(all);
       all.sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
       if (all.length) this.putParsed(cKey, all);
     }
-    return all.filter((t) => this.isReleased(t)).slice(skip, skip + 50);
+    return this.filterReleased(all).slice(skip, skip + 50);
   }
 
   async fresh(type: 'movie' | 'series', country = ''): Promise<CatalogTitle[]> {
-    const yr = new Date().getFullYear();
+    const nowMs = Date.now();
+    const yr = new Date(nowMs).getFullYear();
     const years = [yr, yr - 1];
     const found = new Map<string, CatalogTitle>();
 
@@ -1114,11 +1101,11 @@ export class CatalogService {
       const pages = await Promise.allSettled(urls.map((u) => this.get(u, true)));
       for (const r of pages) {
         if (r.status === 'fulfilled' && r.value) {
-          for (const t of parseAioList(r.value, type, country)) if (this.isNew(t) && !found.has(t.id)) found.set(t.id, t);
+          for (const t of parseAioList(r.value, type, country)) if (this.isNew(t, nowMs) && !found.has(t.id)) found.set(t.id, t);
         }
       }
       if (found.size > 0) {
-        return [...found.values()].filter((t) => this.isReleased(t)).sort((a, b) => b.released.localeCompare(a.released));
+        return this.filterReleased([...found.values()], nowMs).sort((a, b) => b.released.localeCompare(a.released));
       }
     }
 
@@ -1126,26 +1113,30 @@ export class CatalogService {
     const pages = await Promise.allSettled(urls.map((u) => this.get(u)));
     for (const r of pages) {
       if (r.status === 'fulfilled' && r.value) {
-        for (const t of parseCinemetaList(r.value, type)) if (this.isNew(t)) found.set(t.id, t);
+        for (const t of parseCinemetaList(r.value, type)) if (this.isNew(t, nowMs)) found.set(t.id, t);
       }
     }
-    return [...found.values()].filter((t) => this.isReleased(t)).sort((a, b) => b.released.localeCompare(a.released));
+    return this.filterReleased([...found.values()], nowMs).sort((a, b) => b.released.localeCompare(a.released));
   }
 
-  private isNew(t: CatalogTitle): boolean {
+  private isNew(t: CatalogTitle, nowMs = Date.now()): boolean {
     if (t.released.length < 10) return false;
-    const age = (Date.now() - Date.parse(t.released.slice(0, 10))) / 86400000;
+    const age = (nowMs - Date.parse(t.released.slice(0, 10))) / 86400000;
     return age >= 0 && age <= 200;
   }
 
-  private isReleased(t: CatalogTitle, now = new Date()): boolean {
-    const y = Number((/(\d{4})/.exec(t.released || t.year || '') ?? [])[1] ?? 0);
+  private isReleased(t: CatalogTitle, nowMs = Date.now()): boolean {
+    const y = Number(YEAR_4_RE.exec(t.released || t.year || '')?.[1] ?? 0);
     if (!y) return true;
-    const cur = now.getUTCFullYear();
+    const cur = utcYearOf(nowMs);
     if (y < cur) return true;
     if (y > cur) return false;
     const full = /^(\d{4})-(\d{2})-(\d{2})/.exec(t.released || '');
-    return !full || Date.UTC(Number(full[1]), Number(full[2]) - 1, Number(full[3])) <= now.getTime();
+    return !full || Date.UTC(Number(full[1]), Number(full[2]) - 1, Number(full[3])) <= nowMs;
+  }
+
+  private filterReleased(list: CatalogTitle[], nowMs = Date.now()): CatalogTitle[] {
+    return list.filter((t) => this.isReleased(t, nowMs));
   }
 
   private fetchTmdbMetaRaw(type: 'movie' | 'series', cleanId: string): Promise<string | null> {
@@ -1382,6 +1373,7 @@ export class CatalogService {
       skips.map((skip) => this.get(`${KITSU}/catalog/anime/${catalog}${skip ? (catalog.includes('/') ? '&skip=' : '/skip=') + skip : ''}.json`))
     );
     const out = new Map<string, CatalogTitle>();
+    const nowMs = Date.now();
     for (const r of pages) {
       if (r.status !== 'fulfilled' || !r.value) continue;
       try {
@@ -1393,7 +1385,7 @@ export class CatalogService {
           const t = parseCinemetaMeta(o, String(o.type) === 'movie' ? 'movie' : 'series');
           t.id = imdb;
           t.anime = true;
-          if (this.isReleased(t)) out.set(t.id, t);
+          if (this.isReleased(t, nowMs)) out.set(t.id, t);
         }
       } catch { /* bad page */ }
     }
@@ -1413,11 +1405,23 @@ export class CatalogService {
    * only the unserved tail, so pages are stable and a request never scans the
    * entire upstream catalog synchronously.
    */
+  private async pagedOrThrow(
+    key: string,
+    skip: number,
+    fetchWindow: (rawSkip: number) => Promise<{ items: CatalogTitle[]; rawCount: number; rawSignature?: string } | null>,
+    opts?: FilteredPageOpts,
+    message = 'Catalog temporarily unavailable'
+  ): Promise<CatalogTitle[]> {
+    const page = await this.filteredPaged(key, skip, fetchWindow, opts);
+    if (page === null) throw new Error(message);
+    return page;
+  }
+
   private async filteredPaged(
     key: string,
     skip: number,
     fetchWindow: (rawSkip: number) => Promise<{ items: CatalogTitle[]; rawCount: number; rawSignature?: string } | null>,
-    opts?: { windowSize?: number; pageSize?: number; accept?: (t: CatalogTitle) => boolean; sort?: (a: CatalogTitle, b: CatalogTitle) => number }
+    opts?: FilteredPageOpts
   ): Promise<CatalogTitle[] | null> {
     const now = Date.now();
     let entry = this.pagedFilteredCache.get(key);
@@ -1440,9 +1444,11 @@ export class CatalogService {
       state.lastSignature = signature;
       state.rawOffset += rawCount;
       if (opts?.windowSize && rawCount < opts.windowSize) state.exhausted = true;
+      const nowMs = Date.now();
+      const accept = opts?.accept;
       for (const t of res.items) {
-        if (!t.id || state.seen.has(t.id) || !this.isReleased(t)) continue;
-        if (opts?.accept && !opts.accept(t)) continue;
+        if (!t.id || state.seen.has(t.id) || !this.isReleased(t, nowMs)) continue;
+        if (accept && !accept(t)) continue;
         state.seen.add(t.id);
         into.push(t);
       }
@@ -1458,9 +1464,7 @@ export class CatalogService {
         used += 1;
         const res = await fetchWindow(state.rawOffset);
         if (!res) { state.transientFailed = true; break; }
-        const added: CatalogTitle[] = [];
-        takePage(res, added);
-        state.items.push(...added);
+        takePage(res, state.items);
       }
       state.at = Date.now();
     };
@@ -1479,10 +1483,10 @@ export class CatalogService {
           takePage(res, batch);
         }
         if (batch.length) {
-          batch.sort(opts!.sort!);
           const prefixLen = Math.min(state.frozen, state.items.length);
-          const tail = state.items.slice(prefixLen).concat(batch).sort(opts!.sort!);
-          state.items = state.items.slice(0, prefixLen).concat(tail);
+          state.items = state.items.slice(0, prefixLen)
+            .concat(state.items.slice(prefixLen), batch)
+            .sort(opts!.sort!);
         }
         if (state.transientFailed || state.exhausted) break;
       }
@@ -1572,6 +1576,7 @@ export class CatalogService {
         state.rawOffset += metas.length;
         if (signature === lastSignature) { state.exhausted = true; break; }
         lastSignature = signature;
+        const nowMs = Date.now();
         for (const o of metas) {
           const imdb = String(o.imdb_id ?? '');
           if (!imdb.startsWith('tt')) continue;
@@ -1582,7 +1587,7 @@ export class CatalogService {
           const t = parseCinemetaMeta(o, String(o.type) === 'movie' ? 'movie' : 'series');
           t.id = imdb;
           t.anime = true;
-          if (!this.isReleased(t)) continue;
+          if (!this.isReleased(t, nowMs)) continue;
           state.seen.add(imdb);
           state.items.push(t);
         }
@@ -1839,16 +1844,16 @@ export class CatalogService {
     if (BRAND_PLATFORMS.has(id)) return [];
     const restExtra = `genre=platform:${id}${genre ? ':' + genre : ''}`;
     if (await this.aio.forList(type, restExtra)) {
-      const page = await this.filteredPaged(
+      return this.pagedOrThrow(
         `aio:platform:${type}:${restExtra}:${country}:${this.aio.base()}`,
         skip,
         async (rawSkip) => {
           const url = await this.aio.forList(type, rawSkip ? `${restExtra}&skip=${rawSkip}` : restExtra);
           return url ? this.aio.readUrlPage(url, type, country) : null;
-        }
+        },
+        undefined,
+        'Platform catalog temporarily unavailable'
       );
-      if (page === null) throw new Error('Platform catalog temporarily unavailable');
-      return page;
     }
     const pKey = `platform:${type}:${id}`;
     let list = this.getParsed<CatalogTitle[]>(pKey);
@@ -1862,7 +1867,7 @@ export class CatalogService {
         } catch { /* malformed body is retryable */ }
       }
       if (!parsed) throw new Error('Platform catalog temporarily unavailable');
-      list = parsed.filter((t) => this.isReleased(t));
+      list = this.filterReleased(parsed);
       if (list.length) this.putParsed(pKey, list);
     }
     return list.slice(skip, skip + 50);

@@ -140,9 +140,13 @@ function scoreTokenJs(key: string, tok: string): { score: number; pos: number } 
   return { score: Math.max(5, Math.min(55, 20 + consecutive * 8 + boundaryHits * 10 - Math.min(40, gaps) * 0.5)), pos: firstPos };
 }
 
-function scoreNormalizedTitleJs(qNorm: string, key: string): number {
+function queryTokens(qNorm: string): string[] {
+  return qNorm.indexOf(' ') === -1 ? [qNorm] : qNorm.split(' ').filter(Boolean);
+}
+
+function scoreNormalizedTitleJs(qNorm: string, key: string, preTokens?: string[]): number {
   if (!key || !qNorm) return 0;
-  const tokens = qNorm.indexOf(' ') === -1 ? [qNorm] : qNorm.split(' ').filter(Boolean);
+  const tokens = preTokens ?? queryTokens(qNorm);
   if (!tokens.length) return 0;
 
   let tokenSum = 0, prevPos = -1, inOrder = true;
@@ -236,8 +240,9 @@ export function searchCatalogTitles(titles: CatalogTitle[], query: string, limit
   if (Array.isArray(batchScored)) return mapScoredHits(batchScored, titles, cap);
 
   const hits: Array<{ idx: number; score: number }> = [];
+  const tokens = queryTokens(qNorm);
   for (let i = 0; i < keyList.length; i++) {
-    const score = scoreNormalizedTitleJs(qNorm, keyList[i]);
+    const score = scoreNormalizedTitleJs(qNorm, keyList[i], tokens);
     if (score > 0) hits.push({ idx: i, score });
   }
   hits.sort((a, b) => b.score - a.score || a.idx - b.idx);
