@@ -534,18 +534,21 @@ fi
 uninstall_wgt
 
 WEB_REMOTE="/tmp/easyplay-web"
-echo "[tizen-10] Pushing the built web bundle to the emulator..."
-timeout 60 sdb -s "$SERIAL" shell "rm -rf ${WEB_REMOTE}; mkdir -p ${WEB_REMOTE}" >/dev/null 2>&1 || true
-timeout 90 sdb -s "$SERIAL" push -r "${TIZEN_DIR}/." "${WEB_REMOTE}" >/dev/null 2>&1 \
-  || timeout 90 sdb -s "$SERIAL" push -r "${TIZEN_DIR}" "${WEB_REMOTE}" >/dev/null 2>&1 || true
-BUNDLE_FILES=$(timeout 30 sdb -s "$SERIAL" shell "find ${WEB_REMOTE} -type f 2>/dev/null | wc -l" 2>&1 | tr -dc '0-9')
-echo "[tizen-10] Bundle files on device: ${BUNDLE_FILES:-0}"
-if [ "${BUNDLE_FILES:-0}" -eq 0 ]; then
-  echo "[tizen-10] ERROR: the built bundle did not reach the emulator" >&2
-  exit 1
+WEB_PORT=8123
+HTTP_LOG="${WORKDIR}/bundle-http.log"
+# The emulator reaches the host on QEMU's slirp gateway (10.0.2.2). Serving the built
+# bundle over HTTP gives a hard assertion that the emulator's Chromium really loaded
+# it: the server log shows the request. A file:// copy is pushed as a fallback.
+echo "[tizen-10] Serving the built bundle on the host at port ${WEB_PORT}..."
+rm -f "$HTTP_LOG"
+( python3 -m http.server "$WEB_PORT" --bind 0.0.0.0 --directory "$TIZEN_DIR" >"$HTTP_LOG" 2>&1 & echo $! > "${WORKDIR}/http.pid" ) || true
+sleep 3
+HTTP_PID="$(cat "${WORKDIR}/http.pid" 2>/dev/null || true)"
+if [ -n "$HTTP_PID" ] && kill -0 "$HTTP_PID" 2>/dev/null; then
+  echo "[tizen-10] Bundle server up (pid ${HTTP_PID})"
+else
+  echo "[tizen-10] WARNING: the bundle server did not start; the file:// fallback will carry the run"
 fi
-timeout 30 sdb -s "$SERIAL" shell "ls -la ${WEB_REMOTE}/index.html" 2>&1 | head -3
-
 echo "[tizen-10] 6/6 Running the built app in the emulator's Chromium and inspecting live runtime..."
 BROWSER_ID=""
 for cand in $(timeout 30 sdb -s "$SERIAL" shell "pkgcmd -l 2>/dev/null" | grep -oiE '(org|com)\.[a-z0-9._-]*browser[a-z0-9._-]*' | sort -u); do
@@ -558,21 +561,45 @@ if [ -z "$BROWSER_ID" ]; then
 else
   echo "[tizen-10] Browser app id: ${BROWSER_ID}"
 fi
-APP_URL="file://${WEB_REMOTE}/index.html"
+APP_URL="http://10.0.2.2:${WEB_PORT}/index.html"
+echo "[tizen-10] Opening ${APP_URL} in ${BROWSER_ID}"
 DBG_OUT=$(timeout 25 sdb -s "$SERIAL" shell "app_launcher -s ${BROWSER_ID} ${APP_URL}" 2>&1 || true)
 echo "[tizen-10] app_launcher: ${DBG_OUT:-<empty>}"
 DBG_PORT=""
 DBG_PORT=$(echo "$DBG_OUT" | grep -oE 'port[[:space:]:=]+[0-9]+' | grep -oE '[0-9]+' | head -1 || true)
-sleep 10
+sleep 12
+BUNDLE_SERVED=0
+if grep -qE 'GET /(index\.html)? ' "$HTTP_LOG" 2>/dev/null || grep -qE 'GET /index\.html' "$HTTP_LOG" 2>/dev/null; then
+  BUNDLE_SERVED=1
+  echo "[tizen-10] The emulator's browser fetched the bundle from the host:"
+  grep -E 'GET ' "$HTTP_LOG" | head -5 || true
+else
+  echo "[tizen-10] No request reached the host server; falling back to a file:// copy on the device"
+  timeout 60 sdb -s "$SERIAL" shell "rm -rf ${WEB_REMOTE}; mkdir -p ${WEB_REMOTE}" >/dev/null 2>&1 || true
+  ( cd "$TIZEN_DIR" && find . -type f | while read -r f; do
+      timeout 30 sdb -s "$SERIAL" shell "mkdir -p ${WEB_REMOTE}/$(dirname "$f")" >/dev/null 2>&1 || true
+      timeout 30 sdb -s "$SERIAL" push "$f" "${WEB_REMOTE}/${f}" >/dev/null 2>&1 || true
+    done )
+  BUNDLE_FILES=$(timeout 30 sdb -s "$SERIAL" shell "find ${WEB_REMOTE} -type f 2>/dev/null | wc -l" 2>&1 | tr -dc '0-9')
+  echo "[tizen-10] Bundle files on device: ${BUNDLE_FILES:-0}"
+  if [ "${BUNDLE_FILES:-0}" -eq 0 ]; then
+    echo "[tizen-10] ERROR: the built bundle reached neither the host server nor the device" >&2
+    exit 1
+  fi
+  timeout 25 sdb -s "$SERIAL" shell "app_launcher -s ${BROWSER_ID} file://${WEB_REMOTE}/index.html" 2>&1 | head -3 || true
+  sleep 10
+fi
 
 RUNNING_APPS=$(timeout 20 sdb -s "$SERIAL" shell "app_launcher -l 2>/dev/null; echo '---PS---'; ps -ef 2>/dev/null || ps aux 2>/dev/null" 2>&1 || true)
 echo "$RUNNING_APPS" > "${OUT_DIR}/running-apps.txt"
 echo "[tizen-10] Web engine processes:"
 grep -iE "browser|WebProcess|wrt|chromium" "${OUT_DIR}/running-apps.txt" | head -20 || true
-if echo "$RUNNING_APPS" | grep -qiE "browser|WebProcess|wrt|chromium"; then
-  echo "[tizen-10] ✔ The emulator is running a web engine for the built bundle"
+if [ "$BUNDLE_SERVED" = "1" ]; then
+  echo "[tizen-10] ✔ The emulator's Chromium fetched the built bundle from the host server"
+elif echo "$RUNNING_APPS" | grep -qiE "browser|WebProcess|wrt|chromium"; then
+  echo "[tizen-10] ✔ The emulator is running a web engine for the pushed bundle"
 else
-  echo "[tizen-10] ERROR: no browser/web-engine process appeared after launch" >&2
+  echo "[tizen-10] ERROR: the bundle was neither fetched over HTTP nor opened from the device" >&2
   exit 1
 fi
 
@@ -669,5 +696,7 @@ else
 fi
 
 timeout 15 sdb -s "$SERIAL" dlog -d > "${OUT_DIR}/tizen-dlog.txt" 2>/dev/null || true
+
+if [ -n "${HTTP_PID:-}" ]; then kill "$HTTP_PID" >/dev/null 2>&1 || true; fi
 
 echo "✔ Real Tizen 10.0 OS Emulator E2E PASSED"
