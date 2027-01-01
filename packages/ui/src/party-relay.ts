@@ -201,6 +201,12 @@ function mqttStr(s: string): Uint8Array {
   out[0] = b.length >> 8; out[1] = b.length & 255; out.set(b, 2);
   return out;
 }
+// TS 7's lib.dom types require ArrayBuffer-backed views at the WebSocket and
+// WebCrypto boundaries. These byte arrays are built from buffers whose backing
+// store is only known at runtime, so hand the DOM a view it accepts.
+type BytesView = Uint8Array<ArrayBufferLike>;
+const domBytes = (b: BytesView): BufferSource => b as unknown as BufferSource;
+
 function concatBytes(parts: Uint8Array[]): Uint8Array {
   let n = 0;
   for (const p of parts) n += p.length;
@@ -220,7 +226,7 @@ function packet(header: number, body: Uint8Array): Uint8Array {
 
 export class MiniMqtt {
   private ws: WebSocket | null = null;
-  private buf = new Uint8Array(0);
+  private buf: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
   private readonly subs = new Set<string>();
   private brokerIdx: number;
   private pingTimer = 0;
@@ -258,7 +264,7 @@ export class MiniMqtt {
     const clientId = `ep${Math.random().toString(36).slice(2, 12)}`;
     ws.onopen = () => {
       this.retryAttempt = 0;
-      ws.send(packet(0x10, concatBytes([mqttStr('MQTT'), new Uint8Array([4, 2, 0, 60]), mqttStr(clientId)])));
+      ws.send(domBytes(packet(0x10, concatBytes([mqttStr('MQTT'), new Uint8Array([4, 2, 0, 60]), mqttStr(clientId)]))));
     };
     ws.onmessage = (e) => {
       const data = e.data instanceof ArrayBuffer
@@ -302,7 +308,7 @@ export class MiniMqtt {
       if (type === 2) {
         this.connected = true;
         for (const t of this.subs) this.sendSub(t);
-        for (const q of this.queue.splice(0)) this.ws?.send(q);
+        for (const q of this.queue.splice(0)) this.ws?.send(domBytes(q));
         clearIntervalSafe(this.pingTimer);
         this.pingTimer = setIntervalSafe(() => { try { this.ws?.send(new Uint8Array([0xc0, 0])); } catch { /* ignore */ } }, 30_000);
         this.onConnect();
@@ -317,7 +323,7 @@ export class MiniMqtt {
 
   private sendSub(topic: string): void {
     this.pid = (this.pid % 65000) + 1;
-    try { this.ws?.send(packet(0x82, concatBytes([new Uint8Array([this.pid >> 8, this.pid & 255]), mqttStr(topic), new Uint8Array([0])]))); } catch { /* ignore */ }
+    try { this.ws?.send(domBytes(packet(0x82, concatBytes([new Uint8Array([this.pid >> 8, this.pid & 255]), mqttStr(topic), new Uint8Array([0])])))); } catch { /* ignore */ }
   }
 
   subscribe(topic: string): void {
@@ -328,7 +334,7 @@ export class MiniMqtt {
   publish(topic: string, payload: Uint8Array, retain = false): void {
     const p = packet(0x30 | (retain ? 1 : 0), concatBytes([mqttStr(topic), payload]));
     if (this.connected && this.ws && this.ws.readyState === WebSocket.OPEN) {
-      try { this.ws.send(p); } catch { this.queue.push(p); }
+      try { this.ws.send(domBytes(p)); } catch { this.queue.push(p); }
     } else if (this.queue.length < 64) this.queue.push(p);
   }
 
@@ -527,7 +533,7 @@ function gf128Mul(x: Uint8Array, y: Uint8Array): Uint8Array {
 }
 
 function ghash(H: Uint8Array, ct: Uint8Array): Uint8Array {
-  let y = new Uint8Array(16);
+  let y: Uint8Array<ArrayBufferLike> = new Uint8Array(16);
   const blk = new Uint8Array(16);
   for (let off = 0; off < ct.length; off += 16) {
     blk.fill(0);
@@ -974,7 +980,7 @@ export class RoomCrypto {
     const iv = randBytes(12);
     const sc = this.forceJs ? null : subtle();
     if (this.webKey && sc) {
-      const ct = new Uint8Array(await sc.encrypt({ name: 'AES-GCM', iv }, this.webKey, plain));
+      const ct = new Uint8Array(await sc.encrypt({ name: 'AES-GCM', iv: domBytes(iv) }, this.webKey, domBytes(plain)));
       return concatBytes([new Uint8Array([1]), iv, ct]);
     }
     const ct = aes256GcmEncryptJs(this.rawKey, iv, plain);
@@ -987,7 +993,7 @@ export class RoomCrypto {
       const ct = bytes.subarray(13);
       const sc = this.forceJs ? null : subtle();
       if (this.webKey && sc) {
-        const pt = await sc.decrypt({ name: 'AES-GCM', iv }, this.webKey, ct);
+        const pt = await sc.decrypt({ name: 'AES-GCM', iv: domBytes(iv) }, this.webKey, domBytes(ct));
         return JSON.parse(dec.decode(new Uint8Array(pt))) as T;
       }
       const pt = aes256GcmDecryptJs(this.rawKey, iv, ct);
