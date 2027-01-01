@@ -9,13 +9,23 @@ html.is-tv .update-dot, html.is-tv .update-banner-pulse { animation: none; }
 .is-tv [data-nav] { transition: transform 0.12s ease; }
 html.is-tv [data-nav]:focus,
 .is-tv .race-curtain button:focus, .is-tv .p-error button:focus, .is-tv .offline-banner button:focus, .is-tv .p-upnext button:focus {
-  outline: 3px solid var(--focus-color, #fff);
-  outline-offset: 2px;
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
   box-shadow: none;
 }
 html.is-tv [data-nav]:focus-visible {
-  outline: 3px solid var(--focus-color, #fff);
-  outline-offset: 2px;
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  box-shadow: none;
+}
+html.is-tv.input-kbd [data-nav]:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  box-shadow: none;
+}
+html.is-tv.input-kbd [data-nav]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
   box-shadow: none;
 }
 .is-tv.is-tv-pointer [data-nav]:hover {

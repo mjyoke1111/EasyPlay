@@ -9,8 +9,8 @@
 .t-shade {
   position: absolute; top: 0; right: 0; bottom: 0; left: 0;
   background:
-    linear-gradient(90deg, var(--bg) 0%, rgba(var(--bg-rgb), 0.8) 36%, rgba(var(--bg-rgb), 0.28) 68%, rgba(var(--bg-rgb), 0.06) 100%),
-    linear-gradient(0deg, var(--bg) 0%, rgba(var(--bg-rgb), 0.56) 28%, transparent 60%);
+    linear-gradient(90deg, var(--bg) 0%, rgba(var(--bg-rgb), 0.86) 36%, rgba(var(--bg-rgb), 0.42) 68%, rgba(var(--bg-rgb), 0.14) 100%),
+    linear-gradient(0deg, var(--bg) 0%, rgba(var(--bg-rgb), 0.92) 32%, rgba(var(--bg-rgb), 0.55) 62%, rgba(var(--bg-rgb), 0.08) 100%);
 }
 .imdb-badge {
   display: inline-flex; align-items: center; gap: 5px;
@@ -36,7 +36,8 @@
 .t-inner {
   position: relative;
   display: flex; gap: 20px; gap: clamp(14px, 2.2vw, 26px);
-  padding: 26px 28px 12px; padding: clamp(18px, 3vw, 36px) clamp(16px, 3vw, 40px) 12px;
+  /* Leave room for the absolute Back pill above the poster on desktop. */
+  padding: 64px 28px 12px; padding: 64px clamp(16px, 3vw, 40px) 12px;
   align-items: flex-start;
   width: 100%;
 }
@@ -60,6 +61,9 @@
   display: block; max-width: 380px; max-width: min(380px, 70vw); max-height: 108px;
   width: auto; height: auto; object-fit: contain; object-position: left bottom;
   margin: 0 0 14px; filter: drop-shadow(0 4px 16px rgba(0,0,0,0.65));
+}
+[data-theme="daylight"] .t-logo {
+  filter: brightness(0) opacity(0.9);
 }
 .t-pills { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; align-items: center; }
 .t-genres { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }

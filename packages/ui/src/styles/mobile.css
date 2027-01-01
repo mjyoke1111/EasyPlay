@@ -28,7 +28,7 @@
     position: fixed; top: 0; left: 0; right: 0; z-index: 38;
     padding: 8px 10px;
     padding: calc(8px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) 8px calc(10px + env(safe-area-inset-left));
-    background: rgba(var(--bg-rgb), 0.86);
+    background: rgba(var(--bg-rgb), 0.96);
     -webkit-backdrop-filter: blur(20px) saturate(165%);
     backdrop-filter: blur(20px) saturate(165%);
     border-bottom: none;
