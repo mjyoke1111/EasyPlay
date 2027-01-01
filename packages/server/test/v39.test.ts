@@ -1276,7 +1276,7 @@ test('IPTV countryCounts, onlyUnchecked health check, history country/url & pin 
 
 test('instant-load: personCredits fastOnly, non-blocking >=1 hit + person:enriched, and meta late meta:enriched', async () => {
   const { MockAgent } = await import('undici');
-  const { CatalogService } = await import('../src/catalog');
+  const { CatalogService } = await import('../src/catalog.js');
   const mockAgent = new MockAgent();
   mockAgent.disableNetConnect();
   let wikidataCalls = 0;
@@ -1297,7 +1297,7 @@ test('instant-load: personCredits fastOnly, non-blocking >=1 hit + person:enrich
   const events: Array<{ event: string; data: unknown }> = [];
   try {
     const cat = new CatalogService(tmp, mockAgent, noopLog);
-    cat.setEventEmitter((event, data) => events.push({ event, data }));
+    cat.setEventEmitter((event: string, data: unknown) => events.push({ event, data }));
     (cat as unknown as { get: (u: string) => Promise<string | null> }).get = async (fullUrl: string) => {
       if (fullUrl.includes('v3-cinemeta.strem.io/catalog/movie/top/search=Fast%20Star.json')) {
         return JSON.stringify({ metas: [{ id: 'tt0133093', name: 'The Matrix', releaseInfo: '1999', type: 'movie' }] });
@@ -1339,8 +1339,8 @@ test('instant-load: personCredits fastOnly, non-blocking >=1 hit + person:enrich
 });
 
 test('instant-load: GET /api/site/race/cached and POST /api/proxy/prewarm', async () => {
-  const { siteRoutes } = await import('../src/engine/routes');
-  const { mountMediaRoutes } = await import('../src/routes/media');
+  const { siteRoutes } = await import('../src/engine/routes.js');
+  const { mountMediaRoutes } = await import('../src/routes/media.js');
   const app = express();
   app.use(express.json());
   const prewarmed: Array<{ url: string; headers?: Record<string, string> }> = [];
