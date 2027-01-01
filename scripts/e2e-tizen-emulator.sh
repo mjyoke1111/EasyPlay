@@ -196,8 +196,9 @@ make_author_cert() {
     -subj "/C=US/ST=CA/L=SanFrancisco/O=EasyPlay/CN=EasyPlay CI/emailAddress=ci@easyplay.app" \
     -out "$work/author.csr" >/dev/null 2>&1
   cat > "$work/ext.cnf" <<'EXT'
-basicConstraints=CA:FALSE
-keyUsage=digitalSignature,nonRepudiation
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,nonRepudiation
+extendedKeyUsage=codeSigning
 subjectKeyIdentifier=hash
 authorityKeyIdentifier=keyid,issuer
 EXT
