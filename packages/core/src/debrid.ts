@@ -231,10 +231,6 @@ export function defaultAutoPlayProfile(): AutoPlayProfile {
   };
 }
 
-function inferHeight(stream: ScoreStreamInput, combined: string): number {
-  return parseHeightValue(stream.qualityHeight) || parseHeightValue(stream.quality) || inferHeightFromText(combined);
-}
-
 function isDebridStream(stream: ScoreStreamInput): boolean {
   if (typeof stream.source === 'string' && DEBRID_SOURCE_RE.test(stream.source)) return true;
   if (typeof stream.label === 'string' && DEBRID_LABEL_RE.test(stream.label)) return true;
@@ -270,7 +266,8 @@ function collectStreamLangCodes(languages: string[] | undefined, labelText: stri
 export function scoreStreamForProfile(stream: ScoreStreamInput, profile?: AutoPlayProfile): number {
   const s = stream || {};
   const explicit = s.meta && typeof s.meta === 'object' ? s.meta : undefined;
-  const hasExplicitHeight = Boolean(parseHeightValue(s.qualityHeight) || parseHeightValue(s.quality));
+  const explicitHeight = parseHeightValue(s.qualityHeight) || parseHeightValue(s.quality);
+  const hasExplicitHeight = explicitHeight > 0;
 
   let combined = '';
   if (!explicit || !hasExplicitHeight) {
@@ -305,7 +302,7 @@ export function scoreStreamForProfile(stream: ScoreStreamInput, profile?: AutoPl
       : 0;
   const targetLang = profile && typeof profile.preferredAudio === 'string' ? normalizeLangCode(profile.preferredAudio) : '';
 
-  const height = inferHeight(s, combined);
+  const height = explicitHeight || inferHeightFromText(combined);
 
   let score =
     height >= 2160 ? 400 :
@@ -383,8 +380,7 @@ export function scoreStreamForProfile(stream: ScoreStreamInput, profile?: AutoPl
   return score;
 }
 
-function tokenizeAlphaNum(text: string): string[] {
-  const norm = stripDiacriticsLower(text);
+function tokenizeNormalized(norm: string): string[] {
   if (!norm) return [];
   const raw = norm.split(NON_ALNUM_RE);
   const out: string[] = [];
@@ -407,84 +403,84 @@ function uniqueTokens(tokens: string[]): string[] {
   return out;
 }
 
+interface EpisodePair {
+  season: number;
+  episode: number;
+}
+
 interface ParsedEpisodes {
-  pairs: Array<{ season: number; episode: number }>;
+  pairs: EpisodePair[];
   seasons: Set<number>;
   episodes: Set<number>;
   hasExplicitEpisode: boolean;
 }
 
-function parseItemEpisodes(name: string): ParsedEpisodes {
-  const pairs: Array<{ season: number; episode: number }> = [];
+function addEpisode(pairs: EpisodePair[], seasons: Set<number>, episodes: Set<number>, s: number, e: number): void {
+  pairs.push({ season: s, episode: e });
+  seasons.add(s);
+  episodes.add(e);
+}
+
+function collectEpisodeRe(low: string, re: RegExp, pairs: EpisodePair[], seasons: Set<number>, episodes: Set<number>): void {
+  re.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(low)) !== null) {
+    const s = parseInt(m[1], 10), e = parseInt(m[2], 10);
+    if (Number.isFinite(s) && Number.isFinite(e)) addEpisode(pairs, seasons, episodes, s, e);
+  }
+}
+
+function parseItemEpisodes(normName: string): ParsedEpisodes {
+  const pairs: EpisodePair[] = [];
   const seasons = new Set<number>();
   const episodes = new Set<number>();
-  const low = stripDiacriticsLower(name).replace(/_/g, ' ');
+  const low = normName.indexOf('_') !== -1 ? normName.replace(/_/g, ' ') : normName;
   let hasWordEpisode = false;
 
   let m: RegExpExecArray | null;
 
-  SXXEXX_RE.lastIndex = 0;
-  while ((m = SXXEXX_RE.exec(low)) !== null) {
-    const s = parseInt(m[1], 10);
-    const e1 = parseInt(m[2], 10);
-    const eEndStr = m[3] || m[4];
-    if (Number.isFinite(s) && Number.isFinite(e1)) {
-      pairs.push({ season: s, episode: e1 });
-      seasons.add(s);
-      episodes.add(e1);
-      if (eEndStr) {
-        const e2 = parseInt(eEndStr, 10);
+  if (low.indexOf('s') !== -1 && low.indexOf('e') !== -1) {
+    SXXEXX_RE.lastIndex = 0;
+    while ((m = SXXEXX_RE.exec(low)) !== null) {
+      const s = parseInt(m[1], 10), e1 = parseInt(m[2], 10);
+      if (Number.isFinite(s) && Number.isFinite(e1)) {
+        addEpisode(pairs, seasons, episodes, s, e1);
+        const e2 = parseInt(m[3] || m[4] || '', 10);
         if (Number.isFinite(e2) && e2 > e1 && e2 - e1 <= 12) {
-          for (let ep = e1 + 1; ep <= e2; ep++) {
-            pairs.push({ season: s, episode: ep });
-            episodes.add(ep);
-          }
+          for (let ep = e1 + 1; ep <= e2; ep++) addEpisode(pairs, seasons, episodes, s, ep);
         }
       }
     }
   }
 
-  NUM_X_NUM_RE.lastIndex = 0;
-  while ((m = NUM_X_NUM_RE.exec(low)) !== null) {
-    const s = parseInt(m[1], 10);
-    const e = parseInt(m[2], 10);
-    if (Number.isFinite(s) && Number.isFinite(e)) {
-      pairs.push({ season: s, episode: e });
-      seasons.add(s);
-      episodes.add(e);
-    }
-  }
+  if (low.indexOf('x') !== -1) collectEpisodeRe(low, NUM_X_NUM_RE, pairs, seasons, episodes);
+  if (low.indexOf('season') !== -1) collectEpisodeRe(low, SEASON_EP_RE, pairs, seasons, episodes);
 
-  SEASON_EP_RE.lastIndex = 0;
-  while ((m = SEASON_EP_RE.exec(low)) !== null) {
-    const s = parseInt(m[1], 10);
-    const e = parseInt(m[2], 10);
-    if (Number.isFinite(s) && Number.isFinite(e)) {
-      pairs.push({ season: s, episode: e });
-      seasons.add(s);
-      episodes.add(e);
+  if (low.indexOf('s') !== -1) {
+    SEASON_ONLY_RE.lastIndex = 0;
+    while ((m = SEASON_ONLY_RE.exec(low)) !== null) {
+      const s = parseInt(m[1] || m[2], 10);
+      if (Number.isFinite(s)) seasons.add(s);
     }
-  }
-
-  SEASON_ONLY_RE.lastIndex = 0;
-  while ((m = SEASON_ONLY_RE.exec(low)) !== null) {
-    const s = parseInt(m[1] || m[2], 10);
-    if (Number.isFinite(s)) seasons.add(s);
   }
 
   if (pairs.length === 0) {
-    EP_WORD_RE.lastIndex = 0;
-    while ((m = EP_WORD_RE.exec(low)) !== null) {
-      const e = parseInt(m[1], 10);
-      if (Number.isFinite(e)) {
-        episodes.add(e);
-        hasWordEpisode = true;
+    if (low.indexOf('ep') !== -1) {
+      EP_WORD_RE.lastIndex = 0;
+      while ((m = EP_WORD_RE.exec(low)) !== null) {
+        const e = parseInt(m[1], 10);
+        if (Number.isFinite(e)) {
+          episodes.add(e);
+          hasWordEpisode = true;
+        }
       }
     }
-    EP_SHORT_RE.lastIndex = 0;
-    while ((m = EP_SHORT_RE.exec(low)) !== null) {
-      const e = parseInt(m[1], 10);
-      if (Number.isFinite(e)) episodes.add(e);
+    if (low.indexOf('e') !== -1) {
+      EP_SHORT_RE.lastIndex = 0;
+      while ((m = EP_SHORT_RE.exec(low)) !== null) {
+        const e = parseInt(m[1], 10);
+        if (Number.isFinite(e)) episodes.add(e);
+      }
     }
   }
 
@@ -531,7 +527,7 @@ export function matchDebridCloudTitle(
   episode?: number
 ): DebridCloudItem[] {
   if (!Array.isArray(items) || items.length === 0) return [];
-  const rawTitleTokens = tokenizeAlphaNum(typeof title === 'string' ? title : '');
+  const rawTitleTokens = tokenizeNormalized(stripDiacriticsLower(typeof title === 'string' ? title : ''));
   if (rawTitleTokens.length === 0) return [];
 
   const titleTokens = uniqueTokens(rawTitleTokens);
@@ -550,7 +546,8 @@ export function matchDebridCloudTitle(
     const item = items[i];
     if (!item || item.status !== 'ready' || typeof item.name !== 'string' || !item.name.trim()) continue;
 
-    const itemTokens = tokenizeAlphaNum(item.name);
+    const itemLow = stripDiacriticsLower(item.name);
+    const itemTokens = tokenizeNormalized(itemLow);
     if (itemTokens.length === 0) continue;
     const itemTokenSet = new Set<string>(itemTokens);
 
@@ -566,7 +563,7 @@ export function matchDebridCloudTitle(
       continue;
     }
 
-    const epInfo = parseItemEpisodes(item.name);
+    const epInfo = parseItemEpisodes(itemLow);
     let epBonus = 0;
 
     if (wantSeason !== undefined && wantEpisode !== undefined) {
@@ -620,7 +617,7 @@ export function matchDebridCloudTitle(
       score += 25;
     }
 
-    const height = inferHeight({ label: item.name, url: item.streamUrl }, item.name);
+    const height = inferHeightFromText(item.name);
     if (height >= 2160) score += 40;
     else if (height >= 1440) score += 32;
     else if (height >= 1080) score += 25;

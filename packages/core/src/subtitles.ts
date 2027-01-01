@@ -54,6 +54,17 @@ const TTML_P_RE = /<p\b([^>]*)>([\s\S]*?)<\/p>/gi;
 const TTML_BEGIN_RE = /\bbegin\s*=\s*"([^"]+)"/i;
 const TTML_END_RE = /\bend\s*=\s*"([^"]+)"/i;
 const TTML_DUR_RE = /\bdur\s*=\s*"([^"]+)"/i;
+const CRLF_RE = /\r\n?/g;
+const FLEX_UNIT_RE = /^(\d+(?:\.\d+)?)(ms|s|m|h)$/i;
+const FLEX_TIME_RE = /^(?:(\d{1,2}):)?(\d{2}):(\d{2})(?:[.,:](\d{1,3}))?$/;
+const ASS_TAG_ANY_RE = /\{[^}]*\}/;
+const SRT_INDEX_LINE_RE = /^\d+\s*$/gm;
+const VTT_HEAD_TIMING_RE = /^\d{2}:\d{2}:\d{2}\.\d{3}\s*-->/;
+const NOTE_BLOCK_RE = /^(?:NOTE|STYLE|REGION)(?:\s|$)/;
+
+function normalizeNewlines(s: string): string {
+  return s.indexOf('\r') === -1 ? s : s.replace(CRLF_RE, '\n');
+}
 
 // ISO 639-2T / 639-2B bibliographic + aliases -> canonical ISO 639-1 (preserving pt-br, zh-tw, zh-cn)
 const LANG_TO_CANON: Record<string, string> = {
@@ -239,6 +250,16 @@ function normalizeImdb(raw?: string): string {
   return m ? m[1].toLowerCase() : '';
 }
 
+function normalizeLangList(list?: string[], map?: (s: string) => string): string[] {
+  const out: string[] = [];
+  if (!list) return out;
+  for (let i = 0; i < list.length; i++) {
+    const v = map ? map(list[i]) : normalizeSubLang(list[i]);
+    if (v && out.indexOf(v) === -1) out.push(v);
+  }
+  return out;
+}
+
 function imdbDigits(raw?: string): string {
   const tt = normalizeImdb(raw);
   return tt ? tt.slice(2).replace(/^0+/, '') || '0' : '';
@@ -246,7 +267,8 @@ function imdbDigits(raw?: string): string {
 
 /** Normalize BCP-47, ISO 639-1/2T/2B bibliographic, or full language name to canonical code. */
 export function normalizeSubLang(input?: string): string {
-  const raw = String(input || '').trim().toLowerCase().replace(/_/g, '-');
+  let raw = String(input || '').trim().toLowerCase();
+  if (raw.indexOf('_') !== -1) raw = raw.replace(/_/g, '-');
   if (!raw) return '';
   if (LANG_TO_CANON[raw]) return LANG_TO_CANON[raw];
   const base = raw.split('-')[0];
@@ -270,11 +292,8 @@ export function formatAudioLangBadge(code?: string, label?: string): string {
   return raw.slice(0, 3).toUpperCase();
 }
 
-/** Canonical language match without `startsWith` false positives (`es` never matches `est`). */
-export function subLangMatches(want: string, candLang?: string, candLabel?: string): boolean {
-  const w = normalizeSubLang(want);
+function langMatchesCanon(w: string, c: string, labelCanon?: string): boolean {
   if (!w) return true;
-  const c = normalizeSubLang(candLang);
   if (c) {
     if (c === w) return true;
     if (w === 'pt' && c === 'pt-br') return true;
@@ -283,11 +302,27 @@ export function subLangMatches(want: string, candLang?: string, candLabel?: stri
     if ((w === 'zh-cn' || w === 'zh-tw') && c === 'zh') return true;
     return false;
   }
-  if (candLabel) {
-    const lc = normalizeSubLang(candLabel);
+  if (labelCanon) {
+    const lc = labelCanon;
     if (lc) return lc === w || (w === 'pt' && lc === 'pt-br') || (w === 'zh' && (lc === 'zh-cn' || lc === 'zh-tw'));
   }
   return false;
+}
+
+function findLangIndex(wants: string[], lang: string, labelCanon?: string): number {
+  for (let i = 0; i < wants.length; i++) {
+    if (langMatchesCanon(wants[i], lang, labelCanon)) return i;
+  }
+  return -1;
+}
+
+function acceptsLang(wants: string[], lang: string, labelCanon?: string): boolean {
+  return wants.length === 0 || !lang || findLangIndex(wants, lang, labelCanon) >= 0;
+}
+
+/** Canonical language match without `startsWith` false positives (`es` never matches `est`). */
+export function subLangMatches(want: string, candLang?: string, candLabel?: string): boolean {
+  return langMatchesCanon(normalizeSubLang(want), normalizeSubLang(candLang), normalizeSubLang(candLabel));
 }
 
 export function toSubdlLang(code?: string): string {
@@ -368,11 +403,15 @@ function fmtVttTime(sec: number): string {
 function parseFlexTime(raw: string): number {
   const s = String(raw || '').trim();
   if (!s) return NaN;
-  if (/^\d+(?:\.\d+)?s$/i.test(s)) return parseFloat(s);
-  if (/^\d+(?:\.\d+)?ms$/i.test(s)) return parseFloat(s) / 1000;
-  if (/^\d+(?:\.\d+)?m$/i.test(s)) return parseFloat(s) * 60;
-  if (/^\d+(?:\.\d+)?h$/i.test(s)) return parseFloat(s) * 3600;
-  const m = /^(?:(\d{1,2}):)?(\d{2}):(\d{2})(?:[.,:](\d{1,3}))?$/.exec(s);
+  const last = s.charCodeAt(s.length - 1);
+  if ((last >= 65 && last <= 90) || (last >= 97 && last <= 122)) {
+    const unit = FLEX_UNIT_RE.exec(s);
+    if (!unit) return NaN;
+    const v = parseFloat(unit[1]);
+    const u = unit[2].toLowerCase();
+    return u === 'ms' ? v / 1000 : u === 'm' ? v * 60 : u === 'h' ? v * 3600 : v;
+  }
+  const m = FLEX_TIME_RE.exec(s);
   if (!m) return NaN;
   const h = m[1] ? parseInt(m[1], 10) : 0;
   const min = parseInt(m[2], 10);
@@ -383,8 +422,8 @@ function parseFlexTime(raw: string): number {
 }
 
 function sanitizeVttCueText(raw: string): string {
-  const normalized = raw.replace(/\r\n?/g, '\n').trim();
-  if (!normalized) return '';
+  const normalized = raw.trim();
+  if (!normalized || normalized.indexOf('<') === -1) return normalized;
   return normalized.replace(ANY_TAG_RE, (tag) => {
     if (ALLOWED_VTT_TAG_RE.test(tag)) return tag;
     // Preserve emoticons / stage directions like "<3", "<sighs>", "<laughs>"
@@ -396,7 +435,7 @@ function sanitizeVttCueText(raw: string): string {
 
 /** Parse WebVTT cues robustly: strips BOM, handles `\r`, skips NOTE/STYLE/REGION, sorts cues, preserves `<3`. */
 export function parseSubtitleCues(vtt: string): VttCue[] {
-  const body = stripLeadingBom(String(vtt || '')).replace(/\r\n?/g, '\n');
+  const body = normalizeNewlines(stripLeadingBom(String(vtt || '')));
   if (!body.trim()) return [];
   const lines = body.split('\n');
   const cues: VttCue[] = [];
@@ -404,7 +443,7 @@ export function parseSubtitleCues(vtt: string): VttCue[] {
   while (i < lines.length) {
     const raw = lines[i].trim();
     if (!raw || raw.startsWith('WEBVTT')) { i++; continue; }
-    if (/^(?:NOTE|STYLE|REGION)(?:\s|$)/.test(raw)) {
+    if (NOTE_BLOCK_RE.test(raw)) {
       i++;
       while (i < lines.length && lines[i].trim() !== '') i++;
       continue;
@@ -453,27 +492,26 @@ export function findActiveSubtitleCue(cues: VttCue[], timeSec: number): string {
     else hi = mid - 1;
   }
   if (idx < 0) return '';
-  const hits: string[] = [];
-  let maxGapCheck = idx;
+  let out = '';
   for (let i = idx; i >= 0; i--) {
     const c = cues[i];
     if (c.end >= timeSec) {
-      if (c.text) hits.push(c.text);
+      if (c.text) out = out ? `${c.text}\n${out}` : c.text;
     } else if (idx - i > 64 && timeSec - c.end > 120) {
       break;
     }
-    maxGapCheck = i;
   }
-  void maxGapCheck;
-  if (hits.length === 0) return '';
-  if (hits.length === 1) return hits[0];
-  hits.reverse();
-  return hits.join('\n');
+  return out;
 }
 
 function sortAndEmitVtt(cues: VttCue[]): string {
   if (!cues.length) return 'WEBVTT\n\n';
-  cues.sort((a, b) => a.start - b.start || a.end - b.end);
+  let sorted = true;
+  for (let i = 1; i < cues.length; i++) {
+    const a = cues[i - 1], b = cues[i];
+    if (b.start < a.start || (b.start === a.start && b.end < a.end)) { sorted = false; break; }
+  }
+  if (!sorted) cues.sort((a, b) => a.start - b.start || a.end - b.end);
   const out: string[] = ['WEBVTT', ''];
   for (let i = 0; i < cues.length; i++) {
     out.push(`${fmtVttTime(cues[i].start)} --> ${fmtVttTime(cues[i].end)}`);
@@ -586,13 +624,14 @@ function normalizeSrtTimingLines(body: string): string {
   let changed = false;
   for (let i = 0; i < lines.length; i++) {
     const t = lines[i].trim();
-    const m = SRT_TIME_RE.exec(t);
+    const c0 = t.charCodeAt(0);
+    const m = c0 >= 48 && c0 <= 57 ? SRT_TIME_RE.exec(t) : null;
     if (m) {
       const sMs = m[4].length === 1 ? `${m[4]}00` : m[4].length === 2 ? `${m[4]}0` : m[4];
       const eMs = m[8].length === 1 ? `${m[8]}00` : m[8].length === 2 ? `${m[8]}0` : m[8];
       lines[i] = `${pad2(parseInt(m[1], 10))}:${m[2]}:${m[3]}.${sMs} --> ${pad2(parseInt(m[5], 10))}:${m[6]}:${m[7]}.${eMs}${m[9] || ''}`;
       changed = true;
-    } else if (changed && ASS_TAG_RE.test(lines[i])) {
+    } else if (changed && lines[i].indexOf('{') !== -1 && ASS_TAG_ANY_RE.test(lines[i])) {
       lines[i] = lines[i].replace(ASS_TAG_RE, '');
     }
   }
@@ -601,7 +640,7 @@ function normalizeSrtTimingLines(body: string): string {
 
 /** Robust universal subtitle normalizer/converter (WebVTT, relaxed SRT, ASS/SSA sans `\p1`, MicroDVD, SubViewer, TTML). */
 export function normalizeAndConvertSubtitleToVtt(raw: string, hooks?: SubtitleConvertHooks): string {
-  const body = stripLeadingBom(String(raw || '')).replace(/\r\n?/g, '\n');
+  const body = normalizeNewlines(stripLeadingBom(String(raw || '')));
   const trimmed = body.trim();
   if (!trimmed) return 'WEBVTT\n\n';
   if (/^WEBVTT(?:\s|$)/i.test(trimmed)) {
@@ -618,56 +657,72 @@ export function normalizeAndConvertSubtitleToVtt(raw: string, hooks?: SubtitleCo
     const cues = parseSubtitleCues(converted);
     return cues.length ? sortAndEmitVtt(cues) : converted;
   }
-  if (MICRODVD_LINE_RE.test(trimmed.split('\n')[0].trim())) {
+  const firstNl = trimmed.indexOf('\n');
+  const firstLine = firstNl >= 0 ? trimmed.slice(0, firstNl) : trimmed;
+  if (MICRODVD_LINE_RE.test(firstLine.trim())) {
     return convertMicroDvdToVtt(body);
   }
-  if (/^\[INFORMATION\]/i.test(head) || SUBVIEWER_TIME_RE.test(trimmed.split('\n').slice(0, 20).find((l) => SUBVIEWER_TIME_RE.test(l.trim())) || '')) {
+  if (/^\[INFORMATION\]/i.test(head) || hasSubViewerTimingInHead(trimmed)) {
     return convertSubViewerToVtt(body);
   }
   const repaired = normalizeSrtTimingLines(body);
-  const converted = repaired.indexOf('-->') !== -1 && /^\d{2}:\d{2}:\d{2}\.\d{3}\s*-->/.test(repaired.split('\n').find((l) => l.indexOf('-->') !== -1) || '')
-    ? `WEBVTT\n\n${repaired.replace(/^\d+\s*$/gm, '').trim()}\n`
+  const arrow = repaired.indexOf('-->');
+  let arrowLine = '';
+  if (arrow !== -1) {
+    const lineStart = repaired.lastIndexOf('\n', arrow) + 1;
+    let lineEnd = repaired.indexOf('\n', arrow);
+    if (lineEnd === -1) lineEnd = repaired.length;
+    arrowLine = repaired.slice(lineStart, lineEnd);
+  }
+  const converted = arrow !== -1 && VTT_HEAD_TIMING_RE.test(arrowLine)
+    ? `WEBVTT\n\n${repaired.replace(SRT_INDEX_LINE_RE, '').trim()}\n`
     : (hooks?.srtToVtt ? hooks.srtToVtt(repaired) : convertSubtitleTextToVtt(repaired));
   const cues = parseSubtitleCues(converted);
   return cues.length ? sortAndEmitVtt(cues) : converted;
 }
 
-function isBoundaryChar(ch: string): boolean {
-  if (!ch) return true;
-  const c = ch.charCodeAt(0);
-  return !((c >= 48 && c <= 57) || (c >= 97 && c <= 122));
+function hasSubViewerTimingInHead(s: string): boolean {
+  let pos = 0;
+  for (let n = 0; n < 20 && pos <= s.length; n++) {
+    const nl = s.indexOf('\n', pos);
+    const end = nl === -1 ? s.length : nl;
+    if (SUBVIEWER_TIME_RE.test(s.slice(pos, end).trim())) return true;
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  return false;
 }
 
 function matchSeasonEpisodeTokens(low: string, season: number, episode: number): boolean {
   const s = season;
   const e = episode;
   // Standard S01E02, S1.E2, S01.Ep02, S01_E02, S01-E02, 1x02, multi-ep S01E01-03 / S01E01E02
-  const seRe = /(?:^|[^a-z0-9])s(\d{1,2})[._\-\s]*e(?:p(?:isode)?)?[._\-\s]*(\d{1,3})(?:[._\-\s]*(?:-|to|e(?:p)?)?[._\-\s]*(\d{1,3}))?(?:$|[^a-z0-9])/gi;
+  SEASON_EPISODE_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = seRe.exec(low)) !== null) {
+  while ((m = SEASON_EPISODE_RE.exec(low)) !== null) {
     const ms = parseInt(m[1], 10);
     const me1 = parseInt(m[2], 10);
     const me2 = m[3] ? parseInt(m[3], 10) : me1;
     if (ms === s && e >= Math.min(me1, me2) && e <= Math.max(me1, me2) && Math.abs(me2 - me1) <= 12) return true;
   }
-  const xRe = /(?:^|[^a-z0-9])(\d{1,2})x(\d{1,3})(?:(?:-|x)(\d{1,3}))?(?:$|[^a-z0-9])/gi;
-  while ((m = xRe.exec(low)) !== null) {
+  SEASON_X_EPISODE_RE.lastIndex = 0;
+  while ((m = SEASON_X_EPISODE_RE.exec(low)) !== null) {
     const ms = parseInt(m[1], 10);
     const me1 = parseInt(m[2], 10);
     const me2 = m[3] ? parseInt(m[3], 10) : me1;
     if (ms === s && e >= Math.min(me1, me2) && e <= Math.max(me1, me2) && Math.abs(me2 - me1) <= 12) return true;
   }
-  const wordRe = /season[._\-\s]*(\d{1,2})[._\-\s/]+(?:ep(?:isode)?)[._\-\s]*(\d{1,3})(?:$|[^a-z0-9])/gi;
-  while ((m = wordRe.exec(low)) !== null) {
+  SEASON_WORD_EPISODE_RE.lastIndex = 0;
+  while ((m = SEASON_WORD_EPISODE_RE.exec(low)) !== null) {
     if (parseInt(m[1], 10) === s && parseInt(m[2], 10) === e) return true;
   }
   // Folder season + bare episode number in filename (e.g. "Show.S02/03 - Title.mkv" or "Show.S02/Episode 03.mkv")
-  const seasonOnly = new RegExp(`(?:^|[^a-z0-9])(?:s0*${s}|season[._\\-\\s]*0*${s})(?:$|[^a-z0-9])`, 'i');
+  const seasonOnly = seasonTokenRe(s);
   if (seasonOnly.test(low)) {
+    BARE_EPISODE_RE.lastIndex = 0;
     const slash = Math.max(low.lastIndexOf('/'), low.lastIndexOf('\\'));
     const base = slash >= 0 ? low.slice(slash + 1) : low;
-    const epRe = /(?:^|[^a-z0-9])(?:ep(?:isode)?[._\-\s]*)?(\d{1,3})(?:$|[^a-z0-9])/gi;
-    while ((m = epRe.exec(base)) !== null) {
+    while ((m = BARE_EPISODE_RE.exec(base)) !== null) {
       const val = parseInt(m[1], 10);
       if (val === e) {
         const before = m.index > 0 ? base[m.index - 1] : '';
@@ -680,6 +735,20 @@ function matchSeasonEpisodeTokens(low: string, season: number, episode: number):
     }
   }
   return false;
+}
+
+const SEASON_EPISODE_RE = /(?:^|[^a-z0-9])s(\d{1,2})[._\-\s]*e(?:p(?:isode)?)?[._\-\s]*(\d{1,3})(?:[._\-\s]*(?:-|to|e(?:p)?)?[._\-\s]*(\d{1,3}))?(?:$|[^a-z0-9])/gi;
+const SEASON_X_EPISODE_RE = /(?:^|[^a-z0-9])(\d{1,2})x(\d{1,3})(?:(?:-|x)(\d{1,3}))?(?:$|[^a-z0-9])/gi;
+const SEASON_WORD_EPISODE_RE = /season[._\-\s]*(\d{1,2})[._\-\s/]+(?:ep(?:isode)?)[._\-\s]*(\d{1,3})(?:$|[^a-z0-9])/gi;
+const BARE_EPISODE_RE = /(?:^|[^a-z0-9])(?:ep(?:isode)?[._\-\s]*)?(\d{1,3})(?:$|[^a-z0-9])/gi;
+let seasonCacheKey = -1;
+let seasonCacheRe: RegExp = /$^/;
+function seasonTokenRe(s: number): RegExp {
+  if (seasonCacheKey !== s) {
+    seasonCacheKey = s;
+    seasonCacheRe = new RegExp(`(?:^|[^a-z0-9])(?:s0*${s}|season[._\\-\\s]*0*${s})(?:$|[^a-z0-9])`, 'i');
+  }
+  return seasonCacheRe;
 }
 
 /** ES2017-safe TV & anime episode matcher (no regex lookbehind). */
@@ -776,8 +845,8 @@ export function buildOpenSubtitlesSearchUrl(opts: SubtitleSearchOptions, apiBase
     const q = cleanSubtitleQuery(opts.query);
     if (q) params.push(['query', q]);
   }
-  const langs = (opts.languages || []).map((l) => normalizeSubLang(l)).filter(Boolean);
-  if (langs.length > 0) params.push(['languages', Array.from(new Set(langs)).join(',')]);
+  const langs = normalizeLangList(opts.languages);
+  if (langs.length > 0) params.push(['languages', langs.join(',')]);
   params.push(['order_by', 'download_count']);
   params.push(['order_direction', 'desc']);
   return `${apiBase.replace(/\/+$/, '')}/subtitles?${buildQuery(params)}`;
@@ -833,15 +902,15 @@ export function buildSubdlSearchUrl(opts: SubtitleSearchOptions, apiKey: string,
     if (typeof opts.season === 'number' && opts.season >= 0) params.push(['season_number', String(opts.season)]);
     if (typeof opts.episode === 'number' && opts.episode >= 0) params.push(['episode_number', String(opts.episode)]);
   }
-  const sdLangs = (opts.languages || []).map((l) => toSubdlLang(l)).filter(Boolean);
-  if (sdLangs.length > 0) params.push(['languages', Array.from(new Set(sdLangs)).join(',')]);
+  const sdLangs = normalizeLangList(opts.languages, toSubdlLang);
+  if (sdLangs.length > 0) params.push(['languages', sdLangs.join(',')]);
   return `${apiBase.replace(/\/+$/, '')}/subtitles?${buildQuery(params)}`;
 }
 
 export function parseSubdlResponse(raw: unknown, wantLangs?: string[], dlBase = 'https://dl.subdl.com'): SubtitleItem[] {
   const subs = (raw as { subtitles?: unknown })?.subtitles;
   if (!Array.isArray(subs)) return [];
-  const wants = (wantLangs || []).map((l) => normalizeSubLang(l)).filter(Boolean);
+  const wants = normalizeLangList(wantLangs);
   const out: SubtitleItem[] = [];
   for (let i = 0; i < subs.length; i++) {
     const it = subs[i] as Record<string, unknown> | null;
@@ -851,7 +920,7 @@ export function parseSubdlResponse(raw: unknown, wantLangs?: string[], dlBase = 
     const fullUrl = HTTP_URL_RE.test(rawUrl) ? rawUrl : `${dlBase.replace(/\/+$/, '')}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`;
     const rawLang = String(it.language || it.lang || '');
     const lang = normalizeSubLang(rawLang) || inferSubtitleLang(fullUrl, String(it.release_name || ''));
-    if (wants.length > 0 && lang && !wants.some((w) => subLangMatches(w, lang))) continue;
+    if (!acceptsLang(wants, lang)) continue;
     const release = String(it.release_name || it.name || '').trim();
     out.push({
       id: `subdl:${fullUrl}`,
@@ -878,7 +947,7 @@ export function buildSubsourceSearchRequest(
   const isSeries = opts.type === 'series' || (typeof opts.season === 'number' && opts.season >= 0 && typeof opts.episode === 'number' && opts.episode >= 0);
   if (tt) params.push(['imdb', tt]);
   if (isSeries && typeof opts.season === 'number' && opts.season >= 0) params.push(['season', String(opts.season)]);
-  const ssLang = (opts.languages || []).map((l) => toSubsourceLang(l)).filter(Boolean)[0];
+  const ssLang = normalizeLangList(opts.languages, toSubsourceLang)[0];
   if (ssLang) params.push(['language', ssLang]);
   if (!tt) {
     const q = cleanSubtitleQuery(opts.query);
@@ -892,7 +961,7 @@ export function buildSubsourceSearchRequest(
 
 export function parseSubsourceResponse(raw: unknown, opts?: SubtitleSearchOptions, apiBase = 'https://api.subsource.net/api/v1'): SubtitleItem[] {
   const list = Array.isArray(raw) ? raw : Array.isArray((raw as { data?: unknown })?.data) ? ((raw as { data: unknown[] }).data) : [];
-  const wants = (opts?.languages || []).map((l) => normalizeSubLang(l)).filter(Boolean);
+  const wants = normalizeLangList(opts?.languages);
   const out: SubtitleItem[] = [];
   for (let i = 0; i < list.length; i++) {
     const it = list[i] as Record<string, unknown> | null;
@@ -900,7 +969,7 @@ export function parseSubsourceResponse(raw: unknown, opts?: SubtitleSearchOption
     const subId = it.subtitleId != null ? String(it.subtitleId) : it.id != null ? String(it.id) : '';
     if (!subId) continue;
     const lang = normalizeSubLang(String(it.language || ''));
-    if (wants.length > 0 && lang && !wants.some((w) => subLangMatches(w, lang))) continue;
+    if (!acceptsLang(wants, lang)) continue;
     const release = String(it.releaseInfo || it.release_name || it.title || '').trim();
     if (opts?.season != null && opts?.episode != null && typeof it.files === 'number' && it.files < 2 && release) {
       if (!matchesEpisodeName(release, opts.season, opts.episode, { absoluteEpisode: opts.absoluteEpisode })) continue;
@@ -938,7 +1007,7 @@ export function parseStremioSubResponse(
   limit = 40
 ): SubtitleItem[] {
   const list = Array.isArray((raw as { subtitles?: unknown })?.subtitles) ? ((raw as { subtitles: unknown[] }).subtitles) : [];
-  const wants = (wantLangs || []).map((l) => normalizeSubLang(l)).filter(Boolean);
+  const wants = normalizeLangList(wantLangs);
   const scored: Array<{ item: SubtitleItem; score: number }> = [];
   for (let i = 0; i < list.length; i++) {
     const it = list[i] as Record<string, unknown> | null;
@@ -946,12 +1015,13 @@ export function parseStremioSubResponse(
     const url = String(it.url || '').trim();
     if (!HTTP_URL_RE.test(url)) continue;
     const rawLang = String(it.lang || it.language || '');
-    const lang = normalizeSubLang(rawLang) || inferSubtitleLang(url);
+    const rawLangNorm = normalizeSubLang(rawLang);
+    const lang = rawLangNorm || inferSubtitleLang(url);
     const idTag = String(it.id || `${i + 1}`).slice(0, 24);
     const release = String(it.title || it.release || '').trim();
     let langRank = 0;
     if (wants.length > 0) {
-      const idx = wants.findIndex((w) => subLangMatches(w, lang, rawLang));
+      const idx = findLangIndex(wants, lang, rawLangNorm);
       if (idx === -1) continue;
       langRank = (wants.length - idx) * 100;
     }
@@ -980,14 +1050,14 @@ export function buildSubtitleDbSearchUrl(opts: SubtitleSearchOptions, apiBase = 
   const params: Array<[string, string]> = [['imdb_id', tt]];
   if (typeof opts.season === 'number' && opts.season >= 0) params.push(['season', String(opts.season)]);
   if (typeof opts.episode === 'number' && opts.episode >= 0) params.push(['episode', String(opts.episode)]);
-  const langs = (opts.languages || []).map((l) => normalizeSubLang(l)).filter(Boolean);
+  const langs = normalizeLangList(opts.languages);
   if (langs.length === 1) params.push(['language', langs[0]]);
   return `${apiBase.replace(/\/+$/, '')}/subtitles?${buildQuery(params)}`;
 }
 
 export function parseSubtitleDbResponse(raw: unknown, wantLangs?: string[]): SubtitleItem[] {
   const list = Array.isArray(raw) ? raw : Array.isArray((raw as { subtitles?: unknown })?.subtitles) ? ((raw as { subtitles: unknown[] }).subtitles) : [];
-  const wants = (wantLangs || []).map((l) => normalizeSubLang(l)).filter(Boolean);
+  const wants = normalizeLangList(wantLangs);
   const out: SubtitleItem[] = [];
   for (let i = 0; i < list.length; i++) {
     const it = list[i] as Record<string, unknown> | null;
@@ -995,7 +1065,7 @@ export function parseSubtitleDbResponse(raw: unknown, wantLangs?: string[]): Sub
     const url = String(it.url || it.download_url || '').trim();
     if (!HTTP_URL_RE.test(url)) continue;
     const lang = normalizeSubLang(String(it.language || it.lang || ''));
-    if (wants.length > 0 && lang && !wants.some((w) => subLangMatches(w, lang))) continue;
+    if (!acceptsLang(wants, lang)) continue;
     const release = String(it.release || it.title || it.name || '').trim();
     out.push({
       id: `sdb:${url}`,
@@ -1016,14 +1086,14 @@ export function buildWyzieSearchUrl(opts: SubtitleSearchOptions, apiBase = 'http
   const params: Array<[string, string]> = [['id', id], ['format', 'srt']];
   if (typeof opts.season === 'number' && opts.season >= 0) params.push(['season', String(opts.season)]);
   if (typeof opts.episode === 'number' && opts.episode >= 0) params.push(['episode', String(opts.episode)]);
-  const langs = (opts.languages || []).map((l) => normalizeSubLang(l)).filter(Boolean);
-  if (langs.length > 0) params.push(['language', Array.from(new Set(langs)).join(',')]);
+  const langs = normalizeLangList(opts.languages);
+  if (langs.length > 0) params.push(['language', langs.join(',')]);
   return `${apiBase.replace(/\/+$/, '')}/search?${buildQuery(params)}`;
 }
 
 export function parseWyzieResponse(raw: unknown, wantLangs?: string[]): SubtitleItem[] {
   const list = Array.isArray(raw) ? raw : [];
-  const wants = (wantLangs || []).map((l) => normalizeSubLang(l)).filter(Boolean);
+  const wants = normalizeLangList(wantLangs);
   const out: SubtitleItem[] = [];
   for (let i = 0; i < list.length; i++) {
     const it = list[i] as Record<string, unknown> | null;
@@ -1031,7 +1101,7 @@ export function parseWyzieResponse(raw: unknown, wantLangs?: string[]): Subtitle
     const url = String(it.url || '').trim();
     if (!HTTP_URL_RE.test(url)) continue;
     const lang = normalizeSubLang(String(it.language || it.display || ''));
-    if (wants.length > 0 && lang && !wants.some((w) => subLangMatches(w, lang, String(it.display || '')))) continue;
+    if (!acceptsLang(wants, lang, normalizeSubLang(String(it.display || '')))) continue;
     const release = String(it.fileName || it.display || '').trim();
     out.push({
       id: `wyzie:${String(it.id || url)}`,
@@ -1051,7 +1121,7 @@ export function rankAndDedupeSubtitles(
   lists: SubtitleItem[][],
   opts?: { languages?: string[]; season?: number; episode?: number; absoluteEpisode?: number; preferNonHi?: boolean; limit?: number }
 ): SubtitleItem[] {
-  const wants = (opts?.languages || []).map((l) => normalizeSubLang(l)).filter(Boolean);
+  const wants = normalizeLangList(opts?.languages);
   const seenKey = new Set<string>();
   const flat: Array<{ item: SubtitleItem; score: number }> = [];
   for (let li = 0; li < lists.length; li++) {
@@ -1069,7 +1139,7 @@ export function rankAndDedupeSubtitles(
       if (relKey) seenKey.add(relKey);
       let score = 0;
       if (wants.length > 0) {
-        const idx = wants.findIndex((w) => subLangMatches(w, canon, it.label));
+        const idx = findLangIndex(wants, canon, canon ? '' : normalizeSubLang(it.label));
         if (idx >= 0) score += (wants.length - idx) * 1000;
       }
       if (opts?.season != null && opts?.episode != null && it.release) {

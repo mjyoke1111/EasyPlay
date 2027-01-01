@@ -49,6 +49,7 @@ const HTML_ENTITIES: Record<string, string> = {
   '&gt;': '>',
   '&amp;': '&'
 };
+const BYTE_UNITS: readonly string[] = ['B', 'KB', 'MB', 'GB', 'TB'];
 
 const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   realdebrid: 'Real-Debrid',
@@ -86,15 +87,14 @@ export function formatSizeLabel(bytes?: number): string | undefined {
 
 export function formatBytes(bytes?: number, empty = ''): string {
   if (typeof bytes !== 'number' || !isFinite(bytes) || bytes <= 0) return empty;
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   let n = bytes;
   let i = 0;
-  while (n >= 1024 && i < units.length - 1) {
+  while (n >= 1024 && i < BYTE_UNITS.length - 1) {
     n /= 1024;
     i += 1;
   }
   if (i === 0) return `${Math.round(n)} B`;
-  return `${n >= 100 ? n.toFixed(0) : n.toFixed(1)} ${units[i]}`;
+  return `${n >= 100 ? n.toFixed(0) : n.toFixed(1)} ${BYTE_UNITS[i]}`;
 }
 
 export function parseSizeLabelBytes(label: string): number | undefined {
@@ -138,7 +138,9 @@ export function inferHeightFromTextLoose(text: string): number {
   }
   if (H_1440_LOOSE_RE.test(clean)) return 1440;
   if (H_1080_LOOSE_RE.test(clean)) return 1080;
-  return inferHeightFromText(clean, { includeWxH: true, replaceUnderscore: true });
+  if (H_720_HD_WXH_RE.test(clean)) return 720;
+  if (H_480_RE.test(clean)) return 480;
+  return H_360_RE.test(clean) ? 360 : 0;
 }
 
 export function stripQueryHash(s: string): string {

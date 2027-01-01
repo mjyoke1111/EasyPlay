@@ -47,8 +47,12 @@ function normalizePromoToken(token: string): string {
   return token.toLowerCase().replace(/[._ -]+/g, '');
 }
 
+let cachedHintValue = '';
+let cachedHintTokens: Set<string> | null = null;
+
 function collectTitleAllowedTokens(titleHint?: string): Set<string> | null {
   if (!titleHint) return null;
+  if (titleHint === cachedHintValue) return cachedHintTokens;
   const set = new Set<string>();
   const low = titleHint.toLowerCase();
   TRAILER_KEYWORD_RE.lastIndex = 0;
@@ -57,7 +61,9 @@ function collectTitleAllowedTokens(titleHint?: string): Set<string> | null {
     set.add(normalizePromoToken(m[1]));
     advanceTrailerRegex(m);
   }
-  return set.size > 0 ? set : null;
+  cachedHintValue = titleHint;
+  cachedHintTokens = set.size > 0 ? set : null;
+  return cachedHintTokens;
 }
 
 function hasDisallowedTrailerKeyword(text: string, titleHint?: string): boolean {

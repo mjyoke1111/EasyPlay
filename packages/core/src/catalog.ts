@@ -121,7 +121,6 @@ const KID_SAFE_RATINGS = new Set([
 // after "+", so they need their own branch instead of a trailing \b.
 const KID_BLOCKED_RATINGS = /\b(?:r|nc-17|x|tv-ma|mature|adult|erotic)\b|\b(?:r18|ma15|18|16|15|17|21|13|14|12)\+|\bpg-13\b|\btv-14\b/i;
 const KID_BLOCKED_GENRES = /\b(?:horror|thriller|crime|erotic|adult|mature|war)\b/i;
-const KID_SAFE_GENRES = /\b(?:kids?|family|children|preschool|animation)\b/i;
 
 /**
  * True when a catalog title is safe for the dedicated Kids hub.
@@ -206,10 +205,19 @@ function textField(value: unknown): string | undefined {
   return Array.isArray(value) ? value.map(String).filter(Boolean).join(', ') || undefined : String(value);
 }
 
+function genreText(rawGenres: unknown): string {
+  const genres: unknown[] = Array.isArray(rawGenres) ? rawGenres : typeof rawGenres === 'string' && rawGenres.trim() ? [rawGenres.trim()] : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < genres.length; i++) {
+    const g = String(genres[i]);
+    if (!seen.has(g)) { seen.add(g); out.push(g); }
+  }
+  return out.join(' · ');
+}
+
 export function parseCinemetaMeta(o: Record<string, unknown>, type: 'movie' | 'series'): CatalogTitle {
   const src = isObj(o) ? o : {};
-  const rawGenres = src.genres ?? src.genre;
-  const genres = Array.isArray(rawGenres) ? rawGenres : typeof rawGenres === 'string' && rawGenres.trim() ? [rawGenres.trim()] : [];
   const episodes: CatalogEpisode[] = [];
   if (Array.isArray(src.videos)) {
     for (const v of src.videos) {
@@ -233,7 +241,7 @@ export function parseCinemetaMeta(o: Record<string, unknown>, type: 'movie' | 's
     released: String(src.released ?? ''), rating: String(src.imdbRating ?? ''),
     poster: String(src.poster ?? '').replace('/poster/small/', '/poster/medium/'),
     background: String(src.background ?? ''), overview: String(src.description ?? ''), runtime: String(src.runtime ?? ''),
-    genres: [...new Set(genres.map(String))].join(' · '), trailer: firstTrailer ? String(firstTrailer.source ?? '') : '',
+    genres: genreText(src.genres ?? src.genre), trailer: firstTrailer ? String(firstTrailer.source ?? '') : '',
     anime: false, episodes, ageRating: textField(src.ageRating), director: textField(src.director),
     writer: textField(src.writer), country: textField(src.country), awards: textField(src.awards),
     cast: Array.isArray(src.cast) ? src.cast.map(String).slice(0, 20) : undefined
@@ -301,14 +309,12 @@ export function parseBrandTitle(x: Record<string, unknown>): CatalogTitle | null
   if (!isObj(x)) return null;
   const id = String(x.id ?? ''), name = String(x.name ?? '');
   if (!id.startsWith('tt') || !name) return null;
-  const rawGenres = x.genres ?? x.genre;
-  const genres = Array.isArray(rawGenres) ? rawGenres : typeof rawGenres === 'string' && rawGenres.trim() ? [rawGenres.trim()] : [];
   const votes = Number(x.votes);
   const popularity = Number(x.pop);
   return {
     id, tmdb: String(x.tmdb ?? ''), type: String(x.type ?? 'movie') === 'series' ? 'series' : 'movie',
     name, year: String(x.year ?? ''), released: String(x.released ?? ''), rating: String(x.rating ?? ''), poster: String(x.poster ?? ''),
-    background: '', overview: '', runtime: '', genres: [...new Set(genres.map(String))].join(' · '), trailer: '', anime: false, episodes: [],
+    background: '', overview: '', runtime: '', genres: genreText(x.genres ?? x.genre), trailer: '', anime: false, episodes: [],
     tags: Array.isArray(x.tags) ? x.tags.map(String) : undefined,
     ...(Number.isFinite(votes) && votes > 0 ? { votes } : {}),
     ...(Number.isFinite(popularity) && popularity > 0 ? { popularity } : {})
@@ -717,6 +723,10 @@ export function interleave4kSites<T>(
 }
 
 const UNRESOLVED_TPL_RE = /\{(?:tmdb|imdb|season|episode|ep|s|e)\}/i;
+const TPL_TMDB_RE = /\{tmdb\}/gi;
+const TPL_IMDB_RE = /\{imdb\}/gi;
+const TPL_SEASON_RE = /\{(?:season|s)\}/gi;
+const TPL_EPISODE_RE = /\{(?:episode|ep|e)\}/gi;
 
 /** BYO-safe deeplink template resolver supporting `{tmdb}`, `{imdb}`, movie, series, and Season 0 specials. */
 export function resolveDeeplinkTemplates(
@@ -748,6 +758,10 @@ export function resolveDeeplinkTemplates(
   const hasEp = typeof opts.episode === 'number' && Number.isFinite(opts.episode) && opts.episode >= 0;
   const s = hasSeason ? String(opts.season) : '';
   const e = hasEp ? String(opts.episode) : '';
+  const tmdbEnc = hasTmdb ? encodeURIComponent(tmdbStr) : '';
+  const imdbEnc = hasImdb ? encodeURIComponent(imdbRaw) : '';
+  const seasonEnc = hasSeason ? encodeURIComponent(s) : '';
+  const epEnc = hasEp ? encodeURIComponent(e) : '';
   const out: Array<Record<string, unknown> & { url: string }> = [];
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
@@ -763,10 +777,10 @@ export function resolveDeeplinkTemplates(
     }
     if (!tpl) continue;
     let url = tpl;
-    if (hasTmdb) url = url.replace(/\{tmdb\}/gi, encodeURIComponent(tmdbStr));
-    if (hasImdb) url = url.replace(/\{imdb\}/gi, encodeURIComponent(imdbRaw));
-    if (hasSeason) url = url.replace(/\{(?:season|s)\}/gi, encodeURIComponent(s));
-    if (hasEp) url = url.replace(/\{(?:episode|ep|e)\}/gi, encodeURIComponent(e));
+    if (hasTmdb) url = url.replace(TPL_TMDB_RE, tmdbEnc);
+    if (hasImdb) url = url.replace(TPL_IMDB_RE, imdbEnc);
+    if (hasSeason) url = url.replace(TPL_SEASON_RE, seasonEnc);
+    if (hasEp) url = url.replace(TPL_EPISODE_RE, epEnc);
     if (UNRESOLVED_TPL_RE.test(url)) continue;
     if (!HTTP_URL_RE.test(url) && typeof entry.base === 'string' && HTTP_URL_RE.test(entry.base)) {
       url = `${entry.base.replace(/\/+$/, '')}${url.startsWith('/') ? '' : '/'}${url}`;
