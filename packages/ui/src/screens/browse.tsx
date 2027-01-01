@@ -731,10 +731,10 @@ export function Browse(): JSX.Element {
         </div>
       )}
 
-      {(site?.servers.length ?? 0) > 0 && (
+      {(site?.servers?.length ?? 0) > 0 && (
         <div className="browse-chips">
           <span className="muted small">On the page:</span>
-          {site!.servers.map((s) => (
+          {(site!.servers ?? []).map((s) => (
             <button
               key={s.k + s.label}
               data-nav

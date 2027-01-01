@@ -185,6 +185,9 @@ export function ListGrid(): JSX.Element {
       .catch((err) => {
         if (gen !== genRef.current) return;
         toast((err as Error).message, 'error');
+        // Mark the scope loaded so the first-fetch skeleton ends, then let the
+        // explicit retry button drive the next attempt (starting at 0).
+        setLoadedScope(reqScope);
         // No auto retry loop: show an explicit retry button instead.
         setStalled(true);
       })
@@ -217,8 +220,10 @@ export function ListGrid(): JSX.Element {
         .then((more) => {
           if (gen !== genRef.current || !more.length) return;
           setLoadedScope(scopeKey);
-          setItems(mergeCatalogItems([], more, (x) => `${x.type}:${x.id}`));
-          setSkip(more.length);
+          // Refresh page 0 by merging into whatever is shown: rows the user has
+          // already appended stay, refreshed copies of page 0 update in place.
+          setItems((prev) => mergeCatalogItems(more, prev, (x) => `${x.type}:${x.id}`));
+          setSkip((cur) => Math.max(cur, more.length));
         })
         .catch(() => undefined);
       return;
@@ -234,8 +239,10 @@ export function ListGrid(): JSX.Element {
   const retryLoad = useCallback((): void => {
     if (loading) return;
     setStalled(false);
-    if (scopedItems.length === 0) fetchPage(0, []);
-    else fetchPage(skip, scopedItems);
+    if (scopedItems.length === 0) {
+      setSkip(0);
+      fetchPage(0, []);
+    } else fetchPage(skip, scopedItems);
   }, [loading, scopedItems, skip, fetchPage]);
 
   const hasItems = scopedItems.length > 0;
@@ -315,13 +322,13 @@ export function ListGrid(): JSX.Element {
           {displayedItems.map((t, idx) => <PosterCard key={t.id + t.type} t={t} eager={idx < 8} />)}
         </div>
       )}
-      {!done && (
+      {(!done || stalled) && (
         <div ref={sentinel} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
           {loading && scopedItems.length > 0 ? 'Loading more…' : stalled ? (
             <button type="button" data-nav className="chipbtn" onClick={retryLoad}>
               {scopedItems.length > 0 ? 'Could not load more — retry' : 'Could not load — retry'}
             </button>
-          ) : (!loading && scopedItems.length > 0 && (kidsOnly || !!deferredFilter || deferredSort !== 'default') ? (
+          ) : (!loading && !done && scopedItems.length > 0 && (kidsOnly || !!deferredFilter || deferredSort !== 'default') ? (
             <button type="button" data-nav className="chipbtn" onClick={loadMore}>Load more</button>
           ) : null)}
         </div>

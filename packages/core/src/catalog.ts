@@ -117,7 +117,9 @@ const KID_SAFE_RATINGS = new Set([
   'g', 'pg', 'tv-g', 'tv-pg', 'tv-y', 'tv-y7', 'tv-y7-fv', 'u',
   'all', 'all ages', 'general', 'kids', 'fsk 0', 'fsk 6', '0+', '6+', '7+'
 ]);
-const KID_BLOCKED_RATINGS = /\b(?:r|nc-17|x|tv-ma|ma15\+|r18\+|18\+|16\+|15\+|pg-13|tv-14|12\+|13\+|mature|adult|erotic)\b/i;
+// Numeric-plus ratings ("18+", "MA15+", "R18+") have no trailing word boundary
+// after "+", so they need their own branch instead of a trailing \b.
+const KID_BLOCKED_RATINGS = /\b(?:r|nc-17|x|tv-ma|mature|adult|erotic)\b|\b(?:r18|ma15|18|16|15|17|21|13|14|12)\+|\bpg-13\b|\btv-14\b/i;
 const KID_BLOCKED_GENRES = /\b(?:horror|thriller|crime|erotic|adult|mature|war)\b/i;
 const KID_SAFE_GENRES = /\b(?:kids?|family|children|preschool|animation)\b/i;
 

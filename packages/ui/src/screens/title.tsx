@@ -1240,12 +1240,19 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     else void api.site.cancelWarm().catch(() => undefined);
   }, [desktop]);
 
-  const startChainFrom = (i: number): void => {
+  const startChainFrom = (
+    i: number,
+    override?: Array<{ url: string; host: string; search?: boolean; query?: string }>
+  ): void => {
     if (!t || !desktop) return;
-    const list = chainSites.slice(i);
+    // Manual picks pass the already-ordered list; automatic Play keeps the
+    // ranked chain from index 0.
+    const list = override ?? (i === 0 ? chainSites : chainSites.slice(i));
     if (!list.length) { toast(tt('No supported sites in your catalog for this title — add sources'), 'info'); return; }
     desktop.openSiteChain(list, t.name, (t.year || '').split('–')[0], buildMeta(season, episode ?? 1));
-    toast(`Auto-playing across ${list.length} sites — it lands on the first one that works`, 'info');
+    toast(list.length === 1
+      ? 'Opening the selected site — add a mirror or more sites as fallback'
+      : `Opening the selected site first, then ${list.length - 1} fallback${list.length === 2 ? '' : 's'}`, 'info');
   };
 
   const startWebChain = async (
@@ -1770,19 +1777,16 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                         // Manual tap: this exact source opens first. The race list
                         // starts from that provider's entry, then falls back to the rest.
                         setPickedSource(entry.key);
-                        const rankIdx = entry.directIndex;
-                        if (desktop) startChainFrom(rankIdx);
-                        else {
-                          // Manual click: the chosen link opens first, then the rest of
-                          // the ranked direct links, then the search-only sites.
-                          const manualFull = manualChainOrder({
-                            chosen: { url: l.url, host: l.host },
-                            direct: rankedLinks.filter((x) => x !== l),
-                            searchOnly: rankedMore.map((s) => ({ url: s.url, host: s.name, name: s.name })),
-                            titleName: t.name
-                          });
-                          void startWebChain(0, undefined, undefined, false, undefined, manualFull);
-                        }
+                        // Manual tap: the chosen link opens first, then the rest of the
+                        // ranked direct links, then the search-only sites.
+                        const manualFull = manualChainOrder({
+                          chosen: { url: l.url, host: l.host },
+                          direct: rankedLinks.filter((x) => x !== l),
+                          searchOnly: rankedMore.map((s) => ({ url: s.url, host: s.name, name: s.name })),
+                          titleName: t.name
+                        });
+                        if (desktop) startChainFrom(0, manualFull);
+                        else void startWebChain(0, undefined, undefined, false, undefined, manualFull);
                       }}
                       onOpenMirror={(mUrl) => void watchOn({ host: l.host, url: mUrl })}
                     />
@@ -1800,18 +1804,16 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                     onFavoriteChange={() => void api.favorites.list().then(setFavorites).catch(() => undefined)}
                     onOpen={() => {
                       setPickedSource(entry.key);
-                      if (desktop) startChainFrom(rankedLinks.length + entry.searchIndex);
-                      else {
-                        // Search-only provider: it opens first (it searches this
-                        // title on its own site), other search sites follow.
-                        const manualFull = manualChainOrder({
-                          chosen: { url: sm.url, host: sm.name, search: true },
-                          direct: rankedLinks,
-                          searchOnly: rankedMore.filter((x) => x !== sm).map((s) => ({ url: s.url, host: s.name, name: s.name })),
-                          titleName: t.name
-                        });
-                        void startWebChain(0, undefined, undefined, false, undefined, manualFull);
-                      }
+                      // Search-only provider: it opens first (it searches this
+                      // title on its own site), other search sites follow.
+                      const manualFull = manualChainOrder({
+                        chosen: { url: sm.url, host: sm.name, search: true },
+                        direct: rankedLinks,
+                        searchOnly: rankedMore.filter((x) => x !== sm).map((s) => ({ url: s.url, host: s.name, name: s.name })),
+                        titleName: t.name
+                      });
+                      if (desktop) startChainFrom(0, manualFull);
+                      else void startWebChain(0, undefined, undefined, false, undefined, manualFull);
                     }}
                     onOpenMirror={(mUrl, mName) => searchOnSite({ ...sm, url: mUrl, name: mName })}
                   />

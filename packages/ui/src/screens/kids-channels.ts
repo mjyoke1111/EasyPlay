@@ -53,6 +53,7 @@ export async function collectKidsChannels(opts: KidsChannelScanOptions): Promise
   const collected = new Map<string, IptvChannel>();
   let partial = false;
   let failed = false;
+  // (failed is derived at the end: an empty result after any failure)
 
   const remember = (batch: readonly IptvChannel[]): void => {
     let changed = false;
@@ -73,11 +74,16 @@ export async function collectKidsChannels(opts: KidsChannelScanOptions): Promise
     let total = Infinity;
     let lastSignature = '';
     while (!opts.isCancelled?.() && offset < total) {
-      const res = await opts.fetchPage(pid, offset, chunk);
+      let res: KidsChannelPage | null = null;
+      try {
+        res = await opts.fetchPage(pid, offset, chunk);
+      } catch {
+        res = null;
+      }
       if (opts.isCancelled?.()) break;
       if (!res) {
+        // One playlist failing must not hide matches in the playlists after it.
         partial = true;
-        if (collected.size === 0) failed = true;
         break;
       }
       const batch = Array.isArray(res.channels) ? res.channels : [];
@@ -87,11 +93,14 @@ export async function collectKidsChannels(opts: KidsChannelScanOptions): Promise
       lastSignature = signature;
       remember(batch);
       offset += batch.length;
-      if (typeof res.total === 'number' && res.total >= 0) total = res.total;
-      if (batch.length < chunk) break;
+      const knownTotal = typeof res.total === 'number' && res.total >= 0 ? res.total : null;
+      if (knownTotal !== null) total = knownTotal;
+      // A short chunk is only the end when the source did not report a larger
+      // total; with a known total larger than what arrived, keep reading.
+      if (batch.length < chunk && !(knownTotal !== null && offset < knownTotal)) break;
     }
-    if (partial) break;
   }
 
+  failed = partial && collected.size === 0;
   return { channels: [...collected.values()], partial, failed };
 }

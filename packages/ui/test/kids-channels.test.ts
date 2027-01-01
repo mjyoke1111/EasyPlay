@@ -123,3 +123,52 @@ test('Kids channels: cancellation stops the scan without reporting partial', asy
   assert.equal(res.partial, false);
   assert.equal(res.failed, false);
 });
+
+test('Kids channels: a failed playlist does not hide matches in later playlists', async () => {
+  const res = await collectKidsChannels({
+    playlistIds: ['pl-fail', 'pl-ok'],
+    chunk: 10,
+    isKids: isKidsChannel,
+    fetchPage: async (pid, offset) => {
+      if (pid === 'pl-fail') return null;
+      if (offset > 0) return { channels: [], total: 1 };
+      return { channels: [ch('Disney', 'Disney Junior', 'Kids')], total: 1 };
+    }
+  });
+  assert.equal(res.partial, true, 'the failed playlist marks the result partial');
+  assert.equal(res.failed, false, 'later playlists delivered matches');
+  assert.deepEqual(res.channels.map((c) => c.id), ['Disney']);
+});
+
+test('Kids channels: a rejected page promise is treated as a failed playlist, not a crash', async () => {
+  const res = await collectKidsChannels({
+    playlistIds: ['pl-throw', 'pl-ok'],
+    chunk: 10,
+    isKids: isKidsChannel,
+    fetchPage: async (pid, offset) => {
+      if (pid === 'pl-throw') throw new Error('network down');
+      if (offset > 0) return { channels: [], total: 1 };
+      return { channels: [ch('Nick', 'Nickelodeon', 'Kids')], total: 1 };
+    }
+  });
+  assert.deepEqual(res.channels.map((c) => c.id), ['Nick']);
+  assert.equal(res.partial, true);
+});
+
+test('Kids channels: a short chunk with a larger reported total keeps reading', async () => {
+  const all = Array.from({ length: 6 }, (_, i) => ch(`c${i}`, i === 5 ? 'Cartoon Network' : `News ${i}`, i === 5 ? 'Kids' : 'News'));
+  const offsets: number[] = [];
+  const res = await collectKidsChannels({
+    playlistIds: ['pl1'],
+    chunk: 5,
+    isKids: isKidsChannel,
+    fetchPage: async (_pid, offset) => {
+      offsets.push(offset);
+      // First response returns only 2 rows although chunk is 5 and total is 6.
+      if (offset === 0) return { channels: all.slice(0, 2), total: 6 };
+      return { channels: all.slice(offset, offset + 2), total: 6 };
+    }
+  });
+  assert.ok(offsets.includes(2), 'continues past the short chunk because total is larger');
+  assert.deepEqual(res.channels.map((c) => c.id), ['c5']);
+});

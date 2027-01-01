@@ -31,7 +31,7 @@ function KidsMovieGrid(): JSX.Element {
     accept: (t) => isKidSafeTitle(t),
     fetchPage: (from) => api.catalog.list('movie', '', from, { compact: true })
   });
-  const { items, loading, done, stalled, loadMore } = feed;
+  const { items, loading, done, stalled, loadMore, retry } = feed;
   const endRef = useRef<HTMLDivElement | null>(null);
   useInfiniteSentinel(endRef, !done && !stalled && !loading, loadMore, '600px', items.length);
 
@@ -47,7 +47,7 @@ function KidsMovieGrid(): JSX.Element {
       </div>
       {stalled && (
         <div ref={endRef}>
-          <button type="button" data-nav className="chipbtn" onClick={loadMore}>
+          <button type="button" data-nav className="chipbtn" onClick={retry}>
             {items.length ? 'Could not load more — retry' : 'Could not load family movies — retry'}
           </button>
         </div>
@@ -85,11 +85,19 @@ export function Kids(): JSX.Element {
     setChannelsLoading(true);
     setChannelsPartial(false);
     setChannelsFailed(false);
+    setChannels([]);
 
     const loadChannels = async (): Promise<void> => {
       try {
-        const playlists = (await api.iptv.playlists()).filter(isEnabledPlaylist);
-        if (!alive || !playlists.length) return;
+        let playlists: IptvPlaylist[] = [];
+        try {
+          playlists = (await api.iptv.playlists()).filter(isEnabledPlaylist);
+        } catch {
+          if (alive) { setChannels([]); setChannelsFailed(true); setChannelsPartial(false); }
+          return;
+        }
+        if (!alive) return;
+        if (!playlists.length) { setChannels([]); return; }
         const result = await collectKidsChannels({
           playlistIds: playlists.map((p) => p.id),
           isKids: isKidsChannel,
@@ -155,7 +163,7 @@ export function Kids(): JSX.Element {
               {channels.length} channel{channels.length === 1 ? '' : 's'}{channelsPartial ? '+' : ''}
             </span>
           )}
-          {channelsPartial && (
+          {(channelsPartial || channelsFailed) && (
             <button type="button" data-nav className="chipbtn" onClick={() => setChannelsTick((n) => n + 1)}>
               Retry
             </button>

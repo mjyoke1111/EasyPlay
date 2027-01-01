@@ -69,7 +69,7 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
       return;
     }
     const type = asType(req.params.type) ?? fail(400, 'bad type');
-    const withSkip = rawSkip > 0 && !isSearch ? (extra ? `${extra}&skip=${rawSkip}` : `skip=${rawSkip}`) : extra;
+    const withSkip = rawSkip > 0 ? (extra ? `${extra}&skip=${rawSkip}` : `skip=${rawSkip}`) : extra;
     const rows = (await ctx.catalog.list(type, withSkip, country, { fastOnly })) ?? [];
     const out = compact ? rows.map(compactCard) : rows;
     const isPerson = extra.startsWith('person=');
@@ -134,6 +134,7 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
   r.get('/api/catalog/search', catalogCache, wrap(async (req, res) => {
     const q = String(req.query.q ?? '').trim();
     if (!q) { res.json([]); return; }
+    const rawSkip = Math.max(0, Math.min(1_000_000, Math.floor(Number(req.query.skip ?? 0) || 0)));
     const country = String(req.query.country ?? '');
     const enc = encodeURIComponent(q);
     const allowLoopback = allowLoopbackProxy(req);
@@ -165,9 +166,11 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
       if (seen.has(k)) continue;
       seen.add(k);
       merged.push(item);
-      if (merged.length >= 50) break;
     }
-    res.json(merged);
+    // Combined search is resumable: the merged list is bounded but larger than
+    // one page, and skip + 50 slices it so the UI can keep revealing results.
+    const all = merged.slice(0, 500);
+    res.json(all.slice(rawSkip, rawSkip + 50));
   }));
   r.get('/api/catalog/platforms', catalogCache, (req, res) => res.json(platformsForCountry(String(req.query.country ?? ''))));
   r.get('/api/catalog/platform/:id/list', catalogCache, wrap(async (req, res) => {

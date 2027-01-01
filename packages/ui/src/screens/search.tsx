@@ -48,9 +48,14 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState<TabKey>('all');
   const [reveal, setReveal] = useState<Record<string, number>>({ movies: 24, series: 24, channels: 24, sites: 24 });
-  const titlesEndRef = useRef<HTMLDivElement | null>(null);
+  const moviesEndRef = useRef<HTMLDivElement | null>(null);
+  const seriesEndRef = useRef<HTMLDivElement | null>(null);
   const channelsEndRef = useRef<HTMLDivElement | null>(null);
   const sitesEndRef = useRef<HTMLDivElement | null>(null);
+  // Raw-cursor paging for title search results (server slices the combined list at skip).
+  const [moreTitles, setMoreTitles] = useState<{ active: boolean; busy: boolean; done: boolean }>({ active: false, busy: false, done: false });
+  const titlesQRef = useRef('');
+  useEffect(() => { titlesQRef.current = ''; setMoreTitles({ active: false, busy: false, done: false }); }, [initial]);
   const [recents, setRecents] = useState<string[]>(loadRecents);
   const reqIdRef = useRef(0);
   const desktop = useMemo(() => (isDesktop() ? desktopBridge() : null), []);
@@ -148,6 +153,8 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
     const cachedTitles = peekCache<CatalogTitle[]>(`/api/catalog/search?q=${encodeURIComponent(term)}`, true);
     if (cachedTitles) setTitles(cachedTitles);
     setBusy(!cachedTitles);
+    setMoreTitles({ active: true, busy: false, done: false });
+    titlesQRef.current = term;
     let pending = 2;
     const done = (): void => { if (--pending <= 0 && myReq === reqIdRef.current) setBusy(false); };
     filterStatic(term);
@@ -158,10 +165,33 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
       .finally(done);
 
     void api.catalog.search(term)
-      .then((found) => { if (myReq === reqIdRef.current) setTitles(found); })
+      .then((found) => {
+        if (myReq !== reqIdRef.current) return;
+        setTitles(found);
+        setMoreTitles({ active: true, busy: false, done: found.length < 24 });
+      })
       .catch(() => { if (myReq === reqIdRef.current) setTitles([]); })
       .finally(done);
   }, [filterStatic]);
+
+  // Fetch the next raw page of title results (skip = raw offset into the server's merged list).
+  const loadMoreTitles = useCallback((): void => {
+    const term = titlesQRef.current;
+    if (!term || moreTitles.busy || moreTitles.done) return;
+    const myReq = reqIdRef.current;
+    setMoreTitles((m) => ({ ...m, busy: true }));
+    api.catalog.search(term, titles.length)
+      .then((more) => {
+        if (myReq !== reqIdRef.current) return;
+        setTitles((prev) => {
+          const seen = new Set(prev.map((x) => `${x.type}:${x.id}`));
+          const added = (more ?? []).filter((x) => !seen.has(`${x.type}:${x.id}`));
+          return [...prev, ...added];
+        });
+        setMoreTitles({ active: true, busy: false, done: (more ?? []).length === 0 });
+      })
+      .catch(() => { if (myReq === reqIdRef.current) setMoreTitles((m) => ({ ...m, busy: false })); });
+  }, [titles.length, moreTitles.busy, moreTitles.done]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => run(q), 90);
@@ -272,21 +302,22 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   }, [tab, cloudMatches.length, localMatches.length]);
   const nothing = !busy && q.trim().length >= 2 && !hasResults && !matchedLangs.length && !continueMatches.length;
 
-  // Finite result lists reveal progressively as they are scrolled (sentinel
-  // plus a focusable "Show more" button fallback for TV / old WebViews).
-  const activeListLength = (key: 'movies' | 'series'): number => (key === 'movies' ? movies.length : series.length);
-  const activeTitlesKey: 'movies' | 'series' | null =
-    tab === 'series' ? 'series' : tab === 'movies' ? 'movies' : movies.length > 0 ? 'movies' : series.length > 0 ? 'series' : null;
+  // Title lists page from the server by raw cursor (skip = raw count fetched).
+  // Each list gets its own sentinel so tab=all movie hits never block series.
+  const titlesPagingActive = tab === 'all' || tab === 'movies' || tab === 'series';
   useInfiniteSentinel(
-    titlesEndRef,
-    activeTitlesKey !== null && (reveal[activeTitlesKey] ?? 24) < activeListLength(activeTitlesKey),
-    () => {
-      const k = activeTitlesKey;
-      if (!k) return;
-      setReveal((prev) => ({ ...prev, [k]: Math.min(activeListLength(k), (prev[k] ?? 24) + 24) }));
-    },
+    moviesEndRef,
+    titlesPagingActive && (tab !== 'series') && !moreTitles.busy && !moreTitles.done && titles.length > 0,
+    loadMoreTitles,
     '400px',
-    `${tab}|${movies.length}|${series.length}|${reveal.movies}|${reveal.series}`
+    `${tab}|${titles.length}|${moreTitles.busy}|${moreTitles.done}`
+  );
+  useInfiniteSentinel(
+    seriesEndRef,
+    titlesPagingActive && (tab !== 'movies') && !moreTitles.busy && !moreTitles.done && titles.length > 0,
+    loadMoreTitles,
+    '400px',
+    `${tab}|${titles.length}|${moreTitles.busy}|${moreTitles.done}`
   );
   useInfiniteSentinel(
     channelsEndRef,
@@ -424,13 +455,12 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
           <div key={key}>
             <div className="row-title"><h2>{heading}</h2><span className="muted">{list.length}</span></div>
             <div className="poster-grid">
-              {list.slice(0, reveal[key] ?? 24).map((item) => <PosterCard key={item.id + item.type} t={item} />)}
+              {list.map((item) => <PosterCard key={item.id + item.type} t={item} />)}
             </div>
-            {(reveal[key] ?? 24) < list.length && (
-              <div className="loadmore" ref={key === (tab === 'series' ? 'series' : 'movies') ? titlesEndRef : undefined}>
-                <button data-nav className="chipbtn" onClick={() => setReveal((prev) => ({ ...prev, [key]: (prev[key] ?? 24) + 24 }))}>
-                  Show more ({(list.length - (reveal[key] ?? 24))} left)
-                </button>
+            {moreTitles.busy && <div className="loadmore"><span className="muted small">Loading more…</span></div>}
+            {!moreTitles.done && !moreTitles.busy && (
+              <div className="loadmore" ref={key === 'series' ? seriesEndRef : moviesEndRef}>
+                <button data-nav className="chipbtn" onClick={loadMoreTitles}>Load more</button>
               </div>
             )}
           </div>

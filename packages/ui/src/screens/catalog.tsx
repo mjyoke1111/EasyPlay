@@ -37,19 +37,13 @@ export function Catalog({ type }: { type: string }): JSX.Element {
   const [showAdult, setShowAdult] = useState(false);
   const [animeGenre, setAnimeGenre] = useState('');
   const [row, setRow] = useState('');
-  const [items, setItems] = useState<CatalogTitle[] | null>(initFirstItems);
-  const [loading, setLoading] = useState(false);
   const [tick, setTick] = useState(0);
-  const [failed, setFailed] = useState(false);
-  const [skip, setSkip] = useState(0);
-  const [exhausted, setExhausted] = useState(false);
   const [sortBy, setSortBy] = useState<SortKey>('default');
   const [filterText, setFilterText] = useState('');
   const deferredFilter = useDeferredValue(filterText);
   const deferredSort = useDeferredValue(sortBy);
   const showTop = useScrollTop();
   const sentinelRef = useRef<HTMLDivElement | null>(null);
-  const genRef = useRef(0);
   const desktop = useMemo(() => (isDesktop() ? desktopBridge() : null), []);
 
   useEffect(() => {
@@ -67,16 +61,10 @@ export function Catalog({ type }: { type: string }): JSX.Element {
     const cachedRows = peekCache<Array<{ key: string; label: string; extra: string; anime?: boolean }>>(catalogRowsCachePath(type, cc), true) ?? [];
     setRow('');
     setRows(cachedRows);
-    const firstCached = cachedRows[0]
-      ? peekCache<CatalogTitle[]>(catalogListCachePath(type, cachedRows[0].extra, 0), true) ?? null
-      : null;
-    setItems(firstCached);
-    setSkip(0);
-    setExhausted(false);
     setSortBy('default');
     setFilterText('');
     void api.catalog.rows(type, cc)
-      .then((list) => { if (alive) { setRows(list); setFailed(false); } })
+      .then((list) => { if (alive) setRows(list); })
       .catch(() => { if (alive && !cachedRows.length) setRows([]); });
     return () => { alive = false; };
   }, [type, tick]);
@@ -92,69 +80,39 @@ export function Catalog({ type }: { type: string }): JSX.Element {
   const activeRow = useMemo(() => rows.find((r) => r.key === (row || rows[0]?.key || '')) ?? null, [rows, row]);
   useEffect(() => { setLangGenre(''); }, [activeRow?.key]);
 
-  useEffect(() => {
-    if (!activeRow) return;
-    const gen = ++genRef.current;
-    const cached = tick === 0
-      ? peekCache<CatalogTitle[]>(catalogListCachePath(type, activeRow.extra, 0), true)
-      : undefined;
-    const hasSeed = Boolean(cached && cached.length > 0);
-    setLoading(!hasSeed);
-    setItems(hasSeed ? cached! : null);
-    setExhausted(false);
-    setSkip(0);
-    setFailed(false);
-    void api.catalog.list(type, activeRow.extra)
-      .then((list) => {
-        if (gen !== genRef.current) return;
-        setItems(list);
-        if (!list.length) setExhausted(true);
-      })
-      .catch((err) => {
-        if (gen !== genRef.current) return;
-        if (!hasSeed) setFailed(true);
-        toast((err as Error).message, 'error');
-      })
-      .finally(() => { if (gen === genRef.current) setLoading(false); });
-  }, [type, activeRow, tick]);
+  const langRow = activeRow?.key.startsWith('lang:') ? activeRow : null;
+  const cachedRowSeed = useMemo<CatalogTitle[] | undefined>(() => {
+    if (tick !== 0 || !activeRow || activeRow.key.startsWith('lang:')) return undefined;
+    // Coarse cache key fallback: the feed can seed from whatever page-0 cache exists.
+    const hit = peekCache<CatalogTitle[]>(catalogListCachePath(type, activeRow.extra, 0), true);
+    return Array.isArray(hit) && hit.length ? hit : undefined;
+  }, [activeRow, type, tick]);
+  const feed = useCatalogFeed<CatalogTitle>({
+    scope: `${type}|${activeRow?.extra ?? ''}|${tick}`,
+    initialItems: cachedRowSeed,
+    autoStart: Boolean(activeRow && !activeRow.key.startsWith('lang:')),
+    want: 20,
+    keyOf: (x) => `${x.type}:${x.id}`,
+    fetchPage: (from) => api.catalog.list(type, activeRow?.extra ?? '', from),
+    // Stale-response guard lives inside the hook; failures surface as `stalled`.
+  });
+  const { items, loading, done, stalled: feedStalled, loadMore, retry } = feed;
+  const failed = Boolean(activeRow && !activeRow.key.startsWith('lang:') && feedStalled && items.length === 0);
+  const exhausted = done;
 
   useEffect(() => {
-    if (!rows.length || !items?.length) return;
+    if (!rows.length || !items.length) return;
     const candidates = rows.filter((r) => r.key !== activeRow?.key && !r.key.startsWith('lang:')).slice(0, 3);
     if (!candidates.length) return;
     const tmr = window.setTimeout(() => {
       for (const r of candidates) prefetchCatalogRow(type, r.extra);
     }, 300);
     return () => window.clearTimeout(tmr);
-  }, [type, rows, activeRow?.key, items?.length]);
+  }, [type, rows, activeRow?.key, items.length]);
 
-  const loadMore = useCallback((): void => {
-    if (!activeRow || loading || exhausted || !items) return;
-    const gen = genRef.current;
-    const next = skip + 50;
-    setLoading(true);
-    void api.catalog.list(type, activeRow.extra, next)
-      .then((more) => {
-        if (gen !== genRef.current) return;
-        const seen = new Set(items.map((x) => x.id));
-        const fresh = more.filter((m) => !seen.has(m.id));
-        if (!more.length || !fresh.length) setExhausted(true);
-        else {
-          setItems((prev) => {
-            if (!prev) return fresh;
-            const prevIds = new Set(prev.map((x) => x.id));
-            return [...prev, ...fresh.filter((m) => !prevIds.has(m.id))];
-          });
-          setSkip(next);
-        }
-      })
-      .catch(() => { if (gen === genRef.current) setExhausted(true); })
-      .finally(() => { if (gen === genRef.current) setLoading(false); });
-  }, [activeRow, loading, exhausted, items, skip, type]);
+  const gridSentinelActive = Boolean(activeRow && !activeRow.key.startsWith('lang:')) && !done && !feedStalled && !loading && items.length > 0;
+  useInfiniteSentinel(sentinelRef, gridSentinelActive, loadMore, '600px', items.length);
 
-  useInfiniteSentinel(sentinelRef, items !== null && !exhausted, loadMore, '600px', items?.length ?? 0);
-
-  const langRow = activeRow?.key.startsWith('lang:') ? activeRow : null;
   const displayedItems = useMemo(() => (items ? filterSortItems(items, deferredFilter, deferredSort) : null), [items, deferredFilter, deferredSort]);
   const cleanSites = useMemo(() => sites.filter((s) => !s.index), [sites]);
   const showAllSites = cleanSites.length > 16;
@@ -244,7 +202,7 @@ export function Catalog({ type }: { type: string }): JSX.Element {
       ) : (
         <>
           <FilterSortBar filter={filterText} onFilter={setFilterText} sortBy={sortBy} onSort={setSortBy} />
-          {items === null && loading && (
+          {items.length === 0 && loading && (
             <div className="poster-grid">
               {Array.from({ length: 12 }, (_, i) => <div key={i} className="skel skel-poster" style={{ width: '100%' }} />)}
             </div>
@@ -252,20 +210,27 @@ export function Catalog({ type }: { type: string }): JSX.Element {
           {failed && (
             <div className="empty-state">
               <p>Can&apos;t reach the catalog right now.</p>
-              <button data-nav className="chipbtn" onClick={() => setTick((n) => n + 1)}>Retry</button>
+              <button data-nav className="chipbtn" onClick={retry}>Retry</button>
             </div>
           )}
-          {displayedItems !== null && (
+          {displayedItems !== null && displayedItems.length > 0 && (
             <div className="poster-grid">
               {displayedItems.map((t, idx) => <PosterCard key={t.id + t.type} t={t} eager={idx < 8} />)}
             </div>
           )}
-          {items !== null && !exhausted && (
+          {!exhausted && !feedStalled && items.length > 0 && (
             <div ref={sentinelRef} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
-              {loading ? 'Loading more…' : ''}
+              {loading ? 'Loading more…' : (
+                <button type="button" data-nav className="chipbtn" onClick={loadMore}>Load more</button>
+              )}
             </div>
           )}
-          {displayedItems !== null && !displayedItems.length && <div className="muted">Nothing here right now.</div>}
+          {feedStalled && items.length > 0 && (
+            <div className="loadmore">
+              <button type="button" data-nav className="chipbtn" onClick={retry}>Could not load more — retry</button>
+            </div>
+          )}
+          {displayedItems !== null && !displayedItems.length && !loading && !failed && <div className="muted">Nothing here right now.</div>}
         </>
       )}
 
@@ -390,8 +355,8 @@ export function Platform({ id }: { id: string }): JSX.Element {
   }, [activeBrand, loadingMore, canLoadMore, stalled, movieFeed.done, seriesFeed.done, movieFeed.loadMore, seriesFeed.loadMore]);
 
   const retryStalled = (): void => {
-    if (movieFeed.stalled && !movieFeed.done) movieFeed.loadMore();
-    if (seriesFeed.stalled && !seriesFeed.done) seriesFeed.loadMore();
+    if (movieFeed.stalled && !movieFeed.done) movieFeed.retry();
+    if (seriesFeed.stalled && !seriesFeed.done) seriesFeed.retry();
   };
 
   useInfiniteSentinel(

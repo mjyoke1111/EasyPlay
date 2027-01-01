@@ -1357,13 +1357,9 @@ export class StreamRacer {
   warmRace(req: RaceRequest): { started: boolean; cached: boolean; raceId?: string } {
     const cacheKey = req.cacheKey ?? '';
     if (cacheKey) {
-      const c = this.cache.get(cacheKey);
-      if (c && Date.now() - c.at < RACE_CACHE_TTL_MS) {
-        const hit = this.peekCached(cacheKey, req);
-        if (hit && !this.canUpgrade(req.sites ?? [], hit.winner.qualityHeight, raceQualityCap(req), c.had4kSites)) {
-          return { started: false, cached: true };
-        }
-      }
+      // One shared cache decision for the HTTP warm route and the desktop
+      // peekWarm caller, so both agree on when a cached winner is final.
+      if (this.peekWarm(req).cached) return { started: false, cached: true };
       const existing = this.inflight.get(cacheKey);
       if (existing && !existing.ac.signal.aborted) return { started: false, cached: false, raceId: existing.raceId };
     }

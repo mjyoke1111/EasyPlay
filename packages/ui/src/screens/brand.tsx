@@ -110,7 +110,7 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
   const anyError = brandsError || (rawMovies.length === 0 && movieFeed.stalled) || (rawSeries.length === 0 && seriesFeed.stalled);
 
   const retryStalled = (): void => {
-    for (const f of stalled) f.feed.loadMore();
+    for (const f of stalled) f.feed.retry();
   };
 
   const loadMore = useCallback((): void => {

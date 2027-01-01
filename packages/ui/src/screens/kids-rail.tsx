@@ -37,7 +37,7 @@ export const KidsRail = memo(function KidsRail({
     accept: (entry) => isKidSafeTitle(entry, allowAnimation),
     fetchPage: (from) => api.catalog.list(type, extra, from, { compact: true })
   });
-  const { items, loading, done, stalled, loadMore } = feed;
+  const { items, loading, done, stalled, loadMore, retry } = feed;
   const endRef = useRef<HTMLDivElement | null>(null);
   useInfiniteSentinel(endRef, !done && !stalled && !loading, loadMore, '600px', items.length);
 
@@ -60,7 +60,7 @@ export const KidsRail = memo(function KidsRail({
         ))}
         {stalled && (
           <div ref={endRef}>
-            <button type="button" data-nav className="chipbtn rail-retry" onClick={loadMore}>
+            <button type="button" data-nav className="chipbtn rail-retry" onClick={retry}>
               {items.length ? 'Could not load more — retry' : 'Could not load this row — retry'}
             </button>
           </div>

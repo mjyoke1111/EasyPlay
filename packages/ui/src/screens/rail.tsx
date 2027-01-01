@@ -15,7 +15,7 @@ function cachedRailSeed(type: string, extra: string): CatalogTitle[] {
   const compactKey = `/api/catalog/${type}/list?extra=${encodeURIComponent(extra)}&compact=1${cSuf}`;
   const fullKey = `/api/catalog/${type}/list?extra=${encodeURIComponent(extra)}${cSuf}`;
   const hit = peekCache<CatalogTitle[]>(compactKey, true) ?? peekCache<CatalogTitle[]>(fullKey, true);
-  return Array.isArray(hit) ? hit : [];
+  return Array.isArray(hit) ? hit.slice(0, 24) : [];
 }
 
 const keyOf = (x: CatalogTitle): string => `${x.type}:${x.id}`;
@@ -41,26 +41,28 @@ export const Rail = memo(function Rail({
   // The feed's raw cursor equals the number of rows already held, so a 24-row
   // Home seed continues at 24 instead of skipping to 50.
   const seed = initialItems?.length ? initialItems : cachedRailSeed(type, extra);
-  const seedInput = useRef<CatalogTitle[]>(seed);
-  seedInput.current = seed;
   const feed = useCatalogFeed<CatalogTitle>({
-    // Bootstrap may deliver items after mount; include the seed size in the
-    // scope so the feed adopts them and continues at the real raw cursor.
-    scope: `${type}|${extra}|${seed.length}`,
-    initialItems: seedInput.current,
+    // Scope is the query identity only: a changing cache/seed must not reset
+    // the feed after the user has already paged it.
+    scope: `${type}|${extra}`,
+    initialItems: seed,
     autoStart: !deferLoad,
     want: RAIL_PAGE_SIZE,
     keyOf,
     fetchPage: (from) => api.catalog.list(type, extra, from, { compact: true })
   });
-  const { items, loading, done, stalled, loadMore } = feed;
+  const { items, loading, done, stalled, loadMore, retry } = feed;
 
   // Reveal already-loaded rows locally before fetching another page.
   const [visibleCount, setVisibleCount] = useState(RAIL_PAGE_SIZE);
-  useEffect(() => { setVisibleCount(RAIL_PAGE_SIZE); }, [type, extra]);
+  const revealAllRef = useRef(false);
+  useEffect(() => { setVisibleCount(RAIL_PAGE_SIZE); revealAllRef.current = false; }, [type, extra]);
   const revealMore = (): void => {
-    if (visibleCount < items.length) setVisibleCount((n) => Math.min(items.length, n + RAIL_PAGE_SIZE));
-    else loadMore();
+    if (visibleCount < items.length) {
+      setVisibleCount((n) => Math.min(items.length, n + RAIL_PAGE_SIZE));
+    } else {
+      loadMore();
+    }
   };
 
   const railRef = useRef<HTMLDivElement | null>(null);
@@ -76,9 +78,11 @@ export const Rail = memo(function Rail({
     return () => io.disconnect();
   }, [near, type, extra]);
 
-  // Auto-paging only while near and healthy; a failure needs an explicit retry
-  // (no retry loop), and the sentinel re-arms whenever the visible slice grows.
-  useInfiniteSentinel(endRef, near && !done && !stalled && !loading, revealMore, '600px', `${visibleCount}:${items.length}`);
+  // Auto-paging only while near and healthy. Once the network ends or stalls,
+  // the already-loaded local tail still reveals through the Show more button.
+  const hasHiddenLocal = visibleCount < items.length;
+  const canFetch = near && !done && !stalled && !loading;
+  useInfiniteSentinel(endRef, (canFetch || (hasHiddenLocal && !stalled)) && near, revealMore, '600px', `${visibleCount}:${items.length}:${done}:${stalled}`);
 
   return (
     <section ref={railRef} className="rail-section">
@@ -102,18 +106,18 @@ export const Rail = memo(function Rail({
         ))}
         {stalled && (
           <div ref={endRef}>
-            <button type="button" data-nav className="chipbtn rail-retry" onClick={loadMore}>
+            <button type="button" data-nav className="chipbtn rail-retry" onClick={retry}>
               Could not load more — retry
             </button>
           </div>
         )}
-        {near && !done && !stalled && !loading && (visibleCount < items.length ? (
+        {near && !stalled && (hasHiddenLocal ? (
           <div ref={endRef}>
             <button type="button" data-nav className="chipbtn rail-reveal" onClick={revealMore}>Show more</button>
           </div>
-        ) : (
+        ) : !done && !loading ? (
           <div ref={endRef} style={{ minWidth: 8 }} />
-        ))}
+        ) : null)}
       </ScrollRow>
     </section>
   );

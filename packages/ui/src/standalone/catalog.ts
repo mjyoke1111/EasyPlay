@@ -181,15 +181,17 @@ export async function ensureBootstrapped(): Promise<void> {
  * concurrent callers share the in-flight pump.
  */
 const saAnimePageCache = new Map<string, {
-  at: number; items: CatalogTitle[]; seen: Set<string>; rawOffset: number; exhausted: boolean; inflight: Promise<void> | null;
+  at: number; items: CatalogTitle[]; seen: Set<string>; rawOffset: number; exhausted: boolean; inflight: Promise<void> | null; transientFailed: boolean;
 }>();
 const saAnimeClassicsCache = new Map<string, { at: number; items: CatalogTitle[] }>();
+const saFreshCache = new Map<string, { at: number; items: CatalogTitle[] }>();
+const saRatedCache = new Map<string, { at: number; items: CatalogTitle[] }>();
 async function saAnimePaged(catalog: string, skip: number, fromYear = 0, maxYear = 0): Promise<CatalogTitle[]> {
   const key = `${catalog}|${fromYear}|${maxYear}`;
   const now = Date.now();
   let entry = saAnimePageCache.get(key);
   if (!entry || now - entry.at > 600_000) {
-    entry = { at: now, items: [], seen: new Set(), rawOffset: 0, exhausted: false, inflight: null };
+    entry = { at: now, items: [], seen: new Set(), rawOffset: 0, exhausted: false, inflight: null, transientFailed: false };
     saAnimePageCache.set(key, entry);
     if (saAnimePageCache.size > 64) saAnimePageCache.delete(saAnimePageCache.keys().next().value as string);
   }
@@ -201,16 +203,19 @@ async function saAnimePaged(catalog: string, skip: number, fromYear = 0, maxYear
   const pump = async (): Promise<void> => {
     let pages = 0;
     let lastSignature = '';
+    state.transientFailed = false;
     while (state.items.length < want && !state.exhausted && pages < MAX_WINDOWS_PER_PASS) {
       const windowStart = state.rawOffset;
       const text = await fetchExternalText(
         `${KITSU}/catalog/anime/${catalog}${windowStart ? (catalog.includes('/') ? '&skip=' : '/skip=') + windowStart : ''}.json`,
         { ttlMs: 1800_000 }
       );
-      if (!text) break; // transient failure: keep the cursor so the next call retries
+      // A transient failure is not the end of the catalog: keep the cursor and
+      // let the caller see an error it can retry.
+      if (!text) { state.transientFailed = true; break; }
       pages += 1;
       let metas: Array<Record<string, unknown>> = [];
-      try { metas = (JSON.parse(text).metas ?? []) as Array<Record<string, unknown>>; } catch { break; }
+      try { metas = (JSON.parse(text).metas ?? []) as Array<Record<string, unknown>>; } catch { state.transientFailed = true; break; }
       if (metas.length === 0) { state.exhausted = true; break; }
       if (metas.length < 20) state.exhausted = true;
       const signature = metas.map((o) => String(o.imdb_id ?? o.id ?? '')).join('\u0001');
@@ -237,7 +242,9 @@ async function saAnimePaged(catalog: string, skip: number, fromYear = 0, maxYear
     state.inflight = pump();
     try { await state.inflight; } finally { state.inflight = null; }
   }
-  return state.items.slice(skip, skip + 50);
+  const page = state.items.slice(skip, skip + 50);
+  if (state.transientFailed && page.length === 0) throw new Error('Anime catalog temporarily unavailable');
+  return page;
 }
 
 async function catalogKitsu(catalog: string, extra: string, fromYear = 0, maxYear = 0): Promise<CatalogTitle[]> {
@@ -901,32 +908,39 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
   }
   if (rest.startsWith('person=')) return catalogPerson(type, decodeURIComponent(rest.slice(7)), skip, fastOnly);
   if (rest === 'rated' || rest === 'classics') {
-    const urls = rest === 'rated'
-      ? [
-          `${CINEMETA}/catalog/${type}/imdbRating${skip ? '/skip=' + skip : ''}.json`,
-          ...(skip === 0 ? [`${CINEMETA}/catalog/${type}/top.json`] : [])
-        ]
-      : [
-          `${CINEMETA}/catalog/${type}/imdbRating.json`,
-          `${CINEMETA}/catalog/${type}/year/genre=2000.json`,
-          `${CINEMETA}/catalog/${type}/year/genre=1995.json`
-        ];
-    const texts = await Promise.all(urls.map((u) => fetchExternalText(u, { ttlMs: 1800_000 })));
-    const merged = new Map<string, CatalogTitle>();
-    for (const txt of texts) {
-      for (const item of parseCinemetaList(txt, type)) {
-        if (!item.id || merged.has(item.id)) continue;
-        if (rest === 'classics') {
-          const y = Number(/(\d{4})/.exec(item.year || item.released || '')?.[1] ?? 0);
-          if (!(y > 0 && y <= 2000)) continue;
+    const rKey = `${type}|${rest}`;
+    const hitRated = saRatedCache.get(rKey);
+    let sorted = hitRated && Date.now() - hitRated.at < 90_000 ? hitRated.items : null;
+    if (!sorted) {
+      const urls = rest === 'rated'
+        ? [
+            `${CINEMETA}/catalog/${type}/imdbRating.json`,
+            `${CINEMETA}/catalog/${type}/imdbRating/skip=50.json`,
+            `${CINEMETA}/catalog/${type}/top.json`
+          ]
+        : [
+            `${CINEMETA}/catalog/${type}/imdbRating.json`,
+            `${CINEMETA}/catalog/${type}/year/genre=2000.json`,
+            `${CINEMETA}/catalog/${type}/year/genre=1995.json`
+          ];
+      const texts = await Promise.all(urls.map((u) => fetchExternalText(u, { ttlMs: 1800_000 })));
+      const merged = new Map<string, CatalogTitle>();
+      for (const txt of texts) {
+        for (const item of parseCinemetaList(txt, type)) {
+          if (!item.id || merged.has(item.id)) continue;
+          if (rest === 'classics') {
+            const y = Number(/(\d{4})/.exec(item.year || item.released || '')?.[1] ?? 0);
+            if (!(y > 0 && y <= 2000)) continue;
+          }
+          merged.set(item.id, item);
         }
-        merged.set(item.id, item);
+      }
+      sorted = [...merged.values()].sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
+      if (sorted.length) {
+        saRatedCache.set(rKey, { at: Date.now(), items: sorted });
+        if (saRatedCache.size > 16) saRatedCache.delete(saRatedCache.keys().next().value as string);
       }
     }
-    const sorted = [...merged.values()].sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
-    // `rated` upstream URL already carries skip; only the merged local sets
-    // (classics) and the skip-0 top merge need positional slicing here.
-    if (rest === 'rated') return skip > 0 ? sorted : sorted.slice(0, 50);
     return sorted.slice(skip, skip + 50);
   }
   if (rest.startsWith('lang:')) {
@@ -949,20 +963,29 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
     return sortNew ? [...list].sort((a, b) => b.released.localeCompare(a.released)) : list;
   }
   if (rest === 'new' || rest === 'genre=New') {
-    if (skip > 0) return [];
-    const yr = new Date().getFullYear();
-    const urls = [`${CINEMETA}/catalog/${type}/year/genre=${yr}.json`, `${CINEMETA}/catalog/${type}/year/genre=${yr}&skip=50.json`, `${CINEMETA}/catalog/${type}/year/genre=${yr - 1}.json`, `${CINEMETA}/catalog/${type}/year/genre=${yr - 1}&skip=50.json`];
-    const found = new Map<string, CatalogTitle>();
-    for (const txt of await Promise.all(urls.map((u) => fetchExternalText(u, { ttlMs: 1800_000 })))) {
-      for (const t of parseCinemetaList(txt, type)) {
-        if (t.released.length >= 10) {
-          const age = (Date.now() - Date.parse(t.released.slice(0, 10))) / 86_400_000;
-          if (age >= 0 && age <= 200) found.set(t.id, t);
+    const fKey = `${type}|${skip === 0 ? 'new' : 'new'}`;
+    const hitNew = saFreshCache.get(fKey);
+    let sorted = hitNew && Date.now() - hitNew.at < 90_000 ? hitNew.items : null;
+    if (!sorted) {
+      const yr = new Date().getFullYear();
+      const urls = [`${CINEMETA}/catalog/${type}/year/genre=${yr}.json`, `${CINEMETA}/catalog/${type}/year/genre=${yr}&skip=50.json`, `${CINEMETA}/catalog/${type}/year/genre=${yr - 1}.json`, `${CINEMETA}/catalog/${type}/year/genre=${yr - 1}&skip=50.json`];
+      const found = new Map<string, CatalogTitle>();
+      for (const txt of await Promise.all(urls.map((u) => fetchExternalText(u, { ttlMs: 1800_000 })))) {
+        for (const t of parseCinemetaList(txt, type)) {
+          if (t.released.length >= 10) {
+            const age = (Date.now() - Date.parse(t.released.slice(0, 10))) / 86_400_000;
+            if (age >= 0 && age <= 200) found.set(t.id, t);
+          }
         }
       }
+      sorted = [...found.values()].sort((a, b) => b.released.localeCompare(a.released));
+      if (!sorted.length) sorted = parseCinemetaList(await fetchExternalText(`${CINEMETA}/catalog/${type}/top.json`, { ttlMs: 1800_000 }), type);
+      if (sorted.length) {
+        saFreshCache.set(fKey, { at: Date.now(), items: sorted });
+        if (saFreshCache.size > 16) saFreshCache.delete(saFreshCache.keys().next().value as string);
+      }
     }
-    const sorted = [...found.values()].sort((a, b) => b.released.localeCompare(a.released));
-    return sorted.length ? sorted : parseCinemetaList(await fetchExternalText(`${CINEMETA}/catalog/${type}/top.json`, { ttlMs: 1800_000 }), type);
+    return sorted.slice(skip, skip + 50);
   }
   const mapped = cinemetaExtra(type, extra);
   return parseCinemetaList(await fetchExternalText(`${CINEMETA}/catalog/${type}/top${mapped ? '/' + mapped : ''}.json`, { ttlMs: 1800_000 }), type);
@@ -1736,6 +1759,7 @@ export async function handleCatalogRoutes(
   if (pathname === '/api/catalog/search') {
     const q = (query.get('q') ?? '').trim();
     if (!q) return [];
+    const skipSearch = Math.max(0, Math.min(1_000_000, Math.floor(Number(query.get('skip') ?? 0) || 0)));
     const enc = encodeURIComponent(q), aioBase = getAioBase(), aioManifest = aioBase ? await fetchAioManifest(aioBase) : null;
     const aioSearchUrl = (tp: 'movie' | 'series'): string | null => {
       const cat = aioManifest?.catalogs?.find((c) => c?.type === tp && c.id.startsWith('search.'));
@@ -1781,7 +1805,8 @@ export async function handleCatalogRoutes(
       }));
       for (const list of addonHits) for (const item of list) if (item.id && !seenIds.has(item.id)) { seenIds.add(item.id); merged.push(item); }
     }
-    return merged;
+    const allSearch = merged.slice(0, 500);
+    return allSearch.slice(skipSearch, skipSearch + 50);
   }
   if (pathname === '/api/catalog/people/photos') {
     const rawNames = String(query.get('names') ?? '');

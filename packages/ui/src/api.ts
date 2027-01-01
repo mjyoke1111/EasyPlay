@@ -689,7 +689,9 @@ export const api = {
       cachedReq<Array<{ key: string; title: string; subtitle: string; extra?: string; items: CatalogTitle[] }>>(`/api/catalog/${type}/recs/${id}${countryQuery()}`, 600_000, { persist: true }),
     aioRows: () => cachedReq<Array<{ type: string; id: string; name: string; extra: string }>>('/api/catalog/aio/rows', 300_000, { persist: true }),
     aioValidate: (url: string) => post<{ ok: boolean; cleanUrl: string; host: string; homeCount: number; error?: string }>('/api/catalog/aio/validate', { url }),
-    search: (q: string) => cachedReq<CatalogTitle[]>(`/api/catalog/search?q=${enc(q)}${countryQuery(countryCode(), '&')}`, 60_000),
+    search: (q: string, skip?: number) => skip && skip > 0
+      ? cachedReq<CatalogTitle[]>(`/api/catalog/search?q=${enc(q)}&skip=${skip}${countryQuery(countryCode(), '&')}`, 60_000)
+      : cachedReq<CatalogTitle[]>(`/api/catalog/search?q=${enc(q)}${countryQuery(countryCode(), '&')}`, 60_000),
     skipTimes: (o: { tmdb?: string; imdb?: string; season?: number; episode?: number; anime?: boolean }) =>
       cachedReq<SkipPart[]>(`/api/skip-times?${qs(o)}`, 3_600_000, { persist: true }),
     deeplinks: (tmdb: string, type: string, season = 1, episode = 1, anime = false, imdb?: string) =>

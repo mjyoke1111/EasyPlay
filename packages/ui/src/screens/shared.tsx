@@ -111,15 +111,26 @@ export function channelToPlayerReq(
     channelId: ch.id,
     forceProxy: opts?.forceProxy ?? (imgStream || undefined),
     headers: channelHeaders(ch),
-    channels: opts?.list?.slice(0, opts.maxList ?? 200).map((x) => ({
-      id: x.id,
-      playlistId: x.playlistId,
-      name: x.name,
-      url: x.url,
-      logo: x.logo,
-      group: x.group,
-      headers: channelHeaders(x)
-    }))
+    channels: (() => {
+      const list = opts?.list ?? [];
+      if (!list.length) return undefined;
+      const trimmed = list.slice(0, opts?.maxList ?? 200);
+      // A channel tapped from deep in a long list must stay in the player's
+      // channel list even when it falls past the slice cap.
+      if (!trimmed.some((x) => x.id === ch.id)) {
+        const hit = list.find((x) => x.id === ch.id);
+        if (hit) trimmed.push(hit);
+      }
+      return trimmed.map((x) => ({
+        id: x.id,
+        playlistId: x.playlistId,
+        name: x.name,
+        url: x.url,
+        logo: x.logo,
+        group: x.group,
+        headers: channelHeaders(x)
+      }));
+    })()
   };
 }
 
@@ -169,22 +180,13 @@ export function useInfiniteSentinel(
     }
     const horizontal = Boolean(scroller && scroller !== document.body);
     const marginPx = Math.max(0, parseFloat(rootMargin) || 600);
-    const check = (): void => {
-      if (horizontal && scroller) {
-        // A row that does not fill its viewport yet still needs more items, so
-        // fall through to the viewport check instead of returning early.
-        if (scroller.scrollWidth > scroller.clientWidth + 4) {
-          // RTL (negative scrollLeft) reports the same distance-to-end via abs.
-          const pos = Math.abs(scroller.scrollLeft);
-          if (pos + scroller.clientWidth >= scroller.scrollWidth - marginPx) cbRef.current();
-          return;
-        }
-      }
-      const rect = el.getBoundingClientRect();
-      const viewH = window.innerHeight || document.documentElement.clientHeight || 0;
-      if (rect.top <= viewH + marginPx && rect.bottom >= -marginPx) cbRef.current();
-    };
-    if (typeof IntersectionObserver !== 'undefined') {
+    const scrollerEl = scroller;
+
+    // Vertical lists use IntersectionObserver when it exists. Horizontal
+    // rails must NOT: a viewport-rooted observer fires the moment the rail is
+    // in the document, even when it is off-screen and has a hidden tail. They
+    // observe their own scroll container instead, in the throttled listener.
+    if (!horizontal && typeof IntersectionObserver !== 'undefined') {
       const io = new IntersectionObserver(
         (entries) => {
           if (entries.some((e) => e.isIntersecting)) cbRef.current();
@@ -194,15 +196,32 @@ export function useInfiniteSentinel(
       io.observe(el);
       return () => io.disconnect();
     }
+
+    const near = (): boolean => {
+      if (horizontal && scrollerEl) {
+        // A row that does not fill its viewport yet still needs more items.
+        if (scrollerEl.scrollWidth <= scrollerEl.clientWidth + 4) return true;
+        // RTL reports a negative scrollLeft; distance-to-end is abs().
+        const pos = Math.abs(scrollerEl.scrollLeft);
+        return pos + scrollerEl.clientWidth >= scrollerEl.scrollWidth - marginPx;
+      }
+      const rect = el.getBoundingClientRect();
+      const viewH = window.innerHeight || document.documentElement.clientHeight || 0;
+      return rect.top <= viewH + marginPx && rect.bottom >= -marginPx;
+    };
+
     let tick = 0;
+    const check = (): void => { if (near()) cbRef.current(); };
     const schedule = (): void => {
       if (tick) return;
       tick = window.setTimeout(() => { tick = 0; check(); }, 120);
     };
-    const target: HTMLElement | Window = horizontal && scroller ? scroller : window;
+    const target: HTMLElement | Window = horizontal && scrollerEl ? scrollerEl : window;
     target.addEventListener('scroll', schedule, { passive: true });
     window.addEventListener('resize', schedule, { passive: true });
     document.addEventListener('focusin', schedule, true);
+    // Old TVs without IntersectionObserver and horizontal rails both need an
+    // initial look, so an underfilled row gets another page immediately.
     schedule();
     return () => {
       if (tick) window.clearTimeout(tick);

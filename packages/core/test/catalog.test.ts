@@ -562,4 +562,13 @@ test('isKidSafeTitle admits all-ages ratings and family genres, but rejects matu
   assert.equal(isKidSafeTitle({ ageRating: 'PG', genres: 'Horror · Family' }), false);
   assert.equal(isKidSafeTitle({ ageRating: 'TV-G', genres: 'Crime · Comedy' }), false);
   assert.equal(isKidSafeTitle({ ageRating: 'G', genres: 'Erotic' }), false);
+  // Numeric-plus ratings must be blocked even when the genre says Family.
+  assert.equal(isKidSafeTitle({ ageRating: '18+', genres: 'Family · Animation' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: '16+', genres: 'Family' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: 'MA15+', genres: 'Family' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: 'R18+', genres: 'Family' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: 'TV-14', genres: 'Family' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: 'PG-13', genres: 'Family' }), false);
+  assert.equal(isKidSafeTitle({ ageRating: '0+', genres: 'Family' }), true);
+  assert.equal(isKidSafeTitle({ ageRating: '6+', genres: 'Animation' }), true);
 });

@@ -101,6 +101,8 @@ export class CatalogService {
   private metaCache = new Map<string, { at: number; value: CatalogTitle }>();
   private metaInflight = new Map<string, Promise<CatalogTitle | null>>();
   private tmdbMetaInflight = new Map<string, Promise<string | null>>();
+  private freshCache = new Map<string, { at: number; value: CatalogTitle[] }>();
+  private freshInflight = new Map<string, Promise<CatalogTitle[]>>();
   private searchCache = new Map<string, { at: number; value: CatalogTitle[] }>();
   private searchInflight = new Map<string, Promise<CatalogTitle[] | null>>();
   private inflight = new Map<string, Promise<string | null>>();
@@ -186,7 +188,7 @@ export class CatalogService {
   fetchCached(fullUrl: string, keep = true, force = false, opts?: { allowLoopback?: boolean }): Promise<string | null> {
     return this.get(fullUrl, keep, force, opts);
   }
-  clearMemo(): void { this.memo.clear(); this.parsedCache.clear(); this.searchCache.clear(); }
+  clearMemo(): void { this.memo.clear(); this.parsedCache.clear(); this.searchCache.clear(); this.freshCache.clear(); }
   clearFailedCache(): void { this.failedAt.clear(); }
   clearDeeplinks(): void { this.deeplinks = null; this.deeplinksAt = 0; }
   searchTitles(titles: CatalogTitle[], query: string, limit = 50): CatalogTitle[] { return searchCatalogTitles(titles, query, limit); }
@@ -199,6 +201,9 @@ export class CatalogService {
     }
     for (const [k, v] of this.searchCache) {
       if (now - v.at >= 90_000) { this.searchCache.delete(k); removed += 1; }
+    }
+    for (const [k, v] of this.freshCache) {
+      if (now - v.at >= 90_000) { this.freshCache.delete(k); removed += 1; }
     }
     for (const [k, at] of this.failedAt) {
       if (now - at >= FAILURE_COOLDOWN_MS) { this.failedAt.delete(k); removed += 1; }
@@ -457,9 +462,12 @@ export class CatalogService {
     if (rest.startsWith('search=')) {
       const sKey = `${type}:${rest}:${country}:${this.aio.base()}`;
       const hit = this.searchCache.get(sKey);
-      if (hit && Date.now() - hit.at < 90_000) return hit.value.slice(skip, skip + 50);
+      if (hit && Date.now() - hit.at < 90_000) return skip > 0 ? hit.value.slice(skip, skip + 50) : hit.value;
       const pending = this.searchInflight.get(sKey);
-      if (pending) return pending;
+      if (pending) {
+        const full = await pending;
+        return full && skip > 0 ? full.slice(skip, skip + 50) : full;
+      }
       const run = (async (): Promise<CatalogTitle[] | null> => {
         const cinemetaP = this.get(`${CINEMETA}/catalog/${type}/top/${rest}.json`, false)
           .then((text) => (text ? parseCinemetaList(text, type) : null))
@@ -482,7 +490,8 @@ export class CatalogService {
         this.searchInflight.delete(sKey);
       });
       this.searchInflight.set(sKey, run);
-      return run;
+      const full = await run;
+      return full && skip > 0 ? full.slice(skip, skip + 50) : full;
     }
     if (rest.startsWith('lang:')) {
       const [lang, ...flags] = rest.slice(5).split('&');
@@ -544,7 +553,21 @@ export class CatalogService {
       return sortNew ? [...list].sort((a, b) => b.released.localeCompare(a.released)) : list;
     }
     if (rest === 'rated' || rest === 'classics') return this.curated(type, rest, country, skip);
-    if (rest === 'new' || rest === 'genre=New') return skip > 0 ? [] : this.fresh(type, country);
+    if (rest === 'new' || rest === 'genre=New') {
+      const fKey = `fresh:${type}:${country}`;
+      const hit = this.freshCache.get(fKey);
+      let all = hit && Date.now() - hit.at < 90_000 ? hit.value : null;
+      if (!all) {
+        const pending = this.freshInflight.get(fKey);
+        const run = pending ?? this.fresh(type, country).then((rows) => {
+          setBoundedMap(this.freshCache, fKey, { at: Date.now(), value: rows }, 64);
+          return rows;
+        }).finally(() => { this.freshInflight.delete(fKey); });
+        if (!pending) this.freshInflight.set(fKey, run);
+        all = await run;
+      }
+      return all.slice(skip, skip + 50);
+    }
 
     const aioGot = await this.aio.readList(type, extra, country);
     if (aioGot !== null && (aioGot.length > 0 || skip > 0)) return aioGot;
@@ -1074,6 +1097,7 @@ export class CatalogService {
 
   private animePagedCache = new Map<string, {
     at: number; items: CatalogTitle[]; seen: Set<string>; rawOffset: number; exhausted: boolean; inflight: Promise<void> | null;
+    transientFailed: boolean;
   }>();
 
   /** Fixed-size Classics result set (rating+trending+popular up to 2005), paged by index. */
@@ -1107,7 +1131,7 @@ export class CatalogService {
     const now = Date.now();
     let entry = this.animePagedCache.get(key);
     if (!entry || now - entry.at > 600_000) {
-      entry = { at: now, items: [], seen: new Set(), rawOffset: 0, exhausted: false, inflight: null };
+      entry = { at: now, items: [], seen: new Set(), rawOffset: 0, exhausted: false, inflight: null, transientFailed: false };
       this.animePagedCache.set(key, entry);
       if (this.animePagedCache.size > 64) this.animePagedCache.delete(this.animePagedCache.keys().next().value as string);
     }
@@ -1120,10 +1144,13 @@ export class CatalogService {
     const pump = async (): Promise<void> => {
       let pages = 0;
       let lastSignature = '';
+      state.transientFailed = false;
       while (state.items.length < want && !state.exhausted && pages < MAX_WINDOWS_PER_PASS) {
         const windowStart = state.rawOffset;
         const { ok, metas } = await this.kitsuPage(catalog, windowStart);
-        if (!ok) break; // transient failure: do not advance or mark exhausted
+        // A transient upstream failure is NOT an end: leave the cursor and
+        // exhausted flag untouched and surface it so the caller retries.
+        if (!ok) { state.transientFailed = true; break; }
         pages += 1;
         if (metas.length === 0) { state.exhausted = true; break; }
         if (metas.length < 20) state.exhausted = true;
@@ -1155,7 +1182,11 @@ export class CatalogService {
       state.inflight = pump();
       try { await state.inflight; } finally { state.inflight = null; }
     }
-    return state.items.slice(skip, skip + 50);
+    const page = state.items.slice(skip, skip + 50);
+    // Nothing to show and the upstream call failed: throw so the response is an
+    // error the client can retry instead of a cached empty "finished" list.
+    if (state.transientFailed && page.length === 0) throw new Error('Anime catalog temporarily unavailable');
+    return page;
   }
 
   animeGenre(genre: string, sort = 'popular', extra = ''): Promise<CatalogTitle[]> {
