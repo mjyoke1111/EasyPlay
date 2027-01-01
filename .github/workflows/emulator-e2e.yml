@@ -636,7 +636,11 @@ jobs:
   # ===========================================================================
   samsung-tizen-tv-emulator:
     name: Real Tizen 10.0 OS Emulator (KVM)
-    runs-on: ubuntu-latest
+    # Tizen Studio 6.1's certificate generator fails on the ubuntu-26.04 image
+    # 20261220.41 ("Failed to create author certificate", no output, empty
+    # keystore) and worked on 20261214.36. Pin the image this job was green on
+    # until the generator is fixed or replaced.
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
