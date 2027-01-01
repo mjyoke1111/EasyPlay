@@ -235,3 +235,50 @@ test('standalone Kitsu sparse budget: empty pass throws, next call resumes the r
     restore();
   }
 });
+
+test('standalone language pages, Top rated and genre filters keep their pages distinct', async () => {
+  const TOTAL = 200;
+  const make = (i: number): Record<string, unknown> => ({
+    id: `tmdb:${9000 + i}`,
+    name: `Language ${i}`,
+    releaseInfo: `${2000 + (i % 20)}`,
+    imdbRating: (10 - i / 100).toFixed(2),
+    genres: i % 2 === 0 ? ['Action'] : ['Comedy'],
+    poster: 'https://img.example/p.jpg',
+    links: [{ url: `https://www.imdb.com/title/tt${700000 + i}` }]
+  });
+  const all = Array.from({ length: TOTAL }, (_, i) => make(i));
+  const restore = installHarness((url) => {
+    const clean = decodeURIComponent(url);
+    if (!clean.includes('/catalog/movie/tmdb.language/')) return new Response('', { status: 404 });
+    const skipMatch = /(?:^|&)skip=(\d+)/.exec(clean);
+    const skip = Number(skipMatch?.[1] ?? 0);
+    const page = all.slice(skip, skip + 20);
+    return new Response(JSON.stringify({ metas: page }), { status: 200 });
+  });
+  try {
+    const { handleCatalogRoutes } = await import('../src/standalone/catalog');
+    const list = async (extra: string, skip = 0): Promise<Array<{ id: string; genres?: string }>> =>
+      await handleCatalogRoutes('/api/catalog/movie/list', 'GET', new URLSearchParams({ extra, skip: String(skip) }), {}, deps) as Array<{ id: string; genres?: string }>;
+
+    const p0 = await list('lang:TestLangAll');
+    const p20 = await list('lang:TestLangAll', 20);
+    assert.equal(p0.length, 20);
+    assert.equal(p20.length, 20);
+    assert.notEqual(p20[0].id, p0[0].id, 'language All advances by the served page cursor');
+
+    const rated0 = await list('lang:TestLangRated&sort=rated');
+    const rated50 = await list('lang:TestLangRated&sort=rated', 50);
+    assert.equal(rated0.length, 50);
+    assert.equal(rated50.length, 50);
+    assert.equal(rated0[0].id, 'tt700000', 'Top rated sorts the language pool by rating');
+    assert.equal(rated50[0].id, 'tt700050', 'Top rated cursor does not repeat page one');
+    assert.equal(new Set([...rated0, ...rated50].map((x) => x.id)).size, 100, 'Top rated pages are disjoint');
+
+    const action0 = await list('lang:TestLangAction&genre=Action');
+    assert.equal(action0.length, 50);
+    assert.ok(action0.every((x) => String(x.genres).includes('Action')), 'language genre filter keeps only that genre');
+  } finally {
+    restore();
+  }
+});

@@ -343,6 +343,7 @@ export interface CatalogTitle {
   ageRating?: string; logo?: string; director?: string; writer?: string; country?: string; awards?: string;
   cast?: string[]; people?: Array<{ name: string; character?: string; photo?: string }>;
   tags?: string[]; rt?: string; metascore?: string;
+  votes?: number; popularity?: number;
 }
 
 export interface SkipPart { kind: 'intro' | 'recap' | 'credits' | 'preview'; start: number; end: number; }

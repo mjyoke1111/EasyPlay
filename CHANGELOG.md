@@ -2,6 +2,15 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.12.2
+
+**Curated Kids catalog and correctly typed, automatically paged Movies, TV Shows and Kids sections:**
+
+- **Kids catalog:** the Kids hub now uses the curated `kidstab` feed for New/Popular/Top-rated movie and TV rails and the All Movies grid (200 movies, 100 per page), and shows the same ten child-safe studio tiles as AnantPlay. The shared `kids` collection was refreshed with Nickelodeon, Cartoon Network, Sony Animation, Blue Sky and Aardman titles.
+- **Section integrity:** movie, TV and Kids feeds reject items of the wrong type before rendering; Movies/TV remount cleanly when switching sections, and navigation/row state can no longer leak the previous catalog.
+- **Infinite browsing:** grids use 48-card scroll steps with a two-screen prefetch and no Load/Show more clicks; Kids rails and All Movies grid grow continuously, and Movies/TV language rows now include their own infinite All grid. Standalone language flags (`new`/`rated`/`classics`), genre filtering and cursor paging now match the server.
+- **Verification:** UI 172 pass, core 91 pass, server 259 pass, strict TV verifier pass; Chromium proof passed in both server and standalone modes (Movies 49→198, TV 50→200, Kids grid 100→200, Kids rail 15→105, language grid 59→173).
+
 ## v3.12.1
 
 **Kids hub refresh, truly continuous catalog browsing, "Watch on" source chips, and quality-first cache fixes:**

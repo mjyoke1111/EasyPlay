@@ -150,6 +150,11 @@ export function filterSortItems(items: CatalogTitle[], filterText: string, sortB
   return list;
 }
 
+export function gridPrefetchMargin(fallback = 600): string {
+  const h = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : 0;
+  return `${Math.max(fallback, h * 2)}px`;
+}
+
 export function useScrollTop(threshold = 600): boolean {
   const [show, setShow] = useState(false);
   useEffect(() => {

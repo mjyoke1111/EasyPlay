@@ -540,15 +540,17 @@ export class CatalogService {
           const aioText = await this.get(aioLangUrl, true);
           if (aioText) {
             const parsed = parseAioList(aioText, type, country);
-            if (parsed.length || skip > 0) return parsed;
+            if (parsed.length) return parsed;
           }
         }
-        const ranked = await this.rank(type, `popular:${lang}`);
-        if (ranked?.length) return ranked.slice(skip, skip + 50);
       }
       const url = `${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${sortNew ? '&sort=new' : ''}${skip ? `&skip=${skip}` : ''}.json`;
       const text = await this.get(url);
-      if (!text) return null;
+      if (!text) {
+        if (sortNew) return null;
+        const ranked = await this.rank(type, `popular:${lang}`);
+        return ranked?.length ? ranked.slice(skip, skip + 50) : null;
+      }
       const list = parseTmdbAddonList(text, type);
       return sortNew ? [...list].sort((a, b) => b.released.localeCompare(a.released)) : list;
     }

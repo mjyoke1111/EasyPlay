@@ -6,7 +6,7 @@ import { Rail } from './rail';
 import { SiteCard, AllSitesCard, groupSites, SiteKindChips, siteKindOf as classifySiteKind, type SiteItem } from '../components/SiteCard';
 import {
   AddIndexCard, BackHeader, FilterSortBar, IS_BYO_SOURCES, ScrollTopButton,
-  channelToPlayerReq, filterSortItems, lsGet, openSite, useInfiniteSentinel, useScrollTop, type SortKey
+  channelToPlayerReq, filterSortItems, gridPrefetchMargin, lsGet, openSite, useInfiniteSentinel, useScrollTop, type SortKey
 } from './shared';
 import { ANIME_GENRES, isKidSafeTitle, type CatalogTitle, type Brand, type SportEvent, type IptvChannel } from '@easyplay/core';
 import { PosterCard, formatEventTime, openSportLink, SportEventCard, SportLinkModal } from './catalog-cards';
@@ -35,6 +35,7 @@ export function Catalog({ type }: { type: string }): JSX.Element {
   const [row, setRow] = useState('');
   const [sortBy, setSortBy] = useState<SortKey>('default');
   const [filterText, setFilterText] = useState('');
+  const [langGenre, setLangGenre] = useState('');
   const deferredFilter = useDeferredValue(filterText);
   const deferredSort = useDeferredValue(sortBy);
   const showTop = useScrollTop();
@@ -72,10 +73,11 @@ export function Catalog({ type }: { type: string }): JSX.Element {
     return () => { alive = false; };
   }, [tab.row]);
 
-  const activeRow = useMemo(() => rows.find((r) => r.key === (row || rows[0]?.key || '')) ?? null, [rows, row]);
+  const activeRow = useMemo(() => rows.find((r) => r.key === (row || rows[0]?.key || '')) ?? rows[0] ?? null, [rows, row]);
   useEffect(() => { setLangGenre(''); }, [activeRow?.key]);
 
   const langRow = activeRow?.key.startsWith('lang:') ? activeRow : null;
+  const feedExtra = activeRow?.key.startsWith('lang:') && langGenre ? `${activeRow.extra}&genre=${encodeURIComponent(langGenre)}` : (activeRow?.extra ?? '');
   const cachedRowSeed = useMemo<CatalogTitle[] | undefined>(() => {
     if (!activeRow || activeRow.key.startsWith('lang:')) return undefined;
     // Coarse cache key fallback: the feed can seed from whatever page-0 cache exists.
@@ -83,16 +85,17 @@ export function Catalog({ type }: { type: string }): JSX.Element {
     return Array.isArray(hit) && hit.length ? hit : undefined;
   }, [activeRow, type]);
   const feed = useCatalogFeed<CatalogTitle>({
-    scope: `${type}|${activeRow?.extra ?? ''}`,
+    scope: `${type}|${feedExtra}`,
     initialItems: cachedRowSeed,
-    autoStart: Boolean(activeRow && !activeRow.key.startsWith('lang:')),
-    want: 20,
+    autoStart: Boolean(activeRow),
+    want: 48,
     keyOf: (x) => `${x.type}:${x.id}`,
-    fetchPage: (from) => api.catalog.list(type, activeRow?.extra ?? '', from),
+    accept: (item) => type === 'anime' || item.type === type,
+    fetchPage: (from) => api.catalog.list(type, feedExtra, from),
     // Stale-response guard lives inside the hook; failures surface as `stalled`.
   });
   const { items, loading, done, stalled: feedStalled, loadMore, retry } = feed;
-  const failed = Boolean(activeRow && !activeRow.key.startsWith('lang:') && feedStalled && items.length === 0);
+  const failed = Boolean(activeRow && feedStalled && items.length === 0);
   const exhausted = done;
 
   useEffect(() => {
@@ -105,15 +108,14 @@ export function Catalog({ type }: { type: string }): JSX.Element {
     return () => window.clearTimeout(tmr);
   }, [type, rows, activeRow?.key, items.length]);
 
-  const gridSentinelActive = Boolean(activeRow && !activeRow.key.startsWith('lang:')) && !done && !feedStalled && !loading && items.length > 0;
-  useInfiniteSentinel(sentinelRef, gridSentinelActive, loadMore, '600px', items.length);
+  const gridSentinelActive = Boolean(activeRow) && !done && !feedStalled && !loading && items.length > 0;
+  useInfiniteSentinel(sentinelRef, gridSentinelActive, loadMore, gridPrefetchMargin(), items.length);
 
   const displayedItems = useMemo(() => (items ? filterSortItems(items, deferredFilter, deferredSort) : null), [items, deferredFilter, deferredSort]);
   const cleanSites = useMemo(() => sites.filter((s) => !s.index), [sites]);
   const showAllSites = cleanSites.length > 16;
   const [siteKind, setSiteKind] = useState('best');
   const [siteKindLimit, setSiteKindLimit] = useState(10);
-  const [langGenre, setLangGenre] = useState('');
   const siteKindCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const s of cleanSites) {
@@ -126,6 +128,38 @@ export function Catalog({ type }: { type: string }): JSX.Element {
     if (siteKind === 'best') return showAllSites ? cleanSites.slice(0, 14) : cleanSites;
     return cleanSites.filter((s) => classifySiteKind(s) === siteKind).slice(0, siteKindLimit);
   }, [cleanSites, siteKind, siteKindLimit, showAllSites]);
+
+  const gridView = (
+    <>
+      {items.length === 0 && loading && (
+        <div className="poster-grid">
+          {Array.from({ length: 12 }, (_, i) => <div key={i} className="skel skel-poster" style={{ width: '100%' }} />)}
+        </div>
+      )}
+      {failed && (
+        <div className="empty-state">
+          <p>Can&apos;t reach the catalog right now.</p>
+          <button data-nav className="chipbtn" onClick={retry}>Retry</button>
+        </div>
+      )}
+      {displayedItems !== null && displayedItems.length > 0 && (
+        <div className="poster-grid">
+          {displayedItems.map((t, idx) => <PosterCard key={t.id + t.type} t={t} eager={idx < 8} />)}
+        </div>
+      )}
+      {!exhausted && !feedStalled && items.length > 0 && (
+        <div ref={sentinelRef} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
+          {loading ? 'Loading more…' : null}
+        </div>
+      )}
+      {feedStalled && items.length > 0 && (
+        <div className="loadmore">
+          <button type="button" data-nav className="chipbtn" onClick={retry}>Could not load more — retry</button>
+        </div>
+      )}
+      {displayedItems !== null && !displayedItems.length && !loading && !failed && <div className="muted">Nothing here right now.</div>}
+    </>
+  );
 
   return (
     <div className="screen">
@@ -193,39 +227,15 @@ export function Catalog({ type }: { type: string }): JSX.Element {
               [label, base]
             ].map(([title, extra]) => <Rail key={title} title={title} type={type} extra={extra} />);
           })()}
+          <div className="row-title" style={{ marginTop: 18 }}>
+            <h2>All</h2><span className="muted">{langGenre || langRow.label}</span>
+          </div>
+          {gridView}
         </>
       ) : (
         <>
           <FilterSortBar filter={filterText} onFilter={setFilterText} sortBy={sortBy} onSort={setSortBy} />
-          {items.length === 0 && loading && (
-            <div className="poster-grid">
-              {Array.from({ length: 12 }, (_, i) => <div key={i} className="skel skel-poster" style={{ width: '100%' }} />)}
-            </div>
-          )}
-          {failed && (
-            <div className="empty-state">
-              <p>Can&apos;t reach the catalog right now.</p>
-              <button data-nav className="chipbtn" onClick={retry}>Retry</button>
-            </div>
-          )}
-          {displayedItems !== null && displayedItems.length > 0 && (
-            <div className="poster-grid">
-              {displayedItems.map((t, idx) => <PosterCard key={t.id + t.type} t={t} eager={idx < 8} />)}
-            </div>
-          )}
-          {!exhausted && !feedStalled && items.length > 0 && (
-            <div ref={sentinelRef} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
-              {loading ? 'Loading more…' : (
-                <button type="button" data-nav className="chipbtn" onClick={loadMore}>Load more</button>
-              )}
-            </div>
-          )}
-          {feedStalled && items.length > 0 && (
-            <div className="loadmore">
-              <button type="button" data-nav className="chipbtn" onClick={retry}>Could not load more — retry</button>
-            </div>
-          )}
-          {displayedItems !== null && !displayedItems.length && !loading && !failed && <div className="muted">Nothing here right now.</div>}
+          {gridView}
         </>
       )}
 
@@ -300,15 +310,17 @@ export function Platform({ id }: { id: string }): JSX.Element {
   const movieFeed = useCatalogFeed<CatalogTitle>({
     scope: `${id}|movie`,
     autoStart: !isSeriesList,
-    want: 20,
+    want: 48,
     keyOf: (x) => `${x.type}:${x.id}`,
+    accept: (t) => t.type === 'movie',
     fetchPage: (from) => api.catalog.platformList(id, 'movie', from)
   });
   const seriesFeed = useCatalogFeed<CatalogTitle>({
     scope: `${id}|series`,
     autoStart: !isSeriesList,
-    want: 20,
+    want: 48,
     keyOf: (x) => `${x.type}:${x.id}`,
+    accept: (t) => t.type === 'series',
     fetchPage: (from) => api.catalog.platformList(id, 'series', from)
   });
   const movies = movieFeed.items;
@@ -360,7 +372,7 @@ export function Platform({ id }: { id: string }): JSX.Element {
     sentinelRef,
     canLoadMore && !loadingMore && !stalled,
     loadMore,
-    '600px',
+    gridPrefetchMargin(),
     `${movies.length}|${series.length}|${brand}|${group}`
   );
 
@@ -453,9 +465,7 @@ export function Platform({ id }: { id: string }): JSX.Element {
         <div ref={sentinelRef} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
           {loadingMore ? 'Loading more…' : stalled ? (
             <button type="button" data-nav className="chipbtn" onClick={retryStalled}>Could not load more — retry</button>
-          ) : (
-            <button type="button" data-nav className="chipbtn" onClick={loadMore}>Load more</button>
-          )}
+          ) : null}
         </div>
       )}
       {!initialLoading && !failed && !all.length && !(activeBrand && all.length === 0 && canLoadMore) && (

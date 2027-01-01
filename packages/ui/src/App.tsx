@@ -392,10 +392,10 @@ function Route(): JSX.Element {
   if (route.startsWith('/calendar')) return <CalendarScreen />;
   if (route.startsWith('/downloads')) return <Downloads />;
   if (route.startsWith('/settings')) return <Settings />;
-  if (route.startsWith('/movies')) return <Catalog type="movie" />;
-  if (route.startsWith('/tvshows')) return <Catalog type="series" />;
-  if (route.startsWith('/anime')) return <Catalog type="anime" />;
-  if (route.startsWith('/kids')) return <Kids />;
+  if (route.startsWith('/movies')) return <Catalog key="movies" type="movie" />;
+  if (route.startsWith('/tvshows')) return <Catalog key="tvshows" type="series" />;
+  if (route.startsWith('/anime')) return <Catalog key="anime" type="anime" />;
+  if (route.startsWith('/kids')) return <Kids key="kids" />;
   if (route.startsWith('/sports')) return <Sports />;
   if (route.startsWith('/brand/')) {
     const [, , platform, id] = route.split('/');

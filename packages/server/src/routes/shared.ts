@@ -265,7 +265,9 @@ export const compactCard = (t: CatalogTitle) => ({
   rating: t.rating, poster: t.poster, background: '', overview: '', runtime: t.runtime,
   genres: t.genres, trailer: '', anime: t.anime, episodes: [] as CatalogTitle['episodes'],
   ...(t.ageRating ? { ageRating: t.ageRating } : {}),
-  ...(t.logo ? { logo: t.logo } : {})
+  ...(t.logo ? { logo: t.logo } : {}),
+  ...(t.votes ? { votes: t.votes } : {}),
+  ...(t.popularity ? { popularity: t.popularity } : {})
 });
 
 export const compactHero = (t: CatalogTitle) => ({

@@ -3,7 +3,7 @@ import { api } from '../api';
 import { isKidSafeTitle, type Brand as BrandInfo, type CatalogTitle } from '@easyplay/core';
 import { navigate } from '../store';
 import { PosterCard } from './catalog-cards';
-import { ChipBar, useInfiniteSentinel } from './shared';
+import { ChipBar, gridPrefetchMargin, useInfiniteSentinel } from './shared';
 import { useCatalogFeed, type CatalogFeed } from './catalog-feed';
 import { BrandLogo, brandHubStyle } from '../brand-logos';
 
@@ -57,6 +57,7 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
     autoStart: enabledM,
     want: BRAND_PAGE,
     keyOf: titleKey,
+    accept: (t) => t.type === 'movie',
     fetchPage: (from) => api.catalog.list('movie', `brand=${id}/movie`, from)
   });
   const seriesFeed = useCatalogFeed<CatalogTitle>({
@@ -64,6 +65,7 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
     autoStart: enabledS,
     want: BRAND_PAGE,
     keyOf: titleKey,
+    accept: (t) => t.type === 'series',
     fetchPage: (from) => api.catalog.list('series', `brand=${id}/series`, from)
   });
   const movieMore = movieFeed.loadMore;
@@ -95,7 +97,7 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
     () => baseTitles.filter((t) =>
       (kind === 'all' || t.type === kind) &&
       (!group || (t.tags ?? []).includes(group)) &&
-      (!kidsSafe || isKidSafeTitle(t))
+      (!kidsSafe || isKidSafeTitle(t, platform === 'kidseries' || platform === 'kids'))
     ),
     [baseTitles, kind, group, kidsSafe]
   );
@@ -125,7 +127,7 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
     sentinelRef,
     canLoadMore && !loadingAny && stalled.length === 0 && !anyError,
     loadMore,
-    '600px',
+    gridPrefetchMargin(),
     `${kind}|${rawMovies.length}|${rawSeries.length}|${group}|${brandInfo?.titles?.length ?? 0}`
   );
 
@@ -179,9 +181,7 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
         <div ref={sentinelRef} className="loadmore">
           {loadingAny ? <span className="muted small">Loading more…</span> : stalled.length > 0 ? (
             <button data-nav className="chipbtn" onClick={retryStalled}>Could not load more — retry</button>
-          ) : (
-            <button data-nav className="chipbtn" onClick={loadMore}>Load more</button>
-          )}
+          ) : null}
         </div>
       )}
     </div>

@@ -5,12 +5,13 @@ import { BrandLogo, brandHubStyle } from '../brand-logos';
 import { ScrollRow } from '../components/ScrollRow';
 import { IconKids } from '../icons';
 import { navigate, openPlayer } from '../store';
-import { channelToPlayerReq, useInfiniteSentinel } from './shared';
+import { channelToPlayerReq, gridPrefetchMargin, useInfiniteSentinel } from './shared';
 import { useCatalogFeed } from './catalog-feed';
 import { collectKidsChannels, isKidsChannel } from './kids-channels';
 export { isKidsChannel } from './kids-channels';
 import { PosterCard } from './catalog-cards';
 import { KidsRail } from './kids-rail';
+import { KidsCuratedRail, kidsBrandTitles, resolveKidsStudios, useKidsCuratedBrand } from './kids-curated';
 import { SeriesRail } from './series-rail';
 
 function isEnabledPlaylist(p: IptvPlaylist): boolean {
@@ -22,18 +23,18 @@ function channelSubtitle(ch: IptvChannel): string {
 }
 
 /** Inline family-safe movie grid with raw-cursor pagination (no fixed cap). */
-function KidsMovieGrid(): JSX.Element {
+function KidsMovieGrid({ curated }: { curated: boolean }): JSX.Element {
   const feed = useCatalogFeed<CatalogTitle>({
-    scope: 'kids|all-movies',
+    scope: curated ? 'kids|curated-movies' : 'kids|all-movies',
     autoStart: true,
-    want: 24,
+    want: 48,
     keyOf: (x) => `${x.type}:${x.id}`,
-    accept: (t) => isKidSafeTitle(t),
-    fetchPage: (from) => api.catalog.list('movie', '', from, { compact: true })
+    accept: (t) => t.type === 'movie' && (curated || isKidSafeTitle(t)),
+    fetchPage: (from) => api.catalog.list('movie', curated ? 'brand=kidstitles/movie' : '', from, { compact: true })
   });
   const { items, loading, done, stalled, loadMore, retry } = feed;
   const endRef = useRef<HTMLDivElement | null>(null);
-  useInfiniteSentinel(endRef, !done && !stalled && !loading, loadMore, '600px', items.length);
+  useInfiniteSentinel(endRef, !done && !stalled && !loading, loadMore, gridPrefetchMargin(), items.length);
 
   return (
     <>
@@ -59,9 +60,12 @@ function KidsMovieGrid(): JSX.Element {
 }
 
 export function Kids(): JSX.Element {
-  const [brands, setBrands] = useState<Brand[]>(() =>
-    peekCache<Brand[]>('/api/catalog/brands/kids', true) ?? []
-  );
+  const curated = useKidsCuratedBrand();
+  const curatedBrand = curated.brand;
+  const [studioTiles, setStudioTiles] = useState(() => {
+    const cached = (platform: string): Brand[] => peekCache<Brand[]>(`/api/catalog/brands/${platform}`, true) ?? [];
+    return resolveKidsStudios({ dnp: cached('dnp'), studios: cached('studios'), kids: cached('kids') });
+  });
   const [channels, setChannels] = useState<IptvChannel[]>([]);
   const [channelsLoading, setChannelsLoading] = useState(true);
   const [channelsPartial, setChannelsPartial] = useState(false);
@@ -74,8 +78,19 @@ export function Kids(): JSX.Element {
 
   useEffect(() => {
     let alive = true;
-    void api.catalog.brands('kids')
-      .then((list) => { if (alive) setBrands(Array.isArray(list) ? list : []); })
+    void Promise.all([
+      api.catalog.brands('dnp').catch(() => [] as Brand[]),
+      api.catalog.brands('studios').catch(() => [] as Brand[]),
+      api.catalog.brands('kids').catch(() => [] as Brand[])
+    ])
+      .then(([dnp, studios, kids]) => {
+        if (!alive) return;
+        setStudioTiles(resolveKidsStudios({
+          dnp: Array.isArray(dnp) ? dnp : [],
+          studios: Array.isArray(studios) ? studios : [],
+          kids: Array.isArray(kids) ? kids : []
+        }));
+      })
       .catch(() => undefined);
     return () => { alive = false; };
   }, []);
@@ -150,10 +165,21 @@ export function Kids(): JSX.Element {
         </div>
       </header>
 
-      <KidsRail title="New Movies" sub="Family-safe" type="movie" extra="new" />
-      <KidsRail title="New TV" sub="Family-safe" type="series" extra="new" />
-      <KidsRail title="Popular Movies" sub="Family-safe" type="movie" extra="" />
-      <KidsRail title="Popular TV" sub="Family-safe" type="series" extra="" />
+      {curatedBrand ? (
+        <>
+          <KidsCuratedRail title="New Movies" sub="Family-safe" items={kidsBrandTitles(curatedBrand, 'movie', 'new')} moreHref="/brand/kidstab/kidstitles" />
+          <KidsCuratedRail title="New TV" sub="Family-safe" items={kidsBrandTitles(curatedBrand, 'series', 'new')} moreHref="/brand/kidstab/kidstitles" />
+          <KidsCuratedRail title="Popular Movies" sub="Family-safe" items={kidsBrandTitles(curatedBrand, 'movie', 'popular')} moreHref="/brand/kidstab/kidstitles" />
+          <KidsCuratedRail title="Popular TV" sub="Family-safe" items={kidsBrandTitles(curatedBrand, 'series', 'popular')} moreHref="/brand/kidstab/kidstitles" />
+        </>
+      ) : (
+        <>
+          <KidsRail title="New Movies" sub="Family-safe" type="movie" extra="new" allowAnimation />
+          <KidsRail title="New TV" sub="Family-safe" type="series" extra="new" allowAnimation />
+          <KidsRail title="Popular Movies" sub="Family-safe" type="movie" extra="" allowAnimation />
+          <KidsRail title="Popular TV" sub="Family-safe" type="series" extra="" allowAnimation />
+        </>
+      )}
 
       <section className="kids-section" id="kids-channels">
         <div className="row-title">
@@ -209,20 +235,20 @@ export function Kids(): JSX.Element {
         )}
       </section>
 
-      {brands.length > 0 && (
+      {studioTiles.length > 0 && (
         <section className="kids-section">
           <div className="row-title"><h2>Studios</h2></div>
           <ScrollRow className="row kids-studio-row">
-            {brands.map((b) => (
+            {studioTiles.map(({ platform, brand: b }) => (
               <button
-                key={b.id}
+                key={`${platform}:${b.id}`}
                 type="button"
                 className="brand-hub-card kids-studio-card"
                 style={brandHubStyle(b.id, b.color)}
                 aria-label={b.name}
                 title={b.name}
                 data-nav
-                onClick={() => openBrand(b)}
+                onClick={() => openBrand(platform, b)}
               >
                 <span className="kids-studio-logo"><BrandLogo id={b.id} name={b.name} color={b.color} /></span>
                 <span className="kids-studio-name">{b.name}</span>
@@ -234,16 +260,25 @@ export function Kids(): JSX.Element {
 
       <SeriesRail platform="kidseries" title="Film series" limit={0} />
 
-      <KidsRail title="Top rated Movies" sub="Family-safe" type="movie" extra="rated" />
-      <KidsRail title="Top rated TV" sub="Family-safe" type="series" extra="rated" />
+      {curatedBrand ? (
+        <>
+          <KidsCuratedRail title="Top rated Movies" sub="Family-safe" items={kidsBrandTitles(curatedBrand, 'movie', 'rated')} moreHref="/brand/kidstab/kidstitles" />
+          <KidsCuratedRail title="Top rated TV" sub="Family-safe" items={kidsBrandTitles(curatedBrand, 'series', 'rated')} moreHref="/brand/kidstab/kidstitles" />
+        </>
+      ) : (
+        <>
+          <KidsRail title="Top rated Movies" sub="Family-safe" type="movie" extra="rated" allowAnimation />
+          <KidsRail title="Top rated TV" sub="Family-safe" type="series" extra="rated" allowAnimation />
+        </>
+      )}
 
       <section className="kids-section kids-all-movies">
-        <KidsMovieGrid />
+        <KidsMovieGrid curated={Boolean(curatedBrand)} />
       </section>
     </div>
   );
 }
 
-function openBrand(b: Brand): void {
-  navigate(`/brand/kids/${encodeURIComponent(b.id)}`);
+function openBrand(platform: string, b: Brand): void {
+  navigate(`/brand/${platform}/${encodeURIComponent(b.id)}`);
 }

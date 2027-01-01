@@ -301,11 +301,17 @@ export function parseBrandTitle(x: Record<string, unknown>): CatalogTitle | null
   if (!isObj(x)) return null;
   const id = String(x.id ?? ''), name = String(x.name ?? '');
   if (!id.startsWith('tt') || !name) return null;
+  const rawGenres = x.genres ?? x.genre;
+  const genres = Array.isArray(rawGenres) ? rawGenres : typeof rawGenres === 'string' && rawGenres.trim() ? [rawGenres.trim()] : [];
+  const votes = Number(x.votes);
+  const popularity = Number(x.pop);
   return {
     id, tmdb: String(x.tmdb ?? ''), type: String(x.type ?? 'movie') === 'series' ? 'series' : 'movie',
     name, year: String(x.year ?? ''), released: String(x.released ?? ''), rating: String(x.rating ?? ''), poster: String(x.poster ?? ''),
-    background: '', overview: '', runtime: '', genres: '', trailer: '', anime: false, episodes: [],
-    tags: Array.isArray(x.tags) ? x.tags.map(String) : undefined
+    background: '', overview: '', runtime: '', genres: [...new Set(genres.map(String))].join(' · '), trailer: '', anime: false, episodes: [],
+    tags: Array.isArray(x.tags) ? x.tags.map(String) : undefined,
+    ...(Number.isFinite(votes) && votes > 0 ? { votes } : {}),
+    ...(Number.isFinite(popularity) && popularity > 0 ? { popularity } : {})
   };
 }
 

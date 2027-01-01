@@ -87,13 +87,7 @@ export function SeriesRail({
             <button type="button" data-nav className="chipbtn" onClick={() => setTick((n) => n + 1)}>Could not load film series — retry</button>
           </div>
         )}
-        {!failed && hasMore && (
-          <div ref={endRef}>
-            <button type="button" data-nav className="chipbtn" onClick={() => setVisibleCount((n) => Math.min(matching.length, n + 24))}>
-              Load more
-            </button>
-          </div>
-        )}
+        {!failed && hasMore && <div ref={endRef} style={{ minWidth: 8 }} />}
       </ScrollRow>
     </section>
   );

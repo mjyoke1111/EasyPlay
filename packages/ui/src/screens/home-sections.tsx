@@ -24,6 +24,7 @@ import {
 } from '@easyplay/core';
 import { SportEventCard, openSportLink } from './catalog-cards';
 import { KidsRail } from './kids-rail';
+import { KidsCuratedRail, kidsBrandTitles, useKidsCuratedBrand } from './kids-curated';
 import { Rail } from './rail';
 import { channelToPlayerReq, openSafeExternalUrl, openSite } from './shared';
 
@@ -273,6 +274,25 @@ export const HeroCarousel = memo(function HeroCarousel({
     </div>
   );
 });
+
+/** Home's child-safe rows use the same weekly catalog as the Kids tab. */
+function HomeKidsRails(): JSX.Element {
+  const { brand } = useKidsCuratedBrand();
+  if (brand) {
+    return (
+      <>
+        <KidsCuratedRail title="Kids & Family · Movies" sub="All ages" items={kidsBrandTitles(brand, 'movie', 'new')} moreHref="/brand/kidstab/kidstitles" />
+        <KidsCuratedRail title="Kids & Family · TV" sub="Children's shows" items={kidsBrandTitles(brand, 'series', 'new')} moreHref="/brand/kidstab/kidstitles" />
+      </>
+    );
+  }
+  return (
+    <>
+      <KidsRail title="Kids & Family · Movies" sub="All ages" type="movie" extra="genre=Family" allowAnimation />
+      <KidsRail title="Kids & Family · TV" sub="Children's shows" type="series" extra="genre=Kids" allowAnimation />
+    </>
+  );
+}
 
 export function HomeRowRenderer({
   row,
@@ -549,8 +569,7 @@ export function HomeRowRenderer({
   if (row.id === 'kids') {
     return (
       <div key="row-kids">
-        <KidsRail title="Kids & Family · Movies" sub="All ages" type="movie" extra="genre=Family" />
-        <KidsRail title="Kids & Family · TV" sub="Children's shows" type="series" extra="genre=Kids" />
+        <HomeKidsRails />
       </div>
     );
   }
@@ -559,8 +578,8 @@ export function HomeRowRenderer({
     const showAllMore = moreSites.length > 16;
     return (
       <div key="row-genres">
-        <Rail title={t('home.kids')} sub={t('home.movies')} type="movie" extra="genre=Family" />
-        <Rail title={t('home.kids')} sub={t('home.tvShows')} type="series" extra="genre=Family" />
+        <KidsRail title={t('home.kids')} sub={t('home.movies')} type="movie" extra="genre=Family" allowAnimation />
+        <KidsRail title={t('home.kids')} sub={t('home.tvShows')} type="series" extra="genre=Family" allowAnimation />
         {moreSites.length > 0 && (
           <>
             <div className="row-title">

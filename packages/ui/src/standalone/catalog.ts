@@ -948,23 +948,79 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
     return sorted.slice(skip, skip + 50);
   }
   if (rest.startsWith('lang:')) {
-    const body = rest.slice(5), sortNew = body.endsWith(':new'), lang = sortNew ? body.slice(0, -4) : body;
+    const [lang, ...flags] = rest.slice(5).split('&');
+    const genreFlag = flags.find((f) => f.startsWith('genre='))?.slice(6) ?? '';
+    const sortNew = flags.includes('sort=new');
+    const sortClassics = flags.includes('sort=classics');
+    const sortRated = flags.includes('sort=rated') || sortClassics;
+    // Language + genre, and the Top rated / Classics rows, sort a bounded
+    // multi-page TMDB pull just like the server. Plain All pages one at a time.
+    if (genreFlag || sortRated) {
+      const key = `lang:${type}:${lang}:${genreFlag}`;
+      const hit = saRatedCache.get(key);
+      let pool = hit && Date.now() - hit.at < 90_000 ? hit.items : null;
+      if (!pool) {
+        if (IS_BYO_SOURCES || !TMDB_ADDON) return [];
+        const skips = [0, 20, 40, 60, 80, 100, 120, 140, 160, 180];
+        const texts = await Promise.all(skips.map((n) => fetchExternalText(
+          `${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${n ? `&skip=${n}` : ''}.json`,
+          { ttlMs: 1800_000 }
+        )));
+        let anyText = false;
+        const seen = new Map<string, CatalogTitle>();
+        for (const txt of texts) {
+          if (txt === null) continue;
+          anyText = true;
+          for (const t of parseTmdbAddonList(txt, type)) if (t.id && !seen.has(t.id)) seen.set(t.id, t);
+        }
+        if (!anyText) return [];
+        pool = [...seen.values()];
+        if (genreFlag) {
+          const want = genreFlag.toLowerCase();
+          pool = pool.filter((t) => String(t.genres || '').toLowerCase().split(/\s*·\s*/).some((g) => g === want));
+        }
+        if (pool.length) {
+          saRatedCache.set(key, { at: Date.now(), items: pool });
+          if (saRatedCache.size > 16) saRatedCache.delete(saRatedCache.keys().next().value as string);
+        }
+      }
+      if (sortClassics) {
+        pool = pool.filter((t) => {
+          const y = Number(/(\d{4})/.exec(t.year || t.released || '')?.[1] ?? 0);
+          return y > 0 && y <= 2000;
+        });
+      }
+      if (sortRated) pool = [...pool].sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
+      if (sortNew) pool = [...pool].sort((a, b) => b.released.localeCompare(a.released));
+      return pool.slice(skip, skip + 50);
+    }
     if (aioBase) {
       const aList = parseAioListText(await fetchExternalText(`${aioBase}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${skip ? `&skip=${skip}` : ''}.json`, { ttlMs: 1800_000 }), type);
       if (aList.length) return sortNew ? [...aList].sort((a, b) => b.released.localeCompare(a.released)) : aList;
     }
-    if (!IS_BYO_SOURCES && (skip === 0 || !sortNew)) {
+    // AnantPlay pages a language from the TMDB addon (20 per page). The
+    // scraper's one-page language snapshot is only a fallback when it is
+    // unreachable; using it first made every language stop after 20 items.
+    if (!IS_BYO_SOURCES && TMDB_ADDON) {
+      const tmdbText = await fetchExternalText(`${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${sortNew ? '&sort=new' : ''}${skip ? `&skip=${skip}` : ''}.json`, { ttlMs: 1800_000 });
+      if (tmdbText !== null) {
+        const list = parseTmdbAddonList(tmdbText, type);
+        return sortNew ? [...list].sort((a, b) => b.released.localeCompare(a.released)) : list;
+      }
+    }
+    if (!IS_BYO_SOURCES && skip === 0) {
       const scraperText = await firstMirrorText(LANGUAGE_BASE_MIRRORS.map((b) => `${b}${encodeURIComponent(lang)}.json`), { ttlMs: 1800_000 });
       if (scraperText) {
         try {
-          const raw = (JSON.parse(scraperText) as Record<string, Record<string, unknown[]>>)[type]?.[sortNew ? 'new' : 'popular'];
-          if (Array.isArray(raw) && raw.length) return raw.map((x) => parseBrandTitle(x as Record<string, unknown>)).filter((t): t is CatalogTitle => t !== null).slice(skip, skip + 50);
+          const raw = (JSON.parse(scraperText) as Record<string, Record<string, unknown[]>>)[type]?.['popular'];
+          if (Array.isArray(raw) && raw.length) {
+            const page = raw.map((x) => parseBrandTitle(x as Record<string, unknown>)).filter((t): t is CatalogTitle => t !== null).slice(skip, skip + 50);
+            if (page.length) return page;
+          }
         } catch { /* fallback */ }
       }
     }
-    if (IS_BYO_SOURCES || !TMDB_ADDON) return [];
-    const list = parseTmdbAddonList(await fetchExternalText(`${TMDB_ADDON}/catalog/${type}/tmdb.language/genre=${encodeURIComponent(lang)}${sortNew ? '&sort=new' : ''}${skip ? `&skip=${skip}` : ''}.json`, { ttlMs: 1800_000 }), type);
-    return sortNew ? [...list].sort((a, b) => b.released.localeCompare(a.released)) : list;
+    return [];
   }
   if (rest === 'new' || rest === 'genre=New') {
     const fKey = `${type}|new`;
@@ -1834,7 +1890,7 @@ export async function handleCatalogRoutes(
         { key: 'new', label: 'New', extra: 'new' },
         { key: 'rated', label: 'Top rated', extra: 'rated' },
         { key: 'classics', label: 'Classics', extra: 'classics' },
-        ...(getAioBase() ? languagesForCountry(cc).slice(0, 3).map((l) => ({ key: `lang:${l}`, label: l, extra: `lang:${l}` })) : []),
+        ...languagesForCountry(cc).slice(0, 3).map((l) => ({ key: `lang:${l}`, label: l, extra: `lang:${l}` })),
         ...(type === 'series' ? TV_GENRES : MOVIE_GENRES).map((g) => ({ key: `genre:${g}`, label: g, extra: `genre=${g}` }))
       ];
     }

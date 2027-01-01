@@ -2,7 +2,7 @@ import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, use
 import { api, catalogListCachePath, getPlatformInfo, hydrateCache, peekCache, peekPersonPhoto } from '../api';
 import { navigate, toast, useRoute } from '../store';
 import { PosterCard } from './catalog-cards';
-import { BackHeader, FilterSortBar, ScrollTopButton, filterSortItems, useInfiniteSentinel, useScrollTop, type SortKey } from './shared';
+import { BackHeader, FilterSortBar, ScrollTopButton, filterSortItems, gridPrefetchMargin, useInfiniteSentinel, useScrollTop, type SortKey } from './shared';
 import { isKidSafeTitle, type CatalogTitle } from '@easyplay/core';
 import { loadCatalogPage, mergeCatalogItems } from './catalog-paging';
 
@@ -270,7 +270,7 @@ export function ListGrid(): JSX.Element {
     };
   }, [hasItems, type, extra]);
 
-  useInfiniteSentinel(sentinel, !done && !loading && !stalled && !isPendingScope && scopedItems.length > 0, loadMore, '600px', `${scopedItems.length}:${skip}:${done}`);
+  useInfiniteSentinel(sentinel, !done && !loading && !stalled && !isPendingScope && scopedItems.length > 0, loadMore, gridPrefetchMargin(), `${scopedItems.length}:${skip}:${done}`);
 
   const switchPersonType = (nextType: 'movie' | 'series'): void => {
     if (type === nextType) return;
@@ -325,9 +325,7 @@ export function ListGrid(): JSX.Element {
             <button type="button" data-nav className="chipbtn" onClick={retryLoad}>
               {scopedItems.length > 0 ? 'Could not load more — retry' : 'Could not load — retry'}
             </button>
-          ) : (!loading && !done && scopedItems.length > 0 && (kidsOnly || !!deferredFilter || deferredSort !== 'default') ? (
-            <button type="button" data-nav className="chipbtn" onClick={loadMore}>Load more</button>
-          ) : null)}
+          ) : null}
         </div>
       )}
       {!displayedItems.length && !loading && !isPendingScope && (

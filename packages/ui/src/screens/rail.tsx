@@ -49,6 +49,7 @@ export const Rail = memo(function Rail({
     autoStart: !deferLoad,
     want: RAIL_PAGE_SIZE,
     keyOf,
+    accept: (item) => type === 'anime' || item.type === type,
     fetchPage: (from) => api.catalog.list(type, extra, from, { compact: true })
   });
   const { items, loading, done, stalled, loadMore, retry } = feed;
@@ -77,8 +78,8 @@ export const Rail = memo(function Rail({
     return () => io.disconnect();
   }, [near, type, extra]);
 
-  // Auto-paging only while near and healthy. Once the network ends or stalls,
-  // the already-loaded local tail still reveals through the Show more button.
+  // Auto-paging only while near and healthy. Already-loaded local rows reveal
+  // as the rail approaches its end; a stalled feed offers an explicit retry.
   const hasHiddenLocal = visibleCount < items.length;
   const canFetch = near && !deferLoad && !done && !stalled && !loading;
   useInfiniteSentinel(endRef, near && (hasHiddenLocal || canFetch), revealMore, '600px', `${visibleCount}:${items.length}:${done}:${stalled}:${deferLoad}`);
@@ -105,9 +106,6 @@ export const Rail = memo(function Rail({
         ))}
         {near && (hasHiddenLocal || stalled || (!done && !loading)) && (
           <div ref={endRef} style={hasHiddenLocal || stalled ? undefined : { minWidth: 8 }}>
-            {hasHiddenLocal && (
-              <button type="button" data-nav className="chipbtn rail-reveal" onClick={revealMore}>Show more</button>
-            )}
             {stalled && (
               <button type="button" data-nav className="chipbtn rail-retry" onClick={retry}>
                 Could not load more — retry
