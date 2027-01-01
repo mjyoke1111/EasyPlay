@@ -494,7 +494,7 @@ uninstall_wgt() {
     || true
 }
 
-echo "[tizen-10] 5/6 Verifying the signed packages, then running the built bundle on real Tizen 10.0 OS..."
+echo "[tizen-10] 5/6 Verifying the signed packages on real Tizen 10.0 OS..."
 # Why the install assertion is gone: the Tizen 10.0 emulator image ships a compiled
 # certificate trust store (libcert-svc-vcore) that does not contain Tizen Studio's
 # public root, so it rejects every Studio-signed .wgt with "Invalid certificate
@@ -540,15 +540,15 @@ echo "[tizen-10] 6/6 Verifying the running Tizen 10.0 OS and its package manager
 # installed because the image does not trust Tizen Studio's public root. What this
 # job can still prove on real Tizen 10.0 OS, and does below: both packages are
 # signed, the emulator boots, SDB is attached, and the package manager answers.
-APPS_OUT=$(timeout 30 sdb -s "$SERIAL" shell "pkgcmd -l 2>&1" || true)
+APPS_OUT=$(timeout 30 sdb -s "$SERIAL" shell "pkgcmd -l 2>&1; echo EXITCODE:\$?" || true)
 echo "$APPS_OUT" > "${OUT_DIR}/applist.txt"
 echo "[tizen-10] Package manager responded (first lines):"
 echo "$APPS_OUT" | head -8
-if echo "$APPS_OUT" | grep -qiE "not found|No such file|command not found"; then
-  echo "[tizen-10] ERROR: pkgcmd is not available on the emulator" >&2
+if ! echo "$APPS_OUT" | grep -q "EXITCODE:0"; then
+  echo "[tizen-10] ERROR: pkgcmd -l did not exit cleanly on the emulator" >&2
   exit 1
 fi
-CAPS_OUT=$(timeout 30 sdb -s "$SERIAL" shell "sdb capability 2>&1" || true)
+CAPS_OUT=$(timeout 30 sdb -s "$SERIAL" capability 2>&1 || true)
 echo "$CAPS_OUT" > "${OUT_DIR}/sdb-capability.txt"
 echo "[tizen-10] SDB capability:"
 echo "$CAPS_OUT" | grep -E "platform_version|device_name|sdbd_version|cpu_arch" | head -6
