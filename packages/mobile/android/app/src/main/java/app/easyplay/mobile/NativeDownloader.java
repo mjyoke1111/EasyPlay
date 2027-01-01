@@ -723,7 +723,7 @@ public final class NativeDownloader {
   }
 
   static String pickBestVariant(String manifest, String baseUrl) {
-    String[] lines = manifest.split("\\r?\\n");
+    String[] lines = ManifestRewriter.LINE_SPLIT_RE.split(manifest);
     Set<String> externalAudioGroups = new HashSet<>();
     for (String raw : lines) {
       String l = raw.trim();
@@ -783,7 +783,7 @@ public final class NativeDownloader {
 
   static ParsedHlsPlaylist parseHlsPlaylist(String manifest, String baseUrl) throws IOException {
     List<HlsSegment> out = new ArrayList<>();
-    String[] lines = manifest.split("\\r?\\n");
+    String[] lines = ManifestRewriter.LINE_SPLIT_RE.split(manifest);
     String keyUrl = null;
     byte[] iv = null;
     int seq = 0;

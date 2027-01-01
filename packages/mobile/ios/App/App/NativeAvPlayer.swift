@@ -1580,11 +1580,11 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         }
         var rawVariants: [RawVariant] = []
         var pendingInf: String?
-        for rawLine in text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false) {
+        for rawLine in LocalIosProxy.splitLines(text) {
             var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.hasPrefix("\u{FEFF}") { line = String(line.dropFirst()) }
             if line.isEmpty { continue }
-            if line.uppercased().hasPrefix("#EXT-X-STREAM-INF:") {
+            if line.range(of: "#EXT-X-STREAM-INF:", options: [.caseInsensitive, .anchored]) != nil {
                 pendingInf = line
             } else if !line.hasPrefix("#"), let inf = pendingInf {
                 pendingInf = nil

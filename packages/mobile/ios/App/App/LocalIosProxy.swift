@@ -1494,7 +1494,7 @@ final class LocalIosProxy {
         if rawText.range(of: "#EXT-X-KEY:", options: .caseInsensitive) != nil {
             let parsedBase = URL(string: finalUrl)
             var prefetchedKeys = 0
-            for raw in rawText.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n") {
+            for raw in Self.splitLines(rawText) {
                 let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                 let upper = line.uppercased()
                 guard upper.hasPrefix("#EXT-X-KEY:"), !upper.contains("METHOD=NONE") else { continue }
@@ -2586,6 +2586,33 @@ final class LocalIosProxy {
         return false
     }
 
+    /// Split playlist text into lines without copying the whole manifest; treats CRLF and LF alike.
+    static func splitLines(_ text: String) -> [Substring] {
+        var lines: [Substring] = []
+        var start = text.startIndex
+        var i = start
+        while i < text.endIndex {
+            let c = text[i]
+            if c == "\r" {
+                let next = text.index(after: i)
+                if next < text.endIndex && text[next] == "\n" {
+                    lines.append(text[start..<i])
+                    i = text.index(after: next)
+                    start = i
+                    continue
+                }
+            } else if c == "\n" {
+                lines.append(text[start..<i])
+                i = text.index(after: i)
+                start = i
+                continue
+            }
+            i = text.index(after: i)
+        }
+        lines.append(text[start..<text.endIndex])
+        return lines
+    }
+
     static func rewriteM3u8(
         text: String,
         baseUrl: String,
@@ -2605,16 +2632,16 @@ final class LocalIosProxy {
         if !origin.isEmpty { tailNoCk += "&origin=\(encodeQueryValue(origin))" }
         let tailWithCk = ck.isEmpty ? tailNoCk : (tailNoCk + "&ck=\(encodeQueryValue(ck))")
 
-        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false)
-        var out: [String] = []
-        out.reserveCapacity(lines.count)
+        let lines = Self.splitLines(text)
+        var joined = ""
+        joined.reserveCapacity(text.utf8.count + 256)
         let regex = uriRegex
 
         for rawLine in lines {
             let line = String(rawLine)
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
-                out.append("")
+                joined += "\n"
                 continue
             }
             if trimmed.hasPrefix("#") {
@@ -2654,32 +2681,31 @@ final class LocalIosProxy {
                         if cursor < nsLine.length {
                             rewritten += nsLine.substring(from: cursor)
                         }
-                        out.append(rewritten)
+                        joined += rewritten + "\n"
                         continue
                     }
                 }
-                out.append(line)
+                joined += line + "\n"
                 continue
             }
             if shouldSkipM3u8Rewrite(trimmed, alreadyProxiedPrefix: alreadyProxiedPrefix) {
-                out.append(line)
+                joined += line + "\n"
                 continue
             }
             let resolved = resolveRelative(trimmed, parsedBase: parsedBaseUrl)
             if shouldSkipM3u8Rewrite(resolved, alreadyProxiedPrefix: alreadyProxiedPrefix) {
-                out.append(line)
+                joined += line + "\n"
                 continue
             }
-            out.append(proxyLinkPrecomputed(
+            joined += proxyLinkPrecomputed(
                 proxyPrefix: proxyPrefix,
                 targetUrl: resolved,
                 baseHost: baseHost,
                 ck: ck,
                 tailNoCk: tailNoCk,
                 tailWithCk: tailWithCk
-            ))
+            ) + "\n"
         }
-        let joined = out.joined(separator: "\n") + "\n"
         return joined.contains("#EXT-X-STREAM-INF") ? sortHlsMasterHighestFirst(joined) : joined
     }
 
@@ -2733,7 +2759,7 @@ final class LocalIosProxy {
     /// Reorder #EXT-X-STREAM-INF variants highest resolution/bandwidth first so iOS AVPlayer starts at 4K/1080p on Frame 1.
     static func sortHlsMasterHighestFirst(_ text: String) -> String {
         guard text.range(of: "#EXT-X-STREAM-INF", options: .caseInsensitive) != nil else { return text }
-        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let lines = Self.splitLines(text).map(String.init)
         struct VariantBlock {
             let blockLines: [String]
             let height: Int
@@ -2751,7 +2777,7 @@ final class LocalIosProxy {
         while i < lines.count {
             var trimmed = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.hasPrefix("\u{FEFF}") { trimmed = String(trimmed.dropFirst()) }
-            if trimmed.uppercased().hasPrefix("#EXT-X-STREAM-INF:") {
+            if trimmed.range(of: "#EXT-X-STREAM-INF:", options: [.caseInsensitive, .anchored]) != nil {
                 var block: [String] = [lines[i]]
                 var j = i + 1
                 while j < lines.count {
@@ -2812,10 +2838,10 @@ final class LocalIosProxy {
         var pendingBw: Int64 = 0
         var pendingAudioGroup: String?
         var expectUri = false
-        for raw in masterText.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n") {
+        for raw in Self.splitLines(masterText) {
             let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty { continue }
-            if line.uppercased().hasPrefix("#EXT-X-STREAM-INF:") {
+            if line.range(of: "#EXT-X-STREAM-INF:", options: [.caseInsensitive, .anchored]) != nil {
                 pendingBw = parseHlsBandwidth(line)
                 pendingH = parseHlsHeight(line, bw: pendingBw)
                 let ns = line as NSString
@@ -2849,7 +2875,7 @@ final class LocalIosProxy {
         guard masterText.range(of: "#EXT-X-MEDIA:", options: .caseInsensitive) != nil else { return nil }
         let parsedBase = URL(string: baseUrl)
         let preferredGroup = pickBestHlsVariant(masterText, baseUrl: baseUrl).audioGroup
-        let lines = masterText.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n").map {
+        let lines = Self.splitLines(masterText).map {
             $0.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let scanGroup: (String?) -> String? = { targetGroup in
@@ -2885,7 +2911,7 @@ final class LocalIosProxy {
         let parsedBase = URL(string: baseUrl)
         var initUrl: String?
         var segUrls: [String] = []
-        for raw in text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n") {
+        for raw in Self.splitLines(text) {
             let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty { continue }
             if line.hasPrefix("#") {
@@ -2991,10 +3017,26 @@ final class LocalIosProxy {
     }
 
     private static func sanitizeHeader(_ val: String) -> String {
-        return val.replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\0", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var hasControl = false
+        for scalar in val.unicodeScalars {
+            let v = scalar.value
+            if v == 13 || v == 10 || v == 0 { hasControl = true; break }
+        }
+        if !hasControl {
+            let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.count == val.count ? val : trimmed
+        }
+        var out = ""
+        out.reserveCapacity(val.count)
+        for scalar in val.unicodeScalars {
+            let v = scalar.value
+            if v == 13 || v == 10 || v == 0 {
+                out.append(" ")
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private enum ByteRangeParse {

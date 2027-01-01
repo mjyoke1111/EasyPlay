@@ -223,6 +223,33 @@ final class ManifestRewriter {
     return rewriteM3u8(text, baseUrl, proxyBase, ua, ref, origin, ck, vodOut, vodSegMax, selfPort, 0, null);
   }
 
+  /** Query tail fragments encoded once per manifest instead of per rewritten URL. */
+  private static final class ProxyTail {
+    final String proxyPrefix;
+    final String baseHost;
+    final String ck;
+    final String tailNoCk;
+    final String tailWithCk;
+
+    ProxyTail(String proxyBase, String baseHost, String ua, String ref, String origin, String ck) {
+      this.proxyPrefix = proxyBase + "/api/proxy?url=";
+      this.baseHost = baseHost;
+      this.ck = ck;
+      StringBuilder sb = new StringBuilder(128);
+      if (ProxySsrfGuard.notEmpty(ua)) sb.append("&ua=").append(ProxySsrfGuard.urlEnc(ua));
+      if (ProxySsrfGuard.notEmpty(ref)) sb.append("&ref=").append(ProxySsrfGuard.urlEnc(ref));
+      if (ProxySsrfGuard.notEmpty(origin)) sb.append("&origin=").append(ProxySsrfGuard.urlEnc(origin));
+      this.tailNoCk = sb.toString();
+      this.tailWithCk = ProxySsrfGuard.notEmpty(ck) ? (tailNoCk + "&ck=" + ProxySsrfGuard.urlEnc(ck)) : tailNoCk;
+    }
+
+    String link(String targetUrl) {
+      String tail = (ProxySsrfGuard.notEmpty(ck) && !ProxySsrfGuard.sameHostCookie(targetUrl, baseHost, ck).isEmpty())
+          ? tailWithCk : tailNoCk;
+      return proxyPrefix + ProxySsrfGuard.urlEnc(targetUrl) + tail;
+    }
+  }
+
   static String rewriteM3u8(
       String text, String baseUrl, String proxyBase, String ua, String ref, String origin, String ck,
       LocalProxyServer.ParsedHlsVod vodOut, int vodSegMax, int selfPort, int lanPort, Set<String> encryptedUrlsOut) {
@@ -230,13 +257,7 @@ final class ManifestRewriter {
     URL baseObj = null;
     try { baseObj = new URL(baseUrl); } catch (Exception ignored) {}
     String alreadyProxiedPrefix = proxyBase + "/api/proxy";
-    String proxyPrefix = alreadyProxiedPrefix + "?url=";
-    StringBuilder tailSb = new StringBuilder(128);
-    if (ProxySsrfGuard.notEmpty(ua)) tailSb.append("&ua=").append(ProxySsrfGuard.urlEnc(ua));
-    if (ProxySsrfGuard.notEmpty(ref)) tailSb.append("&ref=").append(ProxySsrfGuard.urlEnc(ref));
-    if (ProxySsrfGuard.notEmpty(origin)) tailSb.append("&origin=").append(ProxySsrfGuard.urlEnc(origin));
-    String tailNoCk = tailSb.toString();
-    String tailWithCk = ProxySsrfGuard.notEmpty(ck) ? (tailNoCk + "&ck=" + ProxySsrfGuard.urlEnc(ck)) : tailNoCk;
+    ProxyTail tail = new ProxyTail(proxyBase, baseHost, ua, ref, origin, ck);
 
     String[] lines = LINE_SPLIT_RE.split(text);
     StringBuilder sb = new StringBuilder(text.length() + 512);
@@ -273,8 +294,7 @@ final class ManifestRewriter {
               continue;
             }
             String resolved = ProxySsrfGuard.resolveRelUrl(rawUri, baseObj, baseUrl);
-            m.appendReplacement(rep, Matcher.quoteReplacement(
-                "URI=\"" + proxyLinkPrecomputed(proxyPrefix, resolved, baseHost, ck, tailNoCk, tailWithCk) + "\""));
+            m.appendReplacement(rep, Matcher.quoteReplacement("URI=\"" + tail.link(resolved) + "\""));
           }
           m.appendTail(rep);
           sb.append(rep);
@@ -296,31 +316,32 @@ final class ManifestRewriter {
           && ProxySsrfGuard.isPrefetchUrlSafeBeforeEnqueue(absUrl, selfPort, lanPort)) {
         vodOut.segUrls.add(absUrl);
       }
-      sb.append(proxyLinkPrecomputed(proxyPrefix, absUrl, baseHost, ck, tailNoCk, tailWithCk)).append('\n');
+      sb.append(tail.link(absUrl)).append('\n');
     }
     return sb.toString();
   }
 
-  private static String proxyLinkPrecomputed(
-      String proxyPrefix, String targetUrl, String baseHost, String ck, String tailNoCk, String tailWithCk) {
-    String tail = (ProxySsrfGuard.notEmpty(ck) && !ProxySsrfGuard.sameHostCookie(targetUrl, baseHost, ck).isEmpty())
-        ? tailWithCk : tailNoCk;
-    String encUrl = ProxySsrfGuard.urlEnc(targetUrl);
-    return new StringBuilder(proxyPrefix.length() + encUrl.length() + tail.length())
-        .append(proxyPrefix).append(encUrl).append(tail).toString();
+  private static String mpdAdaptationSetHeadLower(String openTag, String body) {
+    return (openTag + " " + body.substring(0, Math.min(body.length(), 256))).toLowerCase(Locale.US);
   }
 
-  private static boolean isMpdVideoAdaptationSet(String openTag, String body) {
-    String lowerSet = (openTag + " " + body.substring(0, Math.min(body.length(), 256))).toLowerCase(Locale.US);
+  private static boolean isMpdVideoHead(String lowerSet) {
     return lowerSet.contains("video/") || lowerSet.contains("contenttype=\"video\"")
         || lowerSet.contains("contenttype='video'") || lowerSet.contains("height=");
   }
 
-  private static boolean isMpdAudioAdaptationSet(String openTag, String body) {
-    if (isMpdVideoAdaptationSet(openTag, body)) return false;
-    String lowerSet = (openTag + " " + body.substring(0, Math.min(body.length(), 256))).toLowerCase(Locale.US);
+  private static boolean isMpdAudioHead(String lowerSet) {
     return lowerSet.contains("audio/") || lowerSet.contains("contenttype=\"audio\"")
         || lowerSet.contains("contenttype='audio'");
+  }
+
+  private static boolean isMpdVideoAdaptationSet(String openTag, String body) {
+    return isMpdVideoHead(mpdAdaptationSetHeadLower(openTag, body));
+  }
+
+  private static boolean isMpdAudioAdaptationSet(String openTag, String body) {
+    String lowerSet = mpdAdaptationSetHeadLower(openTag, body);
+    return !isMpdVideoHead(lowerSet) && isMpdAudioHead(lowerSet);
   }
 
   private static long[] measureRepQuality(String repHead) {
@@ -656,6 +677,7 @@ final class ManifestRewriter {
   static String rewriteMpd(String text, String baseUrl, String proxyBase, String ua, String ref, String origin, String ck) {
     if (text == null || text.isEmpty()) return text;
     String baseHost = ProxySsrfGuard.hostOf(baseUrl);
+    ProxyTail tail = new ProxyTail(proxyBase, baseHost, ua, ref, origin, ck);
     Deque<MpdScope> stack = new ArrayDeque<>(6);
     stack.push(new MpdScope("root", baseUrl));
     StringBuilder out = new StringBuilder(text.length() + 512);
@@ -733,7 +755,7 @@ final class ManifestRewriter {
               // Directory BaseURL is absorbed into attribute resolution so players do not double-resolve proxied URLs.
             } else {
               out.append("<BaseURL").append(attrs).append('>')
-                  .append(proxyDashAttrUrl(inner, parentBase, proxyBase, ua, ref, origin, baseHost, ck))
+                  .append(proxyDashAttrUrl(inner, parentBase, tail))
                   .append("</BaseURL>");
             }
           }
@@ -752,7 +774,7 @@ final class ManifestRewriter {
       }
 
       MpdScope cur = stack.peek();
-      String rewrittenTag = rewriteMpdTagAttrs(rawTag, cur.baseUrl, proxyBase, ua, ref, origin, baseHost, ck);
+      String rewrittenTag = rewriteMpdTagAttrs(rawTag, cur.baseUrl, tail);
       out.append(rewrittenTag);
       boolean selfClosing = gt > lt + 1 && text.charAt(gt - 1) == '/';
       if (!selfClosing && isMpdScopeTag(tagName)) {
@@ -763,21 +785,20 @@ final class ManifestRewriter {
     return out.toString();
   }
 
-  private static String rewriteMpdTagAttrs(
-      String tag, String baseForAttrs, String proxyBase, String ua, String ref, String origin, String baseHost, String ck) {
+  private static String rewriteMpdTagAttrs(String tag, String baseForAttrs, ProxyTail tail) {
     Matcher am = MPD_ATTR_RE.matcher(tag);
     if (!am.find()) return tag;
     StringBuffer sb = new StringBuffer(tag.length() + 128);
     am.reset();
     while (am.find()) {
       am.appendReplacement(sb, Matcher.quoteReplacement(
-          am.group(1) + "=\"" + proxyDashAttrUrl(am.group(3), baseForAttrs, proxyBase, ua, ref, origin, baseHost, ck) + "\""));
+          am.group(1) + "=\"" + proxyDashAttrUrl(am.group(3), baseForAttrs, tail) + "\""));
     }
     am.appendTail(sb);
     return sb.toString();
   }
 
-  private static String proxyDashAttrUrl(String raw, String baseForUrl, String proxyBase, String ua, String ref, String origin, String baseHost, String ck) {
+  private static String proxyDashAttrUrl(String raw, String baseForUrl, ProxyTail tail) {
     String trimmed = raw.trim();
     if (shouldSkipUriRewrite(trimmed, null)) return raw;
     String decoded = trimmed.replace("&amp;", "&");
@@ -791,19 +812,8 @@ final class ManifestRewriter {
     tm.appendTail(masked);
     String abs = ProxySsrfGuard.resolveRelUrl(masked.toString(), baseForUrl);
     if (!ProxySsrfGuard.notEmpty(abs)) return raw;
-    String proxied = proxyLink(proxyBase, abs, ua, ref, origin, baseHost, ck);
+    String proxied = tail.link(abs);
     for (int i = 0; i < tokens.size(); i++) proxied = proxied.replace("EPDASHTMPL" + i + "EP", tokens.get(i));
     return proxied.replace("&", "&amp;");
-  }
-
-  private static String proxyLink(String proxyBase, String targetUrl, String ua, String ref, String origin, String baseHost, String ck) {
-    String cookie = ProxySsrfGuard.sameHostCookie(targetUrl, baseHost, ck);
-    StringBuilder sb = new StringBuilder(proxyBase.length() + targetUrl.length() + 96);
-    sb.append(proxyBase).append("/api/proxy?url=").append(ProxySsrfGuard.urlEnc(targetUrl));
-    if (ProxySsrfGuard.notEmpty(ua)) sb.append("&ua=").append(ProxySsrfGuard.urlEnc(ua));
-    if (ProxySsrfGuard.notEmpty(ref)) sb.append("&ref=").append(ProxySsrfGuard.urlEnc(ref));
-    if (ProxySsrfGuard.notEmpty(origin)) sb.append("&origin=").append(ProxySsrfGuard.urlEnc(origin));
-    if (ProxySsrfGuard.notEmpty(cookie)) sb.append("&ck=").append(ProxySsrfGuard.urlEnc(cookie));
-    return sb.toString();
   }
 }

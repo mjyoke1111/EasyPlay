@@ -1512,8 +1512,8 @@ public final class LocalProxyServer {
             }
             pendingH = vh;
             pendingBw = vbw;
-          } else if (ln.toUpperCase(Locale.US).startsWith("#EXT-X-ENDLIST")
-              || (ln.toUpperCase(Locale.US).startsWith("#EXT-X-PLAYLIST-TYPE:")
+          } else if (ln.regionMatches(true, 0, "#EXT-X-ENDLIST", 0, 14)
+              || (ln.regionMatches(true, 0, "#EXT-X-PLAYLIST-TYPE:", 0, 21)
                   && ln.substring(21).trim().equalsIgnoreCase("VOD"))) {
             isVod = true;
           } else if (ln.length() > 8 && ln.regionMatches(true, 0, "#EXTINF:", 0, 8)) {
@@ -1597,9 +1597,7 @@ public final class LocalProxyServer {
     return ManifestRewriter.normalizeHeight(w, h);
   }
   private static int heightFromBandwidth(long bw, boolean modernCodec) {
-    return bw >= (modernCodec ? 5_500_000L : 9_000_000L) ? 2160
-        : bw >= (modernCodec ? 3_800_000L : 6_000_000L) ? 1440
-        : bw >= 2_500_000L ? 1080 : bw >= 1_000_000L ? 720 : (bw > 0L ? 480 : 0);
+    return ManifestRewriter.heightFromBandwidth(bw, modernCodec);
   }
   private static int inferHeightFromLowerUrl(String lower) {
     return (lower.contains("2160") || lower.contains("4k") || lower.contains("uhd")) ? 2160
