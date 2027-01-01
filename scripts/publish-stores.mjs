@@ -560,13 +560,15 @@ async function publishWinget({ hashes, release }) {
   const date = (release.published_at || new Date().toISOString()).slice(0, 10);
   const relUrl = `https://github.com/${OWNER}/${REPO}/releases/download/${tag}/${installerName}`;
   const verYaml = `# Created by easyPLAY publish-stores
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.28.0.schema.json
 PackageIdentifier: ${WINGET_ID}
 PackageVersion: ${version}
 DefaultLocale: en-US
 ManifestType: version
-ManifestVersion: 1.6.0
+ManifestVersion: 1.28.0
 `;
   const instYaml = `# Created by easyPLAY publish-stores
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
 PackageIdentifier: ${WINGET_ID}
 PackageVersion: ${version}
 InstallerType: nullsoft
@@ -581,9 +583,10 @@ Installers:
     SilentWithProgress: /S
 ReleaseDate: ${date}
 ManifestType: installer
-ManifestVersion: 1.6.0
+ManifestVersion: 1.28.0
 `;
   const locYaml = `# Created by easyPLAY publish-stores
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
 PackageIdentifier: ${WINGET_ID}
 PackageVersion: ${version}
 PackageLocale: en-US
@@ -604,7 +607,7 @@ Tags:
 - stremio
 - debrid
 ManifestType: defaultLocale
-ManifestVersion: 1.6.0
+ManifestVersion: 1.28.0
 `;
   const folder = `manifests/m/${OWNER}/${WINGET_PACKAGE_NAME}/${version}`;
   try {
