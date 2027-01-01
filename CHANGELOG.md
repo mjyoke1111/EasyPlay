@@ -2,6 +2,17 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.15.0
+
+**Multi-platform performance wave — faster hot paths on every layer with all features preserved:**
+
+- **Shared core:** subtitle normalization/ranking and cue lookup 17–31% faster, debrid title matching 9% faster, subtitle language/episode matching and deeplink/meta helpers de-duplicated.
+- **Server:** catalog text-cache hits ~6× faster, merged-language paging ~2× faster, cloud-item sorting 8× faster, subtitle-sync correlation 2–3× faster, SSRF checks 2.3× faster, racer candidate dedupe changed from O(n²) to Set-based. Fixed frozen sorted-page prefix stability and partial-language cache poisoning caught by review.
+- **UI:** incremental catalog feed dedupe (3.7–5× faster 10k-row feed passes; 10k paged lookup 35–60× faster), memoized player ticks/overlays and watch-party per-peer VAD fanout (9× fewer callbacks), standalone settings reads ~200× faster, SWR eviction index, deeplink memo and addon catalog parsing de-duplicated.
+- **Desktop / TV:** cached origin checks (isSafeHttpUrl 2.8× faster), pass-through headers and late-host memo, zero-copy Discord RPC framing, TV vendor staging 21–35% faster. Tizen/webOS shared constants and pruning preserved.
+- **Mobile:** Android/iOS manifest proxy URL pre-encoding (fewer per-attribute URL encodes), allocation-free HLS prefix checks, single-copy Swift playlist splitting and header sanitization.
+- **Verification:** core 100/100, UI 227/227, server 314/314, desktop 57/57, mobile static 4/4; independent reviews completed and their fixes landed.
+
 ## v3.14.0
 
 **Truly infinite Kids browsing and much faster infinite scrolling everywhere:**

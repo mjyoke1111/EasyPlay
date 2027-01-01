@@ -2,7 +2,7 @@
 
 Current verification status for **easyPLAY** across all supported platforms.
 
-_Last verified baseline: **v3.14.0** (build 58) — truly infinite Kids browsing with curated + Family streams and an All TV grid, shared 1–2 page low-priority look-ahead across every infinite-scroll surface, and hardened paging/recovery across server and standalone. Published across GitHub Releases, GHCR multi-arch images, the strict-BYO EasyPlay-Tizen mirror, and the configured store pipeline. See [docs/TESTING.md](TESTING.md) for the full matrix, [docs/ROADMAP.md](ROADMAP.md) for the continuation record, and [CHANGELOG.md](../CHANGELOG.md) for release notes._
+_Last verified baseline: **v3.15.0** (build 59) — cross-platform performance wave across core, server catalog/engine, UI feed/player/shell, Electron desktop, Tizen/webOS packaging and Android/iOS native proxy engines, with the v3.14 infinite Kids browsing and look-ahead scroll fixes. Published across GitHub Releases, GHCR multi-arch images, the strict-BYO EasyPlay-Tizen mirror, and the configured store pipeline. See [docs/TESTING.md](TESTING.md) for the full matrix, [docs/ROADMAP.md](ROADMAP.md) for the continuation record, and [CHANGELOG.md](../CHANGELOG.md) for release notes._
 
 ## Verification Commands
 
