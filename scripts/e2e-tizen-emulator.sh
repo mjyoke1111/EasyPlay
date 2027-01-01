@@ -141,6 +141,22 @@ CERT_DIR="${HOME}/tizen-studio-data/keystore/author"
 PROFILES_XML="${HOME}/tizen-studio-data/profile/profiles.xml"
 mkdir -p "$CERT_DIR"
 
+# The Tizen CLI reports only "Failed to create author certificate". Ask the
+# generator it wraps (KeyCertGeneratorApi.jar) for its own output, which is the
+# only place the real reason appears.
+probe_cert_generator() {
+  local jar="${CERTGEN_DIR}/KeyCertGeneratorApi.jar"
+  [ -f "$jar" ] || { echo "[tizen-10] generator jar not found at $jar"; return 0; }
+  local java_bin="${TIZEN_HOME}/jdk/bin/java"
+  [ -x "$java_bin" ] || java_bin=java
+  echo "[tizen-10] --- generator jar: no args ---"
+  timeout 60 "$java_bin" -jar "$jar" 2>&1 | head -30 || true
+  echo "[tizen-10] --- generator jar: --help ---"
+  timeout 60 "$java_bin" -jar "$jar" --help 2>&1 | head -30 || true
+  echo "[tizen-10] --- generator jar: end ---"
+}
+probe_cert_generator
+
 cert_log="${OUT_DIR}/tizen-certificate.log"
 dump_cert_error() {
   echo "[tizen-10] --- certificate generator diagnostics ---"
