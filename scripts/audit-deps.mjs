@@ -27,6 +27,7 @@ const TOOLING = new Set([
   'electron-builder',
   'app-builder-bin',
   '@capacitor/android',
+  '@capacitor/cli',
   '@capacitor/core',
   '@capacitor/ios',
   // a workspace link used by electron-builder's resolver, not by code
