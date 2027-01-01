@@ -152,9 +152,20 @@ probe_cert_generator() {
   echo "[tizen-10] --- generator jar: -cg --help ---"
   timeout 60 "$java_bin" -jar "$jar" -cg --help 2>&1 | head -40 || true
   echo "[tizen-10] --- generator jar: -cg attempt ---"
-  timeout 120 "$java_bin" -jar "$jar" -cg "${CERT_DIR}" \
+  # -cg is the directory holding the distributor and developer certificates,
+  # not the output keystore: with anything else the jar answers "the directory
+  # path where certs are stored is either empty or does not contain the
+  # required certificates".
+  timeout 120 "$java_bin" -jar "$jar" -cg "${CERTGEN_DIR}/certificates" \
+    -a EasyPlayCI -p "$CERT_PASS" -c US -s CA -ct SanFrancisco -o EasyPlay \
+    -n "EasyPlay CI" -e "ci@easyplay.app" -f EasyPlayCI \
+    -- <"${CERT_DIR}" >/dev/null 2>&1 || true
+  timeout 120 "$java_bin" -jar "$jar" -cg "${CERTGEN_DIR}/certificates" \
     -a EasyPlayCI -p "$CERT_PASS" -c US -s CA -ct SanFrancisco -o EasyPlay \
     -n "EasyPlay CI" -e "ci@easyplay.app" -f EasyPlayCI 2>&1 | head -40 || true
+  if [ -f "${CERT_DIR}/EasyPlayCI.p12" ]; then
+    echo "[tizen-10] generator jar produced ${CERT_DIR}/EasyPlayCI.p12"
+  fi
   echo "[tizen-10] --- generator jar: end ---"
 }
 probe_cert_generator
