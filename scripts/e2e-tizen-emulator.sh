@@ -149,10 +149,12 @@ probe_cert_generator() {
   [ -f "$jar" ] || { echo "[tizen-10] generator jar not found at $jar"; return 0; }
   local java_bin="${TIZEN_HOME}/jdk/bin/java"
   [ -x "$java_bin" ] || java_bin=java
-  echo "[tizen-10] --- generator jar: no args ---"
-  timeout 60 "$java_bin" -jar "$jar" 2>&1 | head -30 || true
-  echo "[tizen-10] --- generator jar: --help ---"
-  timeout 60 "$java_bin" -jar "$jar" --help 2>&1 | head -30 || true
+  echo "[tizen-10] --- generator jar: -cg --help ---"
+  timeout 60 "$java_bin" -jar "$jar" -cg --help 2>&1 | head -40 || true
+  echo "[tizen-10] --- generator jar: -cg attempt ---"
+  timeout 120 "$java_bin" -jar "$jar" -cg "${CERT_DIR}" \
+    -a EasyPlayCI -p "$CERT_PASS" -c US -s CA -ct SanFrancisco -o EasyPlay \
+    -n "EasyPlay CI" -e "ci@easyplay.app" -f EasyPlayCI 2>&1 | head -40 || true
   echo "[tizen-10] --- generator jar: end ---"
 }
 probe_cert_generator
