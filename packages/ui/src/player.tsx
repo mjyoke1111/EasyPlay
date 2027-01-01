@@ -2037,10 +2037,15 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       const tag = active.tagName.toLowerCase();
       return tag === 'input' || tag === 'select' || tag === 'textarea' || Boolean(active.isContentEditable);
     };
+    // A menu must never close while the pointer is resting on it: moving towards a row
+    // and pausing used to burn the whole 7000ms budget, so the row detached mid-click
+    // (reported on desktop-win32 by the end-user agent QA). Hover now counts as activity
+    // and pauses the countdown outright.
+    let hovering = false;
     const schedule = (): void => {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        if (hasFocusedField()) {
+        if (hasFocusedField() || hovering) {
           schedule();
           return;
         }
@@ -2049,11 +2054,27 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         setEpgOpen(false);
       }, 7000);
     };
+    const inside = (node: EventTarget | null): boolean => {
+      const el = node as HTMLElement | null;
+      return Boolean(el && typeof el.closest === 'function' && el.closest(MENU_SEL));
+    };
     const onActivity = (ev: Event): void => {
-      const target = ev.target as HTMLElement | null;
-      if (target && typeof target.closest === 'function' && target.closest(MENU_SEL)) {
+      if (inside(ev.target)) schedule();
+    };
+    const onPointerMove = (ev: Event): void => {
+      if (inside(ev.target)) schedule();
+    };
+    const onPointerOver = (ev: Event): void => {
+      if (inside(ev.target)) {
+        hovering = true;
         schedule();
       }
+    };
+    const onPointerOut = (ev: Event): void => {
+      const next = (ev as PointerEvent).relatedTarget;
+      if (inside(next)) return;
+      hovering = false;
+      schedule();
     };
     schedule();
     const shell = shellRef.current;
@@ -2063,6 +2084,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
       shell.addEventListener('scroll', onActivity, true);
       shell.addEventListener('input', onActivity, true);
       shell.addEventListener('focusout', onActivity, true);
+      shell.addEventListener('pointermove', onPointerMove, true);
+      shell.addEventListener('pointerover', onPointerOver, true);
+      shell.addEventListener('pointerout', onPointerOut, true);
     }
     return () => {
       window.clearTimeout(timer);
@@ -2072,6 +2096,9 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
         shell.removeEventListener('scroll', onActivity, true);
         shell.removeEventListener('input', onActivity, true);
         shell.removeEventListener('focusout', onActivity, true);
+        shell.removeEventListener('pointermove', onPointerMove, true);
+        shell.removeEventListener('pointerover', onPointerOver, true);
+        shell.removeEventListener('pointerout', onPointerOut, true);
       }
     };
   }, [menu, episodesOpen, epgOpen]);
