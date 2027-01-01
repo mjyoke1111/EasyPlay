@@ -17,6 +17,38 @@ export const TV_VENDORS = [
   ['mpegts.js', 'node_modules/mpegts.js/dist/mpegts.js']
 ];
 
+/** Lazy vendor scripts every TV package carries (relative to the package root). */
+export const TV_VENDOR_FILES = [
+  ...TV_VENDORS.map(([outName]) => `vendor/${outName}`),
+  'vendor/party-engine.js',
+  'vendor/standalone.js',
+  'vendor/i18n-locales.js',
+  'vendor/tv-player.js'
+];
+
+/** PWA/mobile assets that must never ship inside Smart TV packages. */
+export const TV_SKIP_FILES = new Set([
+  'sw.js',
+  'manifest.webmanifest',
+  'icon-192.png',
+  'icon-256.png',
+  'icon-512.png',
+  'icon-maskable-512.png',
+  'apple-touch-icon.png',
+  'logo.svg',
+  'favicon.svg'
+]);
+
+/** Samsung Tizen public privileges only — partner/restricted privileges fail store review. */
+export const PUBLIC_TIZEN_PRIVILEGES = new Set([
+  'http://tizen.org/privilege/internet',
+  'http://tizen.org/privilege/network.get',
+  'http://tizen.org/privilege/volume.set',
+  'http://tizen.org/privilege/display',
+  'http://tizen.org/privilege/tv.inputdevice',
+  'http://developer.samsung.com/privilege/productinfo'
+]);
+
 export const ES2018_RE = /\?\.(?!\d)|\?\?|\bcatch\s*\{|\\p\{|\(\?<[=!a-zA-Z_$]/;
 
 /** Detect bare ES2017 async/await syntax outside single/double-quoted string literals (incompatible with Chrome 53 / webOS 4.x). */
@@ -107,8 +139,10 @@ export function ensureTvDist({ isByo = false } = {}) {
 export async function stageTvVendors(destDir, { target = 'chrome63', isByo = false } = {}) {
   const vendorDir = resolve(destDir, 'vendor');
   mkdirSync(vendorDir, { recursive: true });
-  let esbuild = null;
-  for (const [outName, rel] of TV_VENDORS) {
+  const esbuild = await import('esbuild');
+
+  // Every vendor task runs concurrently on the esbuild service (outputs identical to serial staging).
+  const vendorTasks = TV_VENDORS.map(async ([outName, rel]) => {
     const srcPath = existsSync(resolve(ROOT, rel)) ? resolve(ROOT, rel) : resolve(UI_DIR, rel);
     if (!existsSync(srcPath)) {
       console.error(`Missing TV playback vendor: ${rel}`);
@@ -118,20 +152,18 @@ export async function stageTvVendors(destDir, { target = 'chrome63', isByo = fal
     let code = raw;
     let needsDownlevel = ES2018_RE.test(raw) || (target === 'chrome53' && hasBareAsyncAwait(raw));
     if (!needsDownlevel) {
-      if (!esbuild) esbuild = await import('esbuild');
-      const down = esbuild.transformSync(raw, { target, minify: false, legalComments: 'none' }).code;
-      const next = esbuild.transformSync(raw, { target: 'esnext', minify: false, legalComments: 'none' }).code;
+      const down = (await esbuild.transform(raw, { target, minify: false, legalComments: 'none' })).code;
+      const next = (await esbuild.transform(raw, { target: 'esnext', minify: false, legalComments: 'none' })).code;
       needsDownlevel = down !== next;
     }
     if (needsDownlevel) {
-      if (!esbuild) esbuild = await import('esbuild');
-      code = esbuild.transformSync(raw, { target, minify: true, legalComments: 'none' }).code;
+      code = (await esbuild.transform(raw, { target, minify: true, legalComments: 'none' })).code;
     }
     writeFileSync(resolve(vendorDir, outName), code, 'utf8');
-  }
+  });
+
   // Watch Party voice/video + serverless relay engine: lazy classic script (window.EasyPlayPartyEngine)
-  if (!esbuild) esbuild = await import('esbuild');
-  const party = await esbuild.build({
+  const party = esbuild.build({
     entryPoints: [resolve(UI_DIR, 'src/party-engine.ts')],
     bundle: true,
     format: 'iife',
@@ -143,10 +175,9 @@ export async function stageTvVendors(destDir, { target = 'chrome63', isByo = fal
     write: false,
     logLevel: 'silent'
   });
-  writeFileSync(resolve(vendorDir, 'party-engine.js'), party.outputFiles[0].text, 'utf8');
 
   // Non-English UI translations: lazy classic script (window.EasyPlayI18nLocales)
-  const locales = await esbuild.build({
+  const locales = esbuild.build({
     entryPoints: [resolve(UI_DIR, 'src/i18n-locales.ts')],
     bundle: true,
     format: 'iife',
@@ -158,11 +189,10 @@ export async function stageTvVendors(destDir, { target = 'chrome63', isByo = fal
     write: false,
     logLevel: 'silent'
   });
-  writeFileSync(resolve(vendorDir, 'i18n-locales.js'), locales.outputFiles[0].text, 'utf8');
 
   // On-device standalone catalog/IPTV/debrid engine: lazy classic script (window.EasyPlayStandalone)
   // Kept out of the TV cold-boot bundle so cold-boot stays well under the 900 KB Smart TV budget.
-  const standalone = await esbuild.build({
+  const standalone = esbuild.build({
     entryPoints: [resolve(UI_DIR, 'src/standalone.ts')],
     bundle: true,
     platform: 'browser',
@@ -243,7 +273,6 @@ export async function stageTvVendors(destDir, { target = 'chrome63', isByo = fal
     write: false,
     logLevel: 'silent'
   });
-  writeFileSync(resolve(vendorDir, 'standalone.js'), standalone.outputFiles[0].text, 'utf8');
 
   // Cinema Player + Overlays + Menus + Engines: lazy classic script (window.EasyPlayTvPlayer)
   // Shares React/core/store/api host references registered on window.__EP_TV_HOST by index-tv.
@@ -262,7 +291,7 @@ export async function stageTvVendors(destDir, { target = 'chrome63', isByo = fal
     ['/player/helpers', 'player/helpers'],
     ['/components/PlayerPills', 'components/PlayerPills']
   ];
-  const tvPlayer = await esbuild.build({
+  const tvPlayer = esbuild.build({
     entryPoints: [resolve(UI_DIR, 'src/player.tsx')],
     bundle: true,
     platform: 'browser',
@@ -343,9 +372,18 @@ export async function stageTvVendors(destDir, { target = 'chrome63', isByo = fal
     write: false,
     logLevel: 'silent'
   });
-  writeFileSync(resolve(vendorDir, 'tv-player.js'), tvPlayer.outputFiles[0].text, 'utf8');
-}
 
+  const [partyOut, localesOut, standaloneOut, tvPlayerOut] = await Promise.all([
+    Promise.all(vendorTasks).then(() => party),
+    locales,
+    standalone,
+    tvPlayer
+  ]);
+  writeFileSync(resolve(vendorDir, 'party-engine.js'), partyOut.outputFiles[0].text, 'utf8');
+  writeFileSync(resolve(vendorDir, 'i18n-locales.js'), localesOut.outputFiles[0].text, 'utf8');
+  writeFileSync(resolve(vendorDir, 'standalone.js'), standaloneOut.outputFiles[0].text, 'utf8');
+  writeFileSync(resolve(vendorDir, 'tv-player.js'), tvPlayerOut.outputFiles[0].text, 'utf8');
+}
 function normalizeLicense(pkg) {
   if (!pkg || typeof pkg !== 'object') return '';
   if (typeof pkg.license === 'string') return pkg.license;

@@ -26,7 +26,8 @@ const {
   isSameOriginUrl,
   safeHost,
   safeOrigin,
-  safeJsonForJs
+  safeJsonForJs,
+  sleep
 } = require('./security.cjs');
 
 const DUMMY_SNIFFER = Object.freeze({
@@ -64,12 +65,6 @@ function setTabPageUrl(tab, navUrl) {
 
 const destroyWin = (w) => { try { if (w && !w.isDestroyed()) w.destroy(); } catch {} };
 const execSite = (wc, js) => { try { if (wc && !wc.isDestroyed() && wc.mainFrame) wc.mainFrame.executeJavaScript(js, true).catch(() => undefined); } catch {} };
-const sleep = (ms, signal) => new Promise((resolve) => {
-  if (signal?.aborted) return resolve();
-  const onAbort = () => { clearTimeout(t); resolve(); };
-  const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
-  signal?.addEventListener('abort', onAbort, { once: true });
-});
 
 function createSiteBrowser(deps) {
   const { BrowserWindow, session, webFrameMain } = deps.electron;
@@ -313,11 +308,17 @@ function createSiteBrowser(deps) {
     return siteWin;
   }
 
+  // ponytail: keyed on array identity+length; main replaces lateHostsCache wholesale.
+  let lateHostsJsCache = { src: null, len: -1, js: '[]' };
   function buildSiteBootstrapJs(lateHosts) {
-    const safeLate = Array.isArray(lateHosts)
-      ? lateHosts.filter((h) => typeof h === 'string' && h.length <= 128 && !HAS_CTRL_OR_NUL_RE.test(h)).slice(0, 500)
-      : [];
-    return `(() => { try { if (!Array.isArray(window.__apLate)) window.__apLate = ${safeJsonForJs(safeLate)}; if (!window.__epDialogsSuppressed) { window.__epDialogsSuppressed = 1; window.open = () => null; window.alert = () => undefined; window.confirm = () => false; window.prompt = () => null; } } catch {} })();`;
+    const len = Array.isArray(lateHosts) ? lateHosts.length : -1;
+    if (lateHostsJsCache.src !== lateHosts || lateHostsJsCache.len !== len) {
+      const safeLate = Array.isArray(lateHosts)
+        ? lateHosts.filter((h) => typeof h === 'string' && h.length <= 128 && !HAS_CTRL_OR_NUL_RE.test(h)).slice(0, 500)
+        : [];
+      lateHostsJsCache = { src: lateHosts, len, js: safeJsonForJs(safeLate) };
+    }
+    return `(() => { try { if (!Array.isArray(window.__apLate)) window.__apLate = ${lateHostsJsCache.js}; if (!window.__epDialogsSuppressed) { window.__epDialogsSuppressed = 1; window.open = () => null; window.alert = () => undefined; window.confirm = () => false; window.prompt = () => null; } } catch {} })();`;
   }
 
   function injectFrame(frame, racing = false) {
@@ -381,7 +382,17 @@ function createSiteBrowser(deps) {
       if (tab && !tab.parked && Sniffer && details.url && details.url !== tab.pageUrl && (details.statusCode ?? 200) < 400) {
         const p = details.url.split('?')[0].toLowerCase();
         const rh = details.responseHeaders ?? {};
-        const getH = (k) => { const key = Object.keys(rh).find((x) => x.toLowerCase() === k); return key ? String(Array.isArray(rh[key]) ? rh[key][0] : rh[key]) : ''; };
+        const rhKeys = Object.keys(rh);
+        const getH = (k) => {
+          for (let i = 0; i < rhKeys.length; i++) {
+            const key = rhKeys[i];
+            if (key.toLowerCase() === k) {
+              const v = rh[key];
+              return String(Array.isArray(v) ? v[0] : v);
+            }
+          }
+          return '';
+        };
         const ct = getH('content-type').toLowerCase();
         const pageRef = tab.ownerOrigin !== undefined ? tab.ownerOrigin : safeOrigin(tab.pageUrl);
         const hdrs = { 'user-agent': SITE_UA, ...(pageRef ? { referer: pageRef } : {}), ...(cachedReqH || {}) };
@@ -416,22 +427,21 @@ function createSiteBrowser(deps) {
 
     ses.webRequest.onBeforeSendHeaders({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
       const tab = siteTabs.get(details.webContentsId);
+      if (!tab || tab.parked) return callback({ requestHeaders: details.requestHeaders || {} });
       const headers = { ...details.requestHeaders };
-      if (tab && !tab.parked) {
-        if (!headers['user-agent'] && !headers['User-Agent']) headers['user-agent'] = SITE_UA;
-        const ref = tab.ownerOrigin !== undefined ? tab.ownerOrigin : safeOrigin(tab.pageUrl);
-        if (ref && !headers.Referer && !headers.referer && isSameOriginUrl(details.url, ref)) headers.Referer = `${ref}/`;
-        if (Sniffer) {
-          const capturedHeaders = {};
-          for (const [k, v] of Object.entries(headers)) {
-            const kk = k.toLowerCase();
-            if (kk === 'referer' || kk === 'origin' || kk === 'cookie' || kk === 'user-agent') {
-              const val = Array.isArray(v) ? v[0] : v;
-              if (typeof val === 'string' && val) capturedHeaders[kk] = val;
-            }
+      if (!headers['user-agent'] && !headers['User-Agent']) headers['user-agent'] = SITE_UA;
+      const ref = tab.ownerOrigin !== undefined ? tab.ownerOrigin : safeOrigin(tab.pageUrl);
+      if (ref && !headers.Referer && !headers.referer && isSameOriginUrl(details.url, ref)) headers.Referer = `${ref}/`;
+      if (Sniffer) {
+        const capturedHeaders = {};
+        for (const [k, v] of Object.entries(headers)) {
+          const kk = k.toLowerCase();
+          if (kk === 'referer' || kk === 'origin' || kk === 'cookie' || kk === 'user-agent') {
+            const val = Array.isArray(v) ? v[0] : v;
+            if (typeof val === 'string' && val) capturedHeaders[kk] = val;
           }
-          if (Object.keys(capturedHeaders).length) cacheReqHeaders(details.id, capturedHeaders);
         }
+        if (Object.keys(capturedHeaders).length) cacheReqHeaders(details.id, capturedHeaders);
       }
       callback({ requestHeaders: headers });
     });

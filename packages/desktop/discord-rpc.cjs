@@ -68,7 +68,7 @@ function decodePackets(buf, maxPacketBytes = MAX_PACKET_BYTES) {
     packets.push({ op, data });
     offset += 8 + len;
   }
-  const remainder = offset < buf.length ? Buffer.from(buf.subarray(offset)) : Buffer.alloc(0);
+  const remainder = offset < buf.length ? buf.subarray(offset) : Buffer.alloc(0);
   return { packets, remainder, protocolError: false };
 }
 

@@ -17,7 +17,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { findCopyleftDeps, hasBareAsyncAwait } from './tv-common.mjs';
+import { findCopyleftDeps, hasBareAsyncAwait, ES2018_RE, PUBLIC_TIZEN_PRIVILEGES, TV_VENDOR_FILES } from './tv-common.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const strict = process.argv.includes('--strict') || process.env.VERIFY_TV_STRICT === '1';
@@ -30,15 +30,8 @@ const check = (name, ok, detail = '') => {
 
 const read = (p) => readFileSync(join(ROOT, p), 'utf8');
 const exists = (p) => existsSync(join(ROOT, p));
-
-const PUBLIC_TIZEN_PRIVILEGES = new Set([
-  'http://tizen.org/privilege/internet',
-  'http://tizen.org/privilege/network.get',
-  'http://tizen.org/privilege/volume.set',
-  'http://tizen.org/privilege/display',
-  'http://tizen.org/privilege/tv.inputdevice',
-  'http://developer.samsung.com/privilege/productinfo'
-]);
+let rootVersionCache;
+const readRootVersion = () => (rootVersionCache ??= JSON.parse(read('package.json')).version);
 
 const ES2018_RUNTIME_CHECKS = [
   ['.matchAll(', /\.matchAll\s*\(/],
@@ -109,9 +102,7 @@ function verifyTvHtmlAndAssets(prefix, dir, opts = {}) {
       }
     }
   }
-  const TV_VENDORS = ['vendor/hls.min.js', 'vendor/dash.all.min.js', 'vendor/mpegts.js', 'vendor/party-engine.js', 'vendor/standalone.js', 'vendor/i18n-locales.js', 'vendor/tv-player.js'];
-  const VENDOR_ES2018_RE = /\?\.(?!\d)|\?\?|\bcatch\s*\{|\\p\{|\(\?<[=!a-zA-Z_$]/;
-  for (const v of TV_VENDORS) {
+  for (const v of TV_VENDOR_FILES) {
     const hasV = exists(`${dir}/${v}`);
     check(`${prefix}: carries lazy playback vendor (${v})`, hasV);
     if (hasV) {
@@ -127,7 +118,7 @@ function verifyTvHtmlAndAssets(prefix, dir, opts = {}) {
       const failedRuntimeCheck = ES2018_RUNTIME_CHECKS.find(([, re]) => re.test(vCode));
       check(
         `${prefix}: ${v} is valid ES2017/Chrome 53-63 JS`,
-        parseOk && !VENDOR_ES2018_RE.test(vCode) && !failedRuntimeCheck,
+        parseOk && !ES2018_RE.test(vCode) && !failedRuntimeCheck,
         !parseOk ? parseErr : failedRuntimeCheck ? `contains ${failedRuntimeCheck[0]}` : `${Math.round(Buffer.byteLength(vCode, 'utf8') / 1024)} KB`
       );
     }
@@ -169,7 +160,7 @@ function verifyTizenPackage({ prefix, dir, wgt, distIndexPath, assertByo = false
     }
 
     const version = /<widget\b[^>]*\bversion="([^"]+)"/.exec(cfg)?.[1];
-    const rootVersion = JSON.parse(read('package.json')).version;
+    const rootVersion = readRootVersion();
     check(`${prefix}: version matches package.json`, version === rootVersion, `${version} vs ${rootVersion}`);
 
     const required = /required_version="([\d.]+)"/.exec(cfg)?.[1];
@@ -251,7 +242,7 @@ function verifyTizenPackage({ prefix, dir, wgt, distIndexPath, assertByo = false
       check(`${prefix}: .wgt contains icon-117.png`, /\bicon-117\.png/.test(list));
       check(`${prefix}: .wgt leaks no APK/PWA files`, !/\.(?:apk|webmanifest)\b|\bsw\.js\b/i.test(list));
       if (pkgBundle) check(`${prefix}: .wgt contains ${pkgBundle}`, list.includes(pkgBundle));
-      for (const v of ['vendor/hls.min.js', 'vendor/dash.all.min.js', 'vendor/mpegts.js', 'vendor/party-engine.js', 'vendor/standalone.js', 'vendor/i18n-locales.js', 'vendor/tv-player.js']) {
+      for (const v of TV_VENDOR_FILES) {
         check(`${prefix}: .wgt contains ${v}`, list.includes(v));
       }
       const wgtHtml = execFileSync('unzip', ['-p', join(ROOT, wgt), 'index.html'], { encoding: 'utf8' });
@@ -326,7 +317,7 @@ if (exists(WEBOS_DIR)) {
         (info.resolution === '1920x1080' || info.resolution === '3840x2160') && !('resolutions' in info),
         String(info.resolution ?? 'missing')
       );
-      const rootVersion = JSON.parse(read('package.json')).version;
+      const rootVersion = readRootVersion();
       check('webos: version matches package.json', info.version === rootVersion, `${info.version} vs ${rootVersion}`);
 
       // ares-package refuses a package whose appinfo names a file that is not there
@@ -431,7 +422,7 @@ if (exists(MANIFEST)) {
 const IOS_PLIST = 'packages/mobile/ios/App/App/Info.plist';
 if (exists(IOS_PLIST)) {
   const plist = read(IOS_PLIST);
-  const rootVersion = JSON.parse(read('package.json')).version;
+  const rootVersion = readRootVersion();
   check('ios: ATS allows LAN server connections', /NSAppTransportSecurity/.test(plist) && (/NSAllowsArbitraryLoads/.test(plist) || /NSAllowsLocalNetworking/.test(plist)));
   check('ios: local network usage permission declared', /NSLocalNetworkUsageDescription/.test(plist));
   check('ios: background audio playback mode declared', /UIBackgroundModes/.test(plist) && /<string>audio<\/string>/.test(plist));

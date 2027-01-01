@@ -11,7 +11,7 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { basename, resolve } from 'node:path';
-import { ROOT, ensureTvDist, findCopyleftDeps, stageTvVendors } from './tv-common.mjs';
+import { ROOT, ensureTvDist, findCopyleftDeps, stageTvVendors, TV_SKIP_FILES, PUBLIC_TIZEN_PRIVILEGES } from './tv-common.mjs';
 
 const isByo = process.argv.includes('--byo') || process.env.EASYPLAY_TV_BYO === '1';
 const tizenPkg = resolve(ROOT, 'packages/tizen');
@@ -25,25 +25,14 @@ rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
 
 // UI files at package root (content src = index.html); strip APKs, PWA files, and unused icons
-const TV_SKIP_FILES = new Set([
-  'sw.js',
-  'manifest.webmanifest',
-  'icon-192.png',
-  'icon-256.png',
-  'icon-512.png',
-  'icon-maskable-512.png',
-  'apple-touch-icon.png',
-  'icon-130.png',
-  'logo.svg',
-  'favicon.svg'
-]);
+const TIZEN_SKIP_FILES = new Set([...TV_SKIP_FILES, 'icon-130.png']);
 cpSync(uiDistTv, outDir, {
   recursive: true,
   filter: (src) => {
     const norm = src.replace(/\\/g, '/');
     if (isByo && /(?:^|\/)brands(?:\/|$)/i.test(norm)) return false;
     const lower = basename(src).toLowerCase();
-    return !lower.endsWith('.apk') && !TV_SKIP_FILES.has(lower);
+    return !lower.endsWith('.apk') && !TIZEN_SKIP_FILES.has(lower);
   }
 });
 await stageTvVendors(outDir, { isByo });
@@ -86,14 +75,6 @@ if (existsSync(icon117)) cpSync(icon117, resolve(outDir, 'icon-117.png'));
 
 // Samsung Tizen requires an exact 10-character alphanumeric package id and public privileges only —
 // validate here before zipping so bad manifests fail fast instead of on a TV.
-const PUBLIC_TIZEN_PRIVILEGES = new Set([
-  'http://tizen.org/privilege/internet',
-  'http://tizen.org/privilege/network.get',
-  'http://tizen.org/privilege/volume.set',
-  'http://tizen.org/privilege/display',
-  'http://tizen.org/privilege/tv.inputdevice',
-  'http://developer.samsung.com/privilege/productinfo'
-]);
 const cfg = readFileSync(outConfigPath, 'utf8');
 const appId = /<tizen:application\s+id="([^"]+)"\s+package="([^"]+)"/.exec(cfg);
 if (!appId) {

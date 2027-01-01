@@ -112,17 +112,32 @@ function isBlockedSiteRequestUrl(rawUrl) {
   return !parseAllowedSiteUrl(rawUrl);
 }
 
+// Bounded cache of parsed expected origins (serverOrigin / page origins are checked per request).
+const ORIGIN_CACHE_MAX = 64;
+const expectedOriginCache = new Map();
+function parseExpectedOrigin(rawOrigin) {
+  let origin = expectedOriginCache.get(rawOrigin);
+  if (origin !== undefined) return origin;
+  try {
+    const exp = new URL(rawOrigin);
+    origin = exp.protocol === 'http:' || exp.protocol === 'https:' ? exp.origin : '';
+  } catch { origin = ''; }
+  if (expectedOriginCache.size >= ORIGIN_CACHE_MAX) expectedOriginCache.delete(expectedOriginCache.keys().next().value);
+  expectedOriginCache.set(rawOrigin, origin);
+  return origin;
+}
+
 function isSameOriginUrl(rawUrl, expectedOrigin) {
   if (typeof rawUrl !== 'string' || typeof expectedOrigin !== 'string') return false;
   const s = rawUrl.trim();
   const expRaw = expectedOrigin.trim();
   if (!s || !expRaw || HAS_CTRL_OR_NUL_RE.test(s) || HAS_CTRL_OR_NUL_RE.test(expRaw)) return false;
+  const expected = parseExpectedOrigin(expRaw);
+  if (!expected) return false;
   try {
     const u = new URL(s);
-    const exp = new URL(expRaw);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-    if (exp.protocol !== 'http:' && exp.protocol !== 'https:') return false;
-    return u.origin === exp.origin && !u.username && !u.password;
+    return u.origin === expected && !u.username && !u.password;
   } catch {
     return false;
   }
@@ -148,7 +163,10 @@ function isSafeHttpUrl(rawUrl, expectedOrigin) {
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
   if (isLoopbackOrMetadataHost(parsed.hostname)) return false;
-  if (expectedOrigin && isSameOriginUrl(parsed.href, expectedOrigin)) return false;
+  if (expectedOrigin && typeof expectedOrigin === 'string') {
+    const expRaw = expectedOrigin.trim();
+    if (expRaw && !HAS_CTRL_OR_NUL_RE.test(expRaw) && !parsed.username && !parsed.password && parsed.origin === parseExpectedOrigin(expRaw)) return false;
+  }
   return true;
 }
 
@@ -384,7 +402,7 @@ function sanitizeSiteValue(value, state, depth) {
     if (state.bytes > state.maxBytes) { state.exceeded = true; state.seen.delete(value); return undefined; }
     const clean = sanitizeSiteValue(value[k], state, depth + 1);
     if (state.exceeded) { state.seen.delete(value); return undefined; }
-    if (clean !== undefined) Object.defineProperty(out, k, { value: clean, enumerable: true, writable: true, configurable: true });
+    if (clean !== undefined) out[k] = clean;
   }
   state.seen.delete(value);
   return out;
@@ -513,6 +531,13 @@ function sanitizeDeepLink(raw) {
 
 const extractDeepLinkFromArgv = (argv) => (Array.isArray(argv) ? argv.map(sanitizeDeepLink).find(Boolean) || '' : '');
 
+const sleep = (ms, signal) => new Promise((resolve) => {
+  if (signal?.aborted) return resolve();
+  const onAbort = () => { clearTimeout(t); resolve(); };
+  const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+  signal?.addEventListener('abort', onAbort, { once: true });
+});
+
 module.exports = {
   HTTP_RE,
   SITE_PARTITION,
@@ -559,5 +584,6 @@ module.exports = {
   normalizeLocalFilePaths,
   extractLocalFilesFromArgv,
   sanitizeDeepLink,
-  extractDeepLinkFromArgv
+  extractDeepLinkFromArgv,
+  sleep
 };

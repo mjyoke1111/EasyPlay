@@ -4,7 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { isEnvTruthy, isSmokeMode, firstExisting, isAllowedNav, isSafeExternalOpenUrl, normalizeLocalFilePaths, sanitizeDeepLink, BACK_JS, extractInlineScriptHashes, attachMainSessionHandlers } = require('./security.cjs');
+const { isEnvTruthy, isSmokeMode, firstExisting, isAllowedNav, isSafeExternalOpenUrl, normalizeLocalFilePaths, sanitizeDeepLink, BACK_JS, extractInlineScriptHashes, attachMainSessionHandlers, sleep } = require('./security.cjs');
 
 function createPowerSaveController(blocker) {
   let activeId = null;
@@ -48,13 +48,6 @@ function canCreateTray(platform = process.platform, env = process.env) {
   }
   return true;
 }
-
-const sleep = (ms, signal) => new Promise((resolve) => {
-  if (signal?.aborted) return resolve();
-  const onAbort = () => { clearTimeout(t); resolve(); };
-  const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
-  signal?.addEventListener('abort', onAbort, { once: true });
-});
 
 function createWindowTray(deps) {
   const { app, BrowserWindow, Menu, Tray, nativeImage, clipboard, dialog, session, screen, powerSaveBlocker, shell, desktopCapturer, systemPreferences } = deps.electron;

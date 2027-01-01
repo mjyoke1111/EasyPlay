@@ -8,7 +8,7 @@
  */
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
-import { ROOT, ensureTvDist, stageTvVendors } from './tv-common.mjs';
+import { ROOT, ensureTvDist, stageTvVendors, TV_SKIP_FILES } from './tv-common.mjs';
 
 const webosPkg = resolve(ROOT, 'packages/webos');
 const outDir = resolve(ROOT, 'easyplay-webos');
@@ -18,23 +18,12 @@ const uiDistTv = ensureTvDist({ isByo: false });
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
 
-const TV_SKIP_FILES = new Set([
-  'sw.js',
-  'manifest.webmanifest',
-  'icon-192.png',
-  'icon-256.png',
-  'icon-512.png',
-  'icon-maskable-512.png',
-  'apple-touch-icon.png',
-  'icon-117.png',
-  'logo.svg',
-  'favicon.svg'
-]);
+const WEBOS_SKIP_FILES = new Set([...TV_SKIP_FILES, 'icon-117.png']);
 cpSync(uiDistTv, outDir, {
   recursive: true,
   filter: (src) => {
     const lower = basename(src).toLowerCase();
-    return !lower.endsWith('.apk') && !TV_SKIP_FILES.has(lower);
+    return !lower.endsWith('.apk') && !WEBOS_SKIP_FILES.has(lower);
   }
 });
 await stageTvVendors(outDir, { target: 'chrome53' });

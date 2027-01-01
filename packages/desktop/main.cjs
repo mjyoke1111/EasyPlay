@@ -316,9 +316,10 @@ function registerIpc() {
     const isObj = Boolean(payload && typeof payload === 'object');
     const url = typeof payload === 'string' ? payload : payload?.url;
     if (typeof url !== 'string' || !HTTP_RE.test(url) || isBlockedSiteRequestUrl(url)) return;
+    const settings = handle?.ctx?.settings?.get?.();
     siteBrowser.openSiteWindow(url, {
-      blocklist: handle?.ctx?.blocklist, siteRules: handle?.ctx?.settings?.get()?.siteRules ?? {},
-      playerMode: handle?.ctx?.settings?.get?.()?.sitePlayerMode ?? 'auto',
+      blocklist: handle?.ctx?.blocklist, siteRules: settings?.siteRules ?? {},
+      playerMode: settings?.sitePlayerMode ?? 'auto',
       autoPlay: isObj ? payload.autoPlay !== false : true,
       autoStart: isObj ? (payload.autoStart !== undefined ? Boolean(payload.autoStart) : Boolean(payload.title)) : false,
       title: isObj ? payload.title : '', search: isObj ? payload.search : '', year: isObj ? payload.year : '', meta: isObj ? payload.meta : null
@@ -327,7 +328,10 @@ function registerIpc() {
 
   onMain('easyplay:open-site-chain', (_e, payload) => {
     const list = Array.isArray(payload?.sites) ? payload.sites.filter((s) => s && HTTP_RE.test(s.url) && !isBlockedSiteRequestUrl(s.url)) : [];
-    if (list.length) siteBrowser.startSiteChain(list, payload.title ?? '', payload.year ?? '', handle?.ctx?.blocklist, handle?.ctx?.settings?.get()?.siteRules ?? {}, payload.meta ?? null, handle?.ctx?.settings?.get?.()?.sitePlayerMode ?? 'auto');
+    if (list.length) {
+      const settings = handle?.ctx?.settings?.get?.();
+      siteBrowser.startSiteChain(list, payload.title ?? '', payload.year ?? '', handle?.ctx?.blocklist, settings?.siteRules ?? {}, payload.meta ?? null, settings?.sitePlayerMode ?? 'auto');
+    }
   });
 
   onMain('easyplay:site-only-fallback', () => {
