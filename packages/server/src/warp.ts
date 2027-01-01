@@ -5,7 +5,9 @@ import { createHash, generateKeyPairSync } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { gunzipSync } from 'node:zlib';
 import { connect as tcpConnect, isIP } from 'node:net';
-import { fetchBuffer, socksDispatcher, type Logger } from './util';
+import { Agent, type Dispatcher } from 'undici';
+import { WARP_REGIONS, type AppSettings } from '@easyplay/core';
+import { buildDispatcher, createDirectDispatcher, fetchBuffer, socksDispatcher, validateProxyUrl, type Logger } from './util';
 import { isBlockedIp } from './ssrf';
 
 const REG_URL = 'https://api.cloudflareclient.com/v0a4005/reg';
@@ -51,6 +53,8 @@ const WARP_ENDPOINTS = [
 ];
 const PORT_WAIT_MS = 18000;
 
+type RouteState = 'auto' | 'configured' | 'working' | 'failed' | 'unavailable';
+
 interface WarpRegResponse {
   id?: string;
   account?: { id?: string };
@@ -66,6 +70,8 @@ export interface WarpStatus {
   paired: boolean;
   socksUrl: string;
   httpUrl?: string;
+  warpRegion: NonNullable<AppSettings['warpRegion']>;
+  routeState: RouteState;
 }
 
 export interface WarpStartResult {
@@ -79,6 +85,7 @@ export class WarpService {
   private child: ChildProcess | null = null;
   private running = false;
   dns = '';
+  private route: Pick<WarpStatus, 'warpRegion' | 'routeState'> = { warpRegion: 'auto', routeState: 'auto' };
 
   constructor(
     dataDir: string,
@@ -106,7 +113,55 @@ export class WarpService {
   }
 
   status(): WarpStatus {
-    return { running: this.running, paired: fs.existsSync(this.confPath), socksUrl: SOCKS_URL, httpUrl: HTTP_URL };
+    return {
+      running: this.running,
+      paired: fs.existsSync(this.confPath),
+      socksUrl: SOCKS_URL,
+      httpUrl: HTTP_URL,
+      ...this.route
+    };
+  }
+
+  /** Regional routes are independent server proxies, never WireGuard peers. */
+  async dispatcher({ warpRegion = 'auto', warpRoutes, proxyUrl, warpCli }: AppSettings): Promise<Dispatcher> {
+    this.route = { warpRegion, routeState: 'auto' };
+    const route = this.route;
+    if (warpRegion === 'auto') {
+      try { return await buildDispatcher(proxyUrl, warpCli || this.running); }
+      catch {
+        this.log.warn('invalid saved proxyUrl; falling back to direct dispatcher');
+        return createDirectDispatcher();
+      }
+    }
+    const known = WARP_REGIONS.includes(warpRegion);
+    const report = (state: RouteState): void => {
+      if (route !== this.route || route.routeState === state) return;
+      route.routeState = state;
+      const message = `${known ? warpRegion : 'unknown'} proxy route: ${state} (no fallback)`;
+      try { fs.appendFileSync(path.join(this.dir, 'warp.log'), `[${new Date().toISOString()}] ${message}\n`); }
+      catch { this.log.warn(message); }
+    };
+    const checked = validateProxyUrl(known && warpRoutes?.[warpRegion]);
+    if (!checked.ok || !checked.url) {
+      // A stale or hand-edited settings file must not turn into direct traffic.
+      report('unavailable');
+      return new Agent({ connect: (_opts, cb) => cb(new Error('Regional proxy route unavailable'), null) });
+    }
+    const proxy = await buildDispatcher(checked.url);
+    report('configured');
+    return proxy.compose((dispatch) => (opts, handler) => {
+      const { onResponseStart, onResponseError } = handler;
+      handler.onResponseStart = function (controller, status, headers, message) {
+        report(status === 407 || status === 502 || status === 503 || status === 504 ? 'failed' : 'working');
+        onResponseStart?.call(this, controller, status, headers, message);
+      };
+      handler.onResponseError = function (controller, err) {
+        // A refused CONNECT can also be named AbortError. Ignore only caller cancellations.
+        if (!controller?.aborted) report('failed');
+        onResponseError?.call(this, controller, err);
+      };
+      return dispatch(opts, handler);
+    });
   }
 
   private async resolveApiIp(): Promise<string> {
@@ -192,7 +247,7 @@ export class WarpService {
       '[Peer]',
       `PublicKey = ${serverKey}`,
       'AllowedIPs = 0.0.0.0/0',
-      `Endpoint = ${savedEndpoint || o.config?.peers?.[0]?.endpoint?.host || WARP_ENDPOINTS[0]}`,
+      `Endpoint = ${WARP_ENDPOINTS.includes(savedEndpoint) ? savedEndpoint : o.config?.peers?.[0]?.endpoint?.host || WARP_ENDPOINTS[0]}`,
       '[Socks5]',
       `BindAddress = ${SOCKS_HOST}:${SOCKS_PORT}`,
       '[http]',
@@ -322,7 +377,7 @@ export class WarpService {
 
     let preferred = '';
     try { preferred = fs.readFileSync(this.endpointPath, 'utf8').trim(); } catch { /* none yet */ }
-    const candidates = [...new Set([preferred, ...WARP_ENDPOINTS].filter(Boolean))];
+    const candidates = WARP_ENDPOINTS.includes(preferred) ? [...new Set([preferred, ...WARP_ENDPOINTS])] : WARP_ENDPOINTS;
     // Probe every endpoint at once and try the fastest reachable ones first (worst case ~1.5s instead of ~1 min).
     const probed = await Promise.all(candidates.map(async (ep) => ({ ep, ms: await this.probeEndpoint(ep) })));
     const reachable = probed.filter((p) => Number.isFinite(p.ms)).sort((a, b) => a.ms - b.ms).map((p) => p.ep);
@@ -331,7 +386,7 @@ export class WarpService {
 
     for (let i = 0; i < tryOrder.length; i++) {
       const ep = tryOrder[i];
-      if (i > 0 || preferred) this.setConfEndpoint(ep);
+      this.setConfEndpoint(ep);
       if ((await this.spawnWireproxy()) && (await this.verifyTrace())) {
         try { fs.writeFileSync(this.endpointPath, ep); } catch { /* non-fatal */ }
         this.running = true;

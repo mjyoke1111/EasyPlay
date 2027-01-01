@@ -57,13 +57,17 @@ function createStorage() {
 
 async function withStandaloneEnv(
   fetchImpl: typeof fetch,
-  fn: (ctx: { store: ReturnType<typeof createStorage>['map'] }) => Promise<void> | void
+  fn: (ctx: { store: ReturnType<typeof createStorage>['map'] }) => Promise<void> | void,
+  opts?: { proxyBase?: string }
 ): Promise<void> {
   const storage = createStorage();
   const winStub = {
     localStorage: storage.api,
     setTimeout: globalThis.setTimeout.bind(globalThis),
-    clearTimeout: globalThis.clearTimeout.bind(globalThis)
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    // Native shells expose a proxy base; a plain browser does not, and that difference decides whether the
+    // CORS-blocked release page can be fetched at all.
+    ...(opts?.proxyBase ? { EasyPlayNative: { getProxyBaseUrl: () => opts.proxyBase } } : {})
   };
   const restoreWin = setGlobal('window', winStub);
   const restoreLs = setGlobal('localStorage', storage.api);
@@ -496,7 +500,8 @@ test('checkStandaloneUpdate falls back to HTML page on 403 rate limit, avoids ca
   assert.match(personalSrc, /VITE_BYO_SOURCES === '1'[\s\S]*?EasyPlay-Tizen\/releases\/latest[\s\S]*?EasyPlay\/releases\/latest/);
   assert.match(noticeSrc, /VITE_BYO_SOURCES === '1'[\s\S]*?EasyPlay-Tizen\/releases\/latest[\s\S]*?EasyPlay\/releases\/latest/);
 
-  // 2. HTTP 403 rate limit on api.github.com falls back to SA_UPDATE_PAGE HTML
+  // 2. HTTP 403 rate limit on api.github.com in a browser: the release page is never fetched, because github.com
+  //    sends no CORS header and the request could only fail loudly.
   const requestedUrls: string[] = [];
   await withStandaloneEnv(async (input) => {
     const url = String(input);
@@ -510,15 +515,40 @@ test('checkStandaloneUpdate falls back to HTML page on 403 rate limit, avoids ca
     });
   }, async ({ store }) => {
     const res = await checkStandaloneUpdate(false, null);
-    assert.equal(requestedUrls.length, 2);
+    assert.equal(requestedUrls.length, 1, 'A browser must not attempt the CORS-blocked release page');
     assert.match(requestedUrls[0], /api\.github\.com\/repos\/mjyoke1111\/EasyPlay\/releases\/latest$/);
-    assert.match(requestedUrls[1], /github\.com\/mjyoke1111\/EasyPlay\/releases\/latest$/);
+    assert.equal(res.available, false);
+    assert.equal(store.has(K.updateCache), false, 'A failed browser check must not write K.updateCache');
+  });
+
+  // 2b. Behind a native proxy the request is not subject to CORS, so the HTML fallback still runs and is parsed.
+  const proxiedUrls: string[] = [];
+  const proxiedTarget = (input: unknown): string => {
+    const raw = String(input);
+    proxiedUrls.push(raw);
+    return decodeURIComponent(new URL(raw).searchParams.get('url') || '');
+  };
+  await withStandaloneEnv(async (input) => {
+    const target = proxiedTarget(input);
+    assert.equal(target.includes('EasyPlay-Tizen'), false, 'Non-BYO standalone check must not hit EasyPlay-Tizen');
+    if (target.includes('api.github.com')) {
+      return new Response('rate limited', { status: 403 });
+    }
+    return new Response('<link rel="canonical" href="https://github.com/mjyoke1111/EasyPlay/releases/tag/v9.9.9">', {
+      status: 200
+    });
+  }, async ({ store }) => {
+    const res = await checkStandaloneUpdate(false, null);
+    assert.equal(proxiedUrls.length, 2);
+    assert.match(proxiedUrls[0], /^http:\/\/proxy\.local\/api\/fetch\?url=/);
+    assert.match(decodeURIComponent(new URL(proxiedUrls[0]).searchParams.get('url') || ''), /api\.github\.com\/repos\/mjyoke1111\/EasyPlay\/releases\/latest$/);
+    assert.match(decodeURIComponent(new URL(proxiedUrls[1]).searchParams.get('url') || ''), /github\.com\/mjyoke1111\/EasyPlay\/releases\/latest$/);
     assert.equal(res.available, true);
     assert.equal(res.current, APP_VERSION);
     assert.equal(res.latest, '9.9.9');
     assert.match(res.url ?? '', /github\.com\/mjyoke1111\/EasyPlay\/releases\/tag\/v9\.9\.9$/);
     assert.ok(store.has(K.updateCache), 'Expected successful HTML fallback update check to be cached');
-  });
+  }, { proxyBase: 'http://proxy.local' });
 
   // 3. Failed responses are not cached in localStorage and enforce 60s backoff
   const realNow = Date.now;
@@ -540,7 +570,7 @@ test('checkStandaloneUpdate falls back to HTML page on 403 rate limit, avoids ca
       return new Response('unavailable', { status: 503 });
     }, async ({ store }) => {
       const firstFail = await checkStandaloneUpdate(false, null);
-      assert.equal(fetchCalls, 2);
+      assert.equal(fetchCalls, 1, 'Only the API is attempted in a browser');
       assert.equal(firstFail.available, false);
       assert.equal(firstFail.error, undefined);
       assert.equal(store.has(K.updateCache), false, 'Failed update checks must not write K.updateCache');
@@ -548,13 +578,13 @@ test('checkStandaloneUpdate falls back to HTML page on 403 rate limit, avoids ca
       // Within 60s backoff: non-forced call skips network without writing cache
       fakeNow += 30_000;
       const backedOff = await checkStandaloneUpdate(false, null);
-      assert.equal(fetchCalls, 2);
+      assert.equal(fetchCalls, 1);
       assert.equal(backedOff.available, false);
       assert.equal(store.has(K.updateCache), false);
 
       // Forced call bypasses backoff and still refuses to write cache on failure
       const forcedFail = await checkStandaloneUpdate(true, null);
-      assert.equal(fetchCalls, 4);
+      assert.equal(fetchCalls, 2);
       assert.equal(forcedFail.available, false);
       assert.match(forcedFail.error ?? '', /GitHub/i);
       assert.equal(store.has(K.updateCache), false);
@@ -563,7 +593,7 @@ test('checkStandaloneUpdate falls back to HTML page on 403 rate limit, avoids ca
       fakeNow += 61_000;
       apiShouldSucceed = true;
       const recovered = await checkStandaloneUpdate(false, null);
-      assert.equal(fetchCalls, 5);
+      assert.equal(fetchCalls, 3);
       assert.equal(recovered.available, true);
       assert.equal(recovered.latest, '9.9.9');
       assert.equal(store.has(K.updateCache), true);

@@ -422,11 +422,20 @@ export const PlayerControls = memo(function PlayerControls(p: PlayerControlsProp
       {p.hasNextBtn && <button className="p-next" data-nav onClick={p.triggerNextAction}>{p.nextBtnLabel}</button>}
       {p.upNextSec !== null && p.nextEp && (
         <div className="p-upnext" role="dialog" aria-label="Up next">
-          <div className="p-upnext-kicker">Up next in {p.upNextSec}s</div>
-          <div className="p-upnext-title">S{p.nextEp.season}:E{p.nextEp.number} · {p.nextEp.title}</div>
+          <div className="p-upnext-card">
+            {p.nextEp.thumb && <img className="p-upnext-thumb" src={p.nextEp.thumb} alt="" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.display = 'none'; }} />}
+            <div className="p-upnext-meta">
+              <div className="p-upnext-kicker">{p.upNextSec > 0 ? `Up next in ${p.upNextSec}s` : 'Up next'}</div>
+              <div className="p-upnext-series">{p.req.name || p.req.title}</div>
+              <div className="p-upnext-title">S{p.nextEp.season}:E{p.nextEp.number} · {p.nextEp.title}</div>
+              {p.nextEp.overview && <div className="p-upnext-desc">{p.nextEp.overview}</div>}
+            </div>
+          </div>
           <div className="p-upnext-actions">
-            <button className="primary" data-nav disabled={p.switchingEp} onClick={() => { p.setUpNextSec(null); void p.playSeriesEpisode(p.nextEp!.season, p.nextEp!.number); }}>▶ Play now</button>
-            <button data-nav onClick={() => p.setUpNextSec(null)}>Cancel</button>
+            <button className="primary" data-nav disabled={p.switchingEp} onClick={() => { p.setUpNextSec(null); void p.playSeriesEpisode(p.nextEp!.season, p.nextEp!.number); }}>
+              {p.upNextSec > 0 ? '▶ Play now' : '▶ Play next episode'}
+            </button>
+            <button data-nav onClick={() => p.setUpNextSec(null)}>Not now</button>
           </div>
         </div>
       )}

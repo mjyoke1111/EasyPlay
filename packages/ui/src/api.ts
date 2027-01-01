@@ -689,7 +689,9 @@ export const api = {
       cachedReq<Array<{ key: string; title: string; subtitle: string; extra?: string; items: CatalogTitle[] }>>(`/api/catalog/${type}/recs/${id}${countryQuery()}`, 600_000, { persist: true }),
     aioRows: () => cachedReq<Array<{ type: string; id: string; name: string; extra: string }>>('/api/catalog/aio/rows', 300_000, { persist: true }),
     aioValidate: (url: string) => post<{ ok: boolean; cleanUrl: string; host: string; homeCount: number; error?: string }>('/api/catalog/aio/validate', { url }),
-    search: (q: string) => cachedReq<CatalogTitle[]>(`/api/catalog/search?q=${enc(q)}${countryQuery(countryCode(), '&')}`, 60_000),
+    search: (q: string, skip?: number) => skip && skip > 0
+      ? cachedReq<CatalogTitle[]>(`/api/catalog/search?q=${enc(q)}&skip=${skip}${countryQuery(countryCode(), '&')}`, 60_000)
+      : cachedReq<CatalogTitle[]>(`/api/catalog/search?q=${enc(q)}${countryQuery(countryCode(), '&')}`, 60_000),
     skipTimes: (o: { tmdb?: string; imdb?: string; season?: number; episode?: number; anime?: boolean }) =>
       cachedReq<SkipPart[]>(`/api/skip-times?${qs(o)}`, 3_600_000, { persist: true }),
     deeplinks: (tmdb: string, type: string, season = 1, episode = 1, anime = false, imdb?: string) =>
@@ -885,13 +887,14 @@ export const api = {
     refresh: (id: string) => post<{ channelCount: number }>(`/api/iptv/playlists/${id}/refresh`),
     refreshAll: () => post<{ refreshed: number; channels: number; playlists: IptvPlaylist[] }>('/api/iptv/refresh-all', {}),
     remove: (id: string) => del(`/api/iptv/playlists/${id}`),
-    channels: (playlistId: string, opts?: { q?: string; group?: string; language?: string; country?: string; show?: string; limit?: number }) => {
+    channels: (playlistId: string, opts?: { q?: string; group?: string; language?: string; country?: string; show?: string; limit?: number; offset?: number }) => {
       const p = buildQuery({ playlistId });
       if (opts?.q) p.set('q', opts.q);
       if (opts?.group) p.set('group', opts.group);
       if (opts?.language) p.set('language', opts.language);
       if (opts?.country) p.set('country', opts.country);
       if (opts?.show) p.set('show', opts.show);
+      if (opts?.offset && opts.offset > 0) p.set('offset', String(opts.offset));
       p.set('limit', String(opts?.limit ?? 20000));
       return get<{ groups: string[]; languages: string[]; countries?: string[]; countryCounts?: Record<string, number>; channels: IptvChannel[]; total: number; hidden: number; workingCount?: number; check: { running: boolean; tested: number; total: number; offline: number } }>(`/api/iptv/channels?${p}`);
     },

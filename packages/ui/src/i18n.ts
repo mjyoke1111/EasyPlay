@@ -98,6 +98,7 @@ const EN_KEY_ROWS: Array<[string, string]> = [
   ["nav.sports", "Sports"],
   ["nav.anime", "Anime"],
   ["nav.iptv", "IPTV"],
+  ["nav.kids", "Kids"],
   ["nav.downloads", "Downloads"],
   ["nav.settings", "Settings"],
   ["nav.search", "Search"],

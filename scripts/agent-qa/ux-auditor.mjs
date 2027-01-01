@@ -76,6 +76,10 @@ export function attachErrorWatchers(page, { ownOriginPrefix = '' } = {}) {
   const pageErrors = [];
   const consoleErrors = [];
   const http5xx = [];
+  // Hosts the harness itself refused to serve (see the fixture pin in journeys-runner). A request we aborted is not a
+  // product defect, but Electron reports our abort as net::ERR_FAILED rather than net::ERR_ABORTED, so the text filter
+  // below cannot catch it on its own. Callers add hosts here as they block them.
+  const harnessBlockedHosts = new Set();
 
   page.on('pageerror', (err) => {
     if (expectErrors) return;
@@ -89,7 +93,13 @@ export function attachErrorWatchers(page, { ownOriginPrefix = '' } = {}) {
     // Filter expected browser noise when probing intentionally offline external endpoints
     if (/Failed to load resource: the server responded with a status of (404|403)/i.test(text)) return;
     if (/net::ERR_ABORTED|net::ERR_BLOCKED_BY_CLIENT/i.test(text)) return;
-    consoleErrors.push(text.slice(0, 400));
+    // A resource-load failure only says net::ERR_FAILED; name the resource so a finding is actionable.
+    let source = '';
+    try { source = msg.location?.()?.url || ''; } catch { /* no location */ }
+    if (harnessBlockedHosts.size && /net::ERR_FAILED/i.test(text) && source) {
+      try { if (harnessBlockedHosts.has(new URL(source).host)) return; } catch { /* keep it */ }
+    }
+    consoleErrors.push((source ? `${text} <- ${source}` : text).slice(0, 400));
   });
 
   page.on('response', (res) => {
@@ -102,6 +112,7 @@ export function attachErrorWatchers(page, { ownOriginPrefix = '' } = {}) {
   });
 
   return {
+    harnessBlockedHosts,
     setExpectErrors(v) {
       expectErrors = Boolean(v);
     },
@@ -154,6 +165,16 @@ export async function findByHumanSignals(page, {
     try {
       const loc = page.getByText(txt).first();
       await loc.waitFor({ state: 'visible', timeout: perProbe });
+      // Hand back the nearest clickable ancestor when there is one. A bare text node is never actionable, and in a
+      // single-page app the same words can also appear as static copy somewhere else on the screen (a marketing tile
+      // on Home, for instance) - clicking that hangs until Playwright's actionability timeout instead of failing fast.
+      const clickable = loc.locator('xpath=ancestor-or-self::*[self::button or self::a or @role="button" or @role="menuitem" or @role="option" or @role="tab"][1]');
+      if (await clickable.count().catch(() => 0)) {
+        const target = clickable.first();
+        if (await target.waitFor({ state: 'visible', timeout: perProbe }).then(() => true).catch(() => false)) {
+          return { ok: true, locator: target, matchedBy: `text:${String(txt)}` };
+        }
+      }
       return { ok: true, locator: loc, matchedBy: `text:${String(txt)}` };
     } catch { /* try next */ }
   }

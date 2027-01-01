@@ -67,6 +67,8 @@ export function Browse(): JSX.Element {
   const [stepsHidden, setStepsHidden] = useState(false);
   const [adblockOff, setAdblockOff] = useState(false);
   const [playerOff, setPlayerOff] = useState(false);
+  const [playerMode, setPlayerMode] = useState<'auto' | 'manual' | 'off'>('auto');
+  const playerModeRef = useRef<'auto' | 'manual' | 'off'>('auto');
   const [warpOffSite, setWarpOffSite] = useState(false);
   const [loadingStyle, setLoadingStyle] = useState<'spinner' | 'cats'>('spinner');
   const [catGifFailed, setCatGifFailed] = useState(false);
@@ -124,6 +126,8 @@ export function Browse(): JSX.Element {
   useEffect(() => {
     void import('../player');
     void api.settings.get().then((s) => {
+      const pm = s.sitePlayerMode === 'manual' || s.sitePlayerMode === 'off' ? s.sitePlayerMode : 'auto';
+      playerModeRef.current = pm; setPlayerMode(pm); if (pm !== 'auto') setPlayerOff(true);
       setLoadingStyle(s.loadingStyle === 'cats' ? 'cats' : 'spinner');
       setShowAddressBar(s.showAddressBar !== false);
       if (!lsGet('easyplay.cursor') && s.cursorMode != null) {
@@ -140,7 +144,7 @@ export function Browse(): JSX.Element {
     if (h) {
       void api.siteRules.list().then((rules) => {
         setAdblockOff(rules[h]?.adblock === false);
-        setPlayerOff(rules[h]?.nativePlayer === false);
+        setPlayerOff(playerModeRef.current !== 'auto' || rules[h]?.nativePlayer === false);
         setWarpOffSite(rules[h]?.warp === false);
       }).catch(() => undefined);
     }
@@ -653,7 +657,7 @@ export function Browse(): JSX.Element {
               <span>{opening ? 'Opening the site…' : 'Waiting for the picture…'}</span>
             </div>
           )}
-          {cursorMode && (
+          {cursorMode && !/(^|\.)(x|twitter)\.com$/.test(host) && (
             <span
               className={`browse-cursor ${look.glyph ? 'emoji' : look.className ?? ''}`}
               style={{
@@ -670,7 +674,7 @@ export function Browse(): JSX.Element {
             </span>
           )}
         </div>
-        {stream && (
+        {stream && playerMode !== 'off' && (
           <button type="button" className="browse-live primary" data-nav onClick={() => { setPlayerOff(false); playStream(stream); }}>
             ▶ {host} · Open in easyPLAY
           </button>
@@ -727,10 +731,10 @@ export function Browse(): JSX.Element {
         </div>
       )}
 
-      {(site?.servers.length ?? 0) > 0 && (
+      {(site?.servers?.length ?? 0) > 0 && (
         <div className="browse-chips">
           <span className="muted small">On the page:</span>
-          {site!.servers.map((s) => (
+          {(site!.servers ?? []).map((s) => (
             <button
               key={s.k + s.label}
               data-nav

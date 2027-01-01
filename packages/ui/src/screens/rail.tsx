@@ -1,21 +1,24 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { api, peekCache } from '../api';
 import { navigate } from '../store';
 import { PosterCard } from './catalog-cards';
 import { ScrollRow } from '../components/ScrollRow';
 import { lsGet, useInfiniteSentinel } from './shared';
+import { useCatalogFeed } from './catalog-feed';
 import type { CatalogTitle } from '@easyplay/core';
 
-function initialRailItems(type: string, extra: string): CatalogTitle[] {
+const RAIL_PAGE_SIZE = 20;
+
+function cachedRailSeed(type: string, extra: string): CatalogTitle[] {
   const cc = lsGet('easyplay.country');
   const cSuf = cc ? `&country=${encodeURIComponent(cc)}` : '';
   const compactKey = `/api/catalog/${type}/list?extra=${encodeURIComponent(extra)}&compact=1${cSuf}`;
   const fullKey = `/api/catalog/${type}/list?extra=${encodeURIComponent(extra)}${cSuf}`;
   const hit = peekCache<CatalogTitle[]>(compactKey, true) ?? peekCache<CatalogTitle[]>(fullKey, true);
-  return Array.isArray(hit) ? hit : [];
+  return Array.isArray(hit) ? hit.slice(0, 24) : [];
 }
 
-const RAIL_PAGE_SIZE = 20;
+const keyOf = (x: CatalogTitle): string => `${x.type}:${x.id}`;
 
 export const Rail = memo(function Rail({
   title,
@@ -34,89 +37,52 @@ export const Rail = memo(function Rail({
   deferLoad?: boolean;
   eagerFirst?: boolean;
 }): JSX.Element {
-  const seedRef = useRef<CatalogTitle[] | null>(null);
-  if (seedRef.current === null) {
-    seedRef.current = initialItems?.length ? initialItems : initialRailItems(type, extra);
-  }
-  const [items, setItems] = useState<CatalogTitle[]>(() => seedRef.current ?? []);
+  // Seed from the bootstrap list or the cached page 0 of this exact query.
+  // The feed's raw cursor equals the number of rows already held, so a 24-row
+  // Home seed continues at 24 instead of skipping to 50.
+  const seed = initialItems?.length ? initialItems : cachedRailSeed(type, extra);
+  const feed = useCatalogFeed<CatalogTitle>({
+    // Scope is the query identity only: a changing cache/seed must not reset
+    // the feed after the user has already paged it.
+    scope: `${type}|${extra}`,
+    initialItems: seed,
+    autoStart: !deferLoad,
+    want: RAIL_PAGE_SIZE,
+    keyOf,
+    fetchPage: (from) => api.catalog.list(type, extra, from, { compact: true })
+  });
+  const { items, loading, done, stalled, loadMore, retry } = feed;
+
+  // Reveal already-loaded rows locally before fetching another page.
   const [visibleCount, setVisibleCount] = useState(RAIL_PAGE_SIZE);
-  const [skip, setSkip] = useState(() => ((seedRef.current?.length ?? 0) ? 50 : 0));
-  const [loading, setLoading] = useState(false);
-  const [done, setDone] = useState(false);
-  const [near, setNear] = useState(() => (seedRef.current?.length ?? 0) > 0);
-  const endRef = useRef<HTMLDivElement | null>(null);
-  const railRef = useRef<HTMLDivElement | null>(null);
-  const genRef = useRef(0);
-  const prevKeyRef = useRef(`${type}|${extra}`);
-
-  // Hydrate immediately when /api/home bootstrap delivers items for this rail.
-  useEffect(() => {
-    if (initialItems && initialItems.length > 0 && items.length === 0) {
-      setItems(initialItems);
-      setSkip(50);
-      setNear(true);
-    }
-  }, [initialItems, items.length]);
-
-  const loadMore = useCallback(() => {
+  const revealAllRef = useRef(false);
+  useEffect(() => { setVisibleCount(RAIL_PAGE_SIZE); revealAllRef.current = false; }, [type, extra]);
+  const revealMore = (): void => {
     if (visibleCount < items.length) {
       setVisibleCount((n) => Math.min(items.length, n + RAIL_PAGE_SIZE));
-      return;
+    } else {
+      loadMore();
     }
-    if (loading || done) return;
-    const gen = genRef.current;
-    setLoading(true);
-    void api.catalog.list(type, extra, skip, { compact: true })
-      .then((more) => {
-        if (gen !== genRef.current) return;
-        const seen = new Set(items.map((x) => x.id));
-        const fresh = more.filter((m) => !seen.has(m.id));
-        if (!more.length || !fresh.length) {
-          setDone(true);
-        } else {
-          setItems((prev) => {
-            const pSeen = new Set(prev.map((x) => x.id));
-            return [...prev, ...fresh.filter((m) => !pSeen.has(m.id))];
-          });
-          setVisibleCount((n) => n + RAIL_PAGE_SIZE);
-          setSkip(skip + 50);
-        }
-      })
-      .catch(() => { if (gen === genRef.current) setDone(true); })
-      .finally(() => { if (gen === genRef.current) setLoading(false); });
-  }, [type, extra, skip, loading, done, items, visibleCount]);
+  };
 
-  useEffect(() => {
-    const key = `${type}|${extra}`;
-    if (prevKeyRef.current === key) return;
-    prevKeyRef.current = key;
-    genRef.current += 1;
-    const cached = initialItems?.length ? initialItems : initialRailItems(type, extra);
-    setItems(cached);
-    setVisibleCount(RAIL_PAGE_SIZE);
-    setSkip(cached.length ? 50 : 0);
-    setDone(false);
-    setLoading(false);
-    setNear(cached.length > 0);
-  }, [type, extra, initialItems]);
-
+  const railRef = useRef<HTMLDivElement | null>(null);
+  const endRef = useRef<HTMLDivElement | null>(null);
+  const [near, setNear] = useState(items.length > 0 || !deferLoad);
+  useEffect(() => { setNear(items.length > 0 || !deferLoad); }, [items.length, deferLoad]);
   useEffect(() => {
     const el = railRef.current;
     if (!el || near) return;
-    if (typeof IntersectionObserver === 'undefined') {
-      setNear(true);
-      return;
-    }
+    if (typeof IntersectionObserver === 'undefined') { setNear(true); return; }
     const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) setNear(true); }, { rootMargin: '220px' });
     io.observe(el);
     return () => io.disconnect();
   }, [near, type, extra]);
 
-  useEffect(() => {
-    if (near && !deferLoad && !items.length && !(initialItems && initialItems.length) && !loading && !done) loadMore();
-  }, [near, deferLoad, items.length, initialItems, loading, done, loadMore]);
-
-  useInfiniteSentinel(endRef, near && !done, loadMore);
+  // Auto-paging only while near and healthy. Once the network ends or stalls,
+  // the already-loaded local tail still reveals through the Show more button.
+  const hasHiddenLocal = visibleCount < items.length;
+  const canFetch = near && !done && !stalled && !loading;
+  useInfiniteSentinel(endRef, (canFetch || (hasHiddenLocal && !stalled)) && near, revealMore, '600px', `${visibleCount}:${items.length}:${done}:${stalled}`);
 
   return (
     <section ref={railRef} className="rail-section">
@@ -135,8 +101,23 @@ export const Rail = memo(function Rail({
       <ScrollRow className="poster-rail">
         {near && loading && !items.length &&
           Array.from({ length: 6 }, (_, i) => <div key={i} className="skel skel-poster" />)}
-        {items.slice(0, visibleCount).map((item, idx) => <PosterCard key={item.id} t={item} rail eager={eagerFirst && idx < 6} />)}
-        {near && (!done || visibleCount < items.length) && <div ref={endRef} style={{ minWidth: 8 }} />}
+        {items.slice(0, visibleCount).map((item, idx) => (
+          <PosterCard key={`${item.type}:${item.id}`} t={item} rail eager={eagerFirst && idx < 6} />
+        ))}
+        {stalled && (
+          <div ref={endRef}>
+            <button type="button" data-nav className="chipbtn rail-retry" onClick={retry}>
+              Could not load more — retry
+            </button>
+          </div>
+        )}
+        {near && !stalled && (hasHiddenLocal ? (
+          <div ref={endRef}>
+            <button type="button" data-nav className="chipbtn rail-reveal" onClick={revealMore}>Show more</button>
+          </div>
+        ) : !done && !loading ? (
+          <div ref={endRef} style={{ minWidth: 8 }} />
+        ) : null)}
       </ScrollRow>
     </section>
   );

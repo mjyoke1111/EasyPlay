@@ -3,6 +3,20 @@ name: Android Phone End-User Journey
 ---
 - launchApp:
     clearState: false
+# The emulator occasionally raises a system ANR dialog ("Pixel Launcher isn't responding") over the app, which blocks
+# every text assertion while the app itself is perfectly fine. It can appear at any point during startup.
+#
+# Tap the dialog's "Wait" button directly and optionally, rather than gating on the dialog's text first: the guard
+# never matched reliably (the system string uses a typographic apostrophe, and the dialog can appear between checks),
+# while an optional tap is a no-op when there is nothing to dismiss.
+- repeat:
+    times: 14
+    commands:
+      - tapOn:
+          text: "Wait"
+          optional: true
+      - waitForAnimationToEnd:
+          timeout: 2000
 - extendedWaitUntil:
     visible: "Settings|Movies|Home"
     timeout: 45000

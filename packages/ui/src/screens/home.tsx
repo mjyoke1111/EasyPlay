@@ -17,7 +17,7 @@ import {
   dismissUpdateVersion, readDismissedUpdateVersion, shouldShowHomeUpdateBanner, subscribeDismissedUpdate
 } from '../update-notice';
 import {
-  IconFolder, IconIptv, IconServers, IconSparkles, IconTV, IconWatchParty
+  IconFolder, IconIptv, IconKids, IconServers, IconSparkles, IconTV, IconWatchParty
 } from '../icons';
 import {
   DEBRID_PROVIDERS, defaultHomeRows, detectStreamType, localMediaStreamType,
@@ -466,6 +466,9 @@ export function Home(): JSX.Element {
       <HeroCarousel hero={hero} myListIds={myListIds} onToggleList={toggleHeroList} />
 
       <div className="home-shortcuts">
+        <button type="button" className="shortcut-pill" data-nav onClick={() => navigate('/kids')}>
+          <IconKids /><span>{t('nav.kids')}</span>
+        </button>
         {SHORTCUTS.map((s) => (
           <button key={s.to} type="button" className="shortcut-pill" data-nav onClick={() => navigate(s.to)}>
             <s.icon /><span>{'key' in s ? t(s.key) : s.label}</span>

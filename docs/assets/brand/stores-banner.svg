@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="easyPLAY release automation: every tag push auto-publishes to Obtainium, Komi Store, WinGet, Homebrew, Scoop, AppImageHub, AUR, Chocolatey, Docker Hub and Google Play">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-label="easyPLAY release automation and multi-store availability status">
   <defs>
     <pattern id="sb-grid" width="32" height="32" patternUnits="userSpaceOnUse">
-      <path d="M32 0H0V32" fill="none" stroke="#FFFFFF" stroke-opacity="0.035" stroke-width="1"/>
+      <path d="M32 0H0V32" fill="none" stroke="#FFFFFF" stroke-opacity="0.032" stroke-width="1"/>
     </pattern>
     <linearGradient id="sb-prism" x1="0" y1="0" x2="1200" y2="0" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#FF2E5B"/>
@@ -9,77 +9,82 @@
       <stop offset="1" stop-color="#38BDF8"/>
     </linearGradient>
   </defs>
-  <rect x="0" y="0" width="1200" height="300" rx="22" fill="#0E0C13"/>
-  <rect x="0" y="0" width="1200" height="300" rx="22" fill="url(#sb-grid)"/>
-  <path d="M22 3H1178" stroke="url(#sb-prism)" stroke-width="3" stroke-linecap="round"/>
-  <rect x="0.75" y="0.75" width="1198.5" height="298.5" rx="21.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1.5"/>
+  <rect width="1200" height="320" rx="20" fill="#09090D"/>
+  <rect width="1200" height="320" rx="20" fill="url(#sb-grid)"/>
+  <path d="M20 2H1180" stroke="url(#sb-prism)" stroke-width="3" stroke-linecap="round"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="318.5" rx="19.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1.5"/>
 
-  <text x="44" y="50" fill="#38BDF8" font-family="'DejaVu Sans Mono','SFMono-Regular',Menlo,Consolas,monospace" font-size="12.5" font-weight="700" letter-spacing="1.8">RELEASE AUTOMATION · AUTO-PUBLISHED ON EVERY TAG PUSH</text>
-  <text x="44" y="100" fill="#F8FAFC" font-family="'Inter','DejaVu Sans',Arial,sans-serif" font-size="38" font-weight="800" letter-spacing="-0.6">One release. <tspan fill="#FF2E5B">Every store.</tspan></text>
-  <text x="44" y="132" fill="#BCB8CC" font-family="'Inter','DejaVu Sans',Arial,sans-serif" font-size="15" font-weight="500">Build once on GitHub Actions. Verified, checksummed, and distributed everywhere in the same push.</text>
+  <text x="44" y="44" fill="#8A92A6" font-family="'DejaVu Sans Mono', 'Liberation Mono', Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="1.5">RELEASE AUTOMATION · AUTO-PUBLISHED ON EVERY TAG PUSH</text>
+  <text x="44" y="88" fill="#F8FAFC" font-family="'DejaVu Sans', 'Noto Sans', Arial, sans-serif" font-size="38" font-weight="700" letter-spacing="-0.8">One release. <tspan fill="#FF2E5B">Every store.</tspan></text>
+  <text x="44" y="118" fill="#94A3B8" font-family="'DejaVu Sans', 'Noto Sans', Arial, sans-serif" font-size="14" font-weight="400">Built once on native GitHub Actions runners. Checksummed and synced across stores and package managers.</text>
 
-  <g font-family="'Inter','DejaVu Sans',Arial,sans-serif">
-    <g transform="translate(44,158)">
-      <rect width="212" height="44" rx="11" fill="#15121F" stroke="#FFFFFF" stroke-opacity="0.14"/>
-      <circle cx="18" cy="22" r="4" fill="#34D399"/>
-      <text x="34" y="19" fill="#F8FAFC" font-size="13.5" font-weight="700">Obtainium</text>
-      <text x="34" y="33" fill="#938EA6" font-size="10.5">Android auto-update</text>
-    </g>
-    <g transform="translate(268,158)">
-      <rect width="212" height="44" rx="11" fill="#15121F" stroke="#FFFFFF" stroke-opacity="0.14"/>
-      <circle cx="18" cy="22" r="4" fill="#38BDF8"/>
-      <text x="34" y="19" fill="#F8FAFC" font-size="13.5" font-weight="700">Komi Store</text>
-      <text x="34" y="33" fill="#938EA6" font-size="10.5">Android · Win · macOS · Linux</text>
-    </g>
-    <g transform="translate(492,158)">
-      <rect width="212" height="44" rx="11" fill="#15121F" stroke="#FFFFFF" stroke-opacity="0.14"/>
-      <circle cx="18" cy="22" r="4" fill="#8B5CF6"/>
-      <text x="34" y="19" fill="#F8FAFC" font-size="13.5" font-weight="700">WinGet</text>
-      <text x="34" y="33" fill="#938EA6" font-size="10.5">Windows Package Manager</text>
-    </g>
-    <g transform="translate(716,158)">
-      <rect width="212" height="44" rx="11" fill="#15121F" stroke="#FFFFFF" stroke-opacity="0.14"/>
-      <circle cx="18" cy="22" r="4" fill="#FBBF24"/>
-      <text x="34" y="19" fill="#F8FAFC" font-size="13.5" font-weight="700">Homebrew</text>
-      <text x="34" y="33" fill="#938EA6" font-size="10.5">macOS cask tap</text>
-    </g>
-    <g transform="translate(940,158)">
-      <rect width="212" height="44" rx="11" fill="#15121F" stroke="#FFFFFF" stroke-opacity="0.14"/>
-      <circle cx="18" cy="22" r="4" fill="#38BDF8"/>
-      <text x="34" y="19" fill="#F8FAFC" font-size="13.5" font-weight="700">Scoop</text>
-      <text x="34" y="33" fill="#938EA6" font-size="10.5">Windows bucket</text>
-    </g>
+  <g transform="translate(866, 32)" font-family="'DejaVu Sans Mono', 'Liberation Mono', Menlo, monospace" font-size="10.5" fill="#CBD5E1">
+    <circle cx="8" cy="8" r="4" fill="#22C55E"/><text x="18" y="11.5">LIVE</text>
+    <circle cx="80" cy="8" r="4" fill="#FBBF24"/><text x="90" y="11.5">REVIEW</text>
+    <circle cx="168" cy="8" r="4" fill="#38BDF8"/><text x="178" y="11.5">CI-WIRED</text>
+  </g>
 
-    <g transform="translate(44,214)">
-      <rect width="212" height="44" rx="11" fill="#15121F" stroke="#FFFFFF" stroke-opacity="0.14"/>
-      <circle cx="18" cy="22" r="4" fill="#34D399"/>
-      <text x="34" y="19" fill="#F8FAFC" font-size="13.5" font-weight="700">AppImageHub</text>
-      <text x="34" y="33" fill="#938EA6" font-size="10.5">Linux catalog PR</text>
+  <g font-family="'DejaVu Sans', 'Noto Sans', Arial, sans-serif">
+    <g transform="translate(44,148)">
+      <rect width="212" height="46" rx="10" fill="#111118" stroke="#FFFFFF" stroke-opacity="0.12"/>
+      <circle cx="17" cy="23" r="4" fill="#22C55E"/>
+      <text x="31" y="20" fill="#F8FAFC" font-size="12.5" font-weight="700">Obtainium</text>
+      <text x="31" y="35" fill="#8A92A6" font-size="9.8" font-family="'DejaVu Sans Mono', 'Liberation Mono', Menlo, monospace">Live · Android updates</text>
     </g>
-    <g transform="translate(268,214)">
-      <rect width="212" height="44" rx="11" fill="#15121F" stroke="#FFFFFF" stroke-opacity="0.14"/>
-      <circle cx="18" cy="22" r="4" fill="#38BDF8"/>
-      <text x="34" y="19" fill="#F8FAFC" font-size="13.5" font-weight="700">AUR</text>
-      <text x="34" y="33" fill="#938EA6" font-size="10.5">Arch Linux · easyplay-bin</text>
+    <g transform="translate(268,148)">
+      <rect width="212" height="46" rx="10" fill="#111118" stroke="#FFFFFF" stroke-opacity="0.12"/>
+      <circle cx="17" cy="23" r="4" fill="#22C55E"/>
+      <text x="31" y="20" fill="#F8FAFC" font-size="12.5" font-weight="700">Komi Store</text>
+      <text x="31" y="35" fill="#8A92A6" font-size="9.8" font-family="'DejaVu Sans Mono', 'Liberation Mono', Menlo, monospace">Android &amp; TV builds</text>
     </g>
-    <g transform="translate(492,214)">
-      <rect width="212" height="44" rx="11" fill="#15121F" stroke="#FFFFFF" stroke-opacity="0.14"/>
-      <circle cx="18" cy="22" r="4" fill="#FBBF24"/>
-      <text x="34" y="19" fill="#F8FAFC" font-size="13.5" font-weight="700">Chocolatey</text>
-      <text x="34" y="33" fill="#938EA6" font-size="10.5">Windows packages</text>
+    <g transform="translate(492,148)">
+      <rect width="212" height="46" rx="10" fill="#111118" stroke="#FFFFFF" stroke-opacity="0.12"/>
+      <circle cx="17" cy="23" r="4" fill="#22C55E"/>
+      <text x="31" y="20" fill="#F8FAFC" font-size="12.5" font-weight="700">AppImageHub</text>
+      <text x="31" y="35" fill="#8A92A6" font-size="9.8" font-family="'DejaVu Sans Mono', 'Liberation Mono', Menlo, monospace">Live · Linux catalog</text>
     </g>
-    <g transform="translate(716,214)">
-      <rect width="212" height="44" rx="11" fill="#15121F" stroke="#FFFFFF" stroke-opacity="0.14"/>
-      <circle cx="18" cy="22" r="4" fill="#FF2E5B"/>
-      <text x="34" y="19" fill="#F8FAFC" font-size="13.5" font-weight="700">Docker Hub</text>
-      <text x="34" y="33" fill="#938EA6" font-size="10.5">GHCR multi-arch mirror</text>
+    <g transform="translate(716,148)">
+      <rect width="212" height="46" rx="10" fill="#111118" stroke="#FFFFFF" stroke-opacity="0.12"/>
+      <circle cx="17" cy="23" r="4" fill="#22C55E"/>
+      <text x="31" y="20" fill="#F8FAFC" font-size="12.5" font-weight="700">Homebrew</text>
+      <text x="31" y="35" fill="#8A92A6" font-size="9.8" font-family="'DejaVu Sans Mono', 'Liberation Mono', Menlo, monospace">Live · macOS tap + zap</text>
     </g>
-    <g transform="translate(940,214)">
-      <rect width="212" height="44" rx="11" fill="#15121F" stroke="#FFFFFF" stroke-opacity="0.14"/>
-      <circle cx="18" cy="22" r="4" fill="#34D399"/>
-      <text x="34" y="19" fill="#F8FAFC" font-size="13.5" font-weight="700">Google Play</text>
-      <text x="34" y="33" fill="#938EA6" font-size="10.5">Android production</text>
+    <g transform="translate(940,148)">
+      <rect width="212" height="46" rx="10" fill="#111118" stroke="#FFFFFF" stroke-opacity="0.12"/>
+      <circle cx="17" cy="23" r="4" fill="#22C55E"/>
+      <text x="31" y="20" fill="#F8FAFC" font-size="12.5" font-weight="700">Scoop</text>
+      <text x="31" y="35" fill="#8A92A6" font-size="9.8" font-family="'DejaVu Sans Mono', 'Liberation Mono', Menlo, monospace">Live · Windows bucket</text>
+    </g>
+    <g transform="translate(44,206)">
+      <rect width="212" height="46" rx="10" fill="#111118" stroke="#FFFFFF" stroke-opacity="0.12"/>
+      <circle cx="17" cy="23" r="4" fill="#22C55E"/>
+      <text x="31" y="20" fill="#F8FAFC" font-size="12.5" font-weight="700">Apps2Samsung</text>
+      <text x="31" y="35" fill="#8A92A6" font-size="9.8" font-family="'DejaVu Sans Mono', 'Liberation Mono', Menlo, monospace">Live · Tizen BYO .wgt</text>
+    </g>
+    <g transform="translate(268,206)">
+      <rect width="212" height="46" rx="10" fill="#111118" stroke="#FFFFFF" stroke-opacity="0.12"/>
+      <circle cx="17" cy="23" r="4" fill="#22C55E"/>
+      <text x="31" y="20" fill="#F8FAFC" font-size="12.5" font-weight="700">GHCR Docker</text>
+      <text x="31" y="35" fill="#8A92A6" font-size="9.8" font-family="'DejaVu Sans Mono', 'Liberation Mono', Menlo, monospace">Live · amd64 + arm64</text>
+    </g>
+    <g transform="translate(492,206)">
+      <rect width="212" height="46" rx="10" fill="#111118" stroke="#FFFFFF" stroke-opacity="0.12"/>
+      <circle cx="17" cy="23" r="4" fill="#FBBF24"/>
+      <text x="31" y="20" fill="#F8FAFC" font-size="12.5" font-weight="700">WinGet</text>
+      <text x="31" y="35" fill="#8A92A6" font-size="9.8" font-family="'DejaVu Sans Mono', 'Liberation Mono', Menlo, monospace">PR #523513 · Open</text>
+    </g>
+    <g transform="translate(716,206)">
+      <rect width="212" height="46" rx="10" fill="#111118" stroke="#FFFFFF" stroke-opacity="0.12"/>
+      <circle cx="17" cy="23" r="4" fill="#FBBF24"/>
+      <text x="31" y="20" fill="#F8FAFC" font-size="12.5" font-weight="700">AM / AppMan</text>
+      <text x="31" y="35" fill="#8A92A6" font-size="9.8" font-family="'DejaVu Sans Mono', 'Liberation Mono', Menlo, monospace">PR #3263 · x64 + arm64</text>
+    </g>
+    <g transform="translate(940,206)">
+      <rect width="212" height="46" rx="10" fill="#111118" stroke="#FFFFFF" stroke-opacity="0.12"/>
+      <circle cx="17" cy="23" r="4" fill="#38BDF8"/>
+      <text x="31" y="20" fill="#F8FAFC" font-size="12.5" font-weight="700">AUR · Choco · Play</text>
+      <text x="31" y="35" fill="#8A92A6" font-size="9.8" font-family="'DejaVu Sans Mono', 'Liberation Mono', Menlo, monospace">Secret-gated CI jobs</text>
     </g>
   </g>
-  <text x="44" y="286" fill="#938EA6" font-family="'DejaVu Sans Mono','SFMono-Regular',Menlo,Consolas,monospace" font-size="10.5">+ GitHub Releases · GHCR Docker · EasyPlay-Tizen · one-time F-Droid / IzzyOnDroid / Flathub / Snapcraft listings</text>
+  <text x="44" y="288" fill="#8A92A6" font-family="'DejaVu Sans Mono', 'Liberation Mono', Menlo, monospace" font-size="10.5">GitHub Releases (38 assets · SHA256SUMS.txt) · FlatPark #2559 under review · F-Droid / IzzyOnDroid / Flathub require one-time listing</text>
 </svg>

@@ -307,6 +307,7 @@ function registerIpc() {
     if (typeof url !== 'string' || !HTTP_RE.test(url) || isBlockedSiteRequestUrl(url)) return;
     siteBrowser.openSiteWindow(url, {
       blocklist: handle?.ctx?.blocklist, siteRules: handle?.ctx?.settings?.get()?.siteRules ?? {},
+      playerMode: handle?.ctx?.settings?.get?.()?.sitePlayerMode ?? 'auto',
       autoPlay: isObj ? payload.autoPlay !== false : true,
       autoStart: isObj ? (payload.autoStart !== undefined ? Boolean(payload.autoStart) : Boolean(payload.title)) : false,
       title: isObj ? payload.title : '', search: isObj ? payload.search : '', year: isObj ? payload.year : '', meta: isObj ? payload.meta : null
@@ -315,7 +316,7 @@ function registerIpc() {
 
   onMain('easyplay:open-site-chain', (_e, payload) => {
     const list = Array.isArray(payload?.sites) ? payload.sites.filter((s) => s && HTTP_RE.test(s.url) && !isBlockedSiteRequestUrl(s.url)) : [];
-    if (list.length) siteBrowser.startSiteChain(list, payload.title ?? '', payload.year ?? '', handle?.ctx?.blocklist, handle?.ctx?.settings?.get()?.siteRules ?? {}, payload.meta ?? null);
+    if (list.length) siteBrowser.startSiteChain(list, payload.title ?? '', payload.year ?? '', handle?.ctx?.blocklist, handle?.ctx?.settings?.get()?.siteRules ?? {}, payload.meta ?? null, handle?.ctx?.settings?.get?.()?.sitePlayerMode ?? 'auto');
   });
 
   onMain('easyplay:site-only-fallback', () => {
@@ -370,12 +371,12 @@ function registerIpc() {
   handleMain('easyplay:race-warm', async (_e, payload) => {
     const racer = handle?.ctx?.racer;
     if (!racer) return { started: false, cached: false };
-    const cacheKey = String(payload?.cacheKey ?? '');
-    const maxQuality = Number(payload?.maxQuality ?? handle?.ctx?.settings?.get()?.maxQuality ?? 0) || 0;
-    if (cacheKey) {
-      const hit = await racer.checkCache(cacheKey, maxQuality, Date.now()).catch(() => null);
-      if (hit) { racer.putCache(cacheKey, hit.winner, hit.backups); return { started: false, cached: true }; }
-    }
+    // Ask the server StreamRacer whether the cached winner is still the right
+    // answer for these sites (it knows declared 4K / higher-tier potential).
+    // Desktop races through its own browser session, so the racer must not
+    // launch anything here.
+    const decision = racer.peekWarm(payload && typeof payload === 'object' ? payload : {});
+    if (decision.hasCached && decision.cached) return { started: false, cached: true };
     const active = siteBrowser.getActiveRace();
     if (active && !active.aborted) return { started: false, cached: false };
     const prevWarm = siteBrowser.getWarmRaceHandle();

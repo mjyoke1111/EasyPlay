@@ -776,18 +776,15 @@ export function validateProxyUrl(raw: unknown): { ok: true; url: string; isSocks
       return { ok: false, error: 'proxyUrl port must be between 1 and 65535' };
     }
   }
-  if (isSocks) {
-    let user = '';
-    let pass = '';
-    try {
-      user = parsed.username ? decodeURIComponent(parsed.username) : '';
-      pass = parsed.password ? decodeURIComponent(parsed.password) : '';
-    } catch {
-      return { ok: false, error: 'proxyUrl contains malformed percent-encoding' };
-    }
-    if (Buffer.byteLength(user, 'utf8') > 255 || Buffer.byteLength(pass, 'utf8') > 255) {
+  // HTTP ProxyAgent also decodes credentials during construction, after settings are saved.
+  try {
+    const user = decodeURIComponent(parsed.username);
+    const pass = decodeURIComponent(parsed.password);
+    if (isSocks && (Buffer.byteLength(user, 'utf8') > 255 || Buffer.byteLength(pass, 'utf8') > 255)) {
       return { ok: false, error: 'socks credentials exceed 255 bytes' };
     }
+  } catch {
+    return { ok: false, error: 'proxyUrl contains malformed percent-encoding' };
   }
   const blocked = isBlockedUrlTarget(`http://${parsed.host}/`, {
     allowLoopback: true,
@@ -815,8 +812,8 @@ export function socksDispatcher(proxyUrl: string): Dispatcher {
     ...WARM_AGENT_OPTS,
     allowH2: false,
     connect: (opts, callback) => {
-      const host = String(opts.host ?? opts.servername ?? opts.hostname);
-      const targetPort = Number(opts.port ?? (opts.protocol === 'https:' ? 443 : 80));
+      const host = opts.hostname;
+      const targetPort = Number(opts.port || (opts.protocol === 'https:' ? 443 : 80));
       const hostLiteral = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
       const blocked = isBlockedUrlTarget(`http://${hostLiteral}:${targetPort}`, { allowLoopback: false, allowPrivate: false });
       if (blocked) {

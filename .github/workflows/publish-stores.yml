@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. v3.9.10)'
+        description: 'Release tag to publish (e.g. v3.11.0)'
         required: true
         type: string
       dry_run:
@@ -29,9 +29,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish across stores (e.g. v3.9.10)'
+        description: 'Release tag to publish across stores (e.g. v3.11.0)'
         required: true
-        default: 'v3.9.10'
+        default: ''
       dry_run:
         description: 'Preview only, with no store writes'
         type: boolean

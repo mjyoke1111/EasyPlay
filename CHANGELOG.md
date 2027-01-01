@@ -2,9 +2,52 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.12.1
+
+**Kids hub refresh, truly continuous catalog browsing, "Watch on" source chips, and quality-first cache fixes:**
+
+- **Kids hub (screenshot parity):** compact header with an accessible profile button instead of the bulky intro card; ordered **New Movies, New TV, Popular Movies, Popular TV**, **Channels** with real count + logo cards (name, country/group), **Studios**, wide **Film series**, **Top rated Movies/TV**, then an inline **All Movies** three-column phone grid. Rail cards show title, year, rating and certification. Family-safe filtering runs on every page and every drill-down (category, studios, film series); no fixed item caps. Blocked genres now win over an all-ages rating.
+- **Continuous catalog browsing:** shared raw-cursor pager (`catalog-paging`) advances the source offset even when a filtered page yields nothing, keeps each full last batch, stops on repeated pages, and bounds each pass (sparse-run limits surface a retry instead of a retry loop). Rails, list/grid, Platform, brand pages, Kids rows/grid, film series, anime and search reveal progressively; a seed of N rows resumes at raw offset N rather than a hard-coded 50. Old TVs without IntersectionObserver get a throttled scroll/resize/focus fallback.
+- **Title "Watch on" sources:** compact side-by-side poster and metadata (year, runtime, age, genres, cast, director, country) with the synopsis spanning below, a labelled **Play** button that still auto-picks the best quality, My list, Trailer and the existing actions. **Best / All-in-one / One server / Many servers** chips scroll in one row with true counts; each remaining provider appears under exactly one section chip; two columns on phones and five on TV; ten cards initially and **More** adds ten in place per chip. A card tap starts that exact provider first (the rest of the ranked list remains the fallback) and keeps its selected outline.
+- **Quality-first playback:** server and standalone races no longer return a cached 480p/720p winner while a reachable higher tier exists, including sources that only declare `maxHeight`; Android native settle timers reschedule when a better candidate arrives; manual quality caps and favourite ordering are unchanged.
+- **Ambient cinema glow:** samples are timestamped (~250 ms apart, bounded history); **Light timing** (−3 s … +2 s, 50 ms steps) selects the sample at `now + shift` — negative holds the light back by that many milliseconds, positive advances only as far as buffered samples exist (no future frames, so live behaves like 0). Reduced motion clears the glow timers.
+- **Regional routes:** selectable **WARP default** or **Europe / Americas / Asia** routes; a region is selectable only after the user configures a real HTTP(S)/SOCKS5 proxy URL for it (validated before saving, credentials masked, hot-swapped; an unavailable or failed selected route is reported, never silently replaced by another region). Cloudflare's anycast network is not labelled as geographic.
+- **Build fix:** strict BYO Tizen builds again after the film-series feed exports were added to the Vite and esbuild fallback shims, with a new drift guard test pinning every `@easyplay/core` fallback-feed export.
+
 ## Unreleased
 
 - **Automatic Multi-Store Publishing (hard release rule):** every `v*` tag push now runs `release.yml` → `publish-stores` (`.github/workflows/publish-stores.yml` + `scripts/publish-stores.mjs`) after publishing GitHub Releases. It auto-updates **Scoop** (`mjyoke1111/scoop-bucket`), **Homebrew tap** (`mjyoke1111/homebrew-easyplay`), **Komi Store** topics + refresh, **Obtainium** badge/deep-link, and opens **WinGet** + **AppImageHub** PRs; optional credential-gated targets (**Docker Hub**, **AUR**, **Chocolatey**, **Google Play**) activate automatically when their secrets exist. Added Obtainium/Komi/WinGet/Homebrew/Scoop badges, package-manager install table, and full store matrix in [docs/PACKAGING.md](docs/PACKAGING.md).
+
+## v3.12.0
+
+**Film series, anime genres, Continue Watching grid, site-player modes, pinch zoom, and X short-video remote controls:**
+
+- **Film series:** added film-series rails on Movies and Kids, a full film-series grid with More, Dark & Twisted and 18+ film-series sections, film-series search, and Kids film-series rails. Backed by the new EasyPlay-Feeds `film-series.json` catalog.
+- **Anime:** added all 27 Kitsu anime genres with New, Top rated, Classics, and Popular rows, backed by genre-aware Kitsu catalog queries on server and standalone clients.
+- **Continue Watching:** Home now shows the newest 10 items with a More button opening the complete Continue Watching grid.
+- **Site player modes:** Auto / Manual / Off setting in Settings → Site browser, enforced by the server and desktop site browser handoff.
+- **Pinch zoom:** two-finger pinch/pan in the player (50%–300%) with snap-to-Fit, wired to the web player, Android ExoPlayer, and iOS AVPlayer.
+- **X/Twitter short-video viewer:** remote Up/Down navigation, seek, play/pause, viewer filling, and hidden cursor handling in the site browser.
+
+## v3.11.0
+
+**Quality-first source racing, MUBI, Home swipe, and per-title playback preferences:**
+
+- **Quality-first source racing:** Standalone/mobile/web races no longer let a fast 480p addon short-circuit a pending 1080p site; the server StreamRacer waits longer for pending HD candidates before settling on SD; the Android native race keeps the same quality-first waiting window. 4K remains first priority and 1080p is accepted as the fastest HD fallback.
+- **More AnantPlay parity:** added the **MUBI** platform, phone swipe navigation for the Home hero, per-title audio-language memory (including series across episodes), and series-wide subtitle preference persistence (language/track/off).
+
+## v3.10.0
+
+**Kids & Family Hub, End-of-Episode Next Episode Card & Autoplay Control:**
+
+- **Dedicated Kids & Family Hub ([catalog.ts](packages/core/src/catalog.ts), [kids.tsx](packages/ui/src/screens/kids.tsx), [kids-rail.tsx](packages/ui/src/screens/kids-rail.tsx), [AppChrome.tsx](packages/ui/src/components/AppChrome.tsx), [App.tsx](packages/ui/src/App.tsx), [home.tsx](packages/ui/src/screens/home.tsx), [home-sections.tsx](packages/ui/src/screens/home-sections.tsx), [screens.css](packages/ui/src/styles/screens.css)):**
+  - Added a top-level **Kids** tab (`#/kids`), a default **Kids & Family** Home row, and a Home shortcut. It combines Family-rated movies, family-rated animation, Kids/Family TV, curated Kids studios/characters, and live kids channels discovered from the user's IPTV playlists.
+  - Added shared `isKidSafeTitle()` filtering in `@easyplay/core`: safe certifications (G/PG/TV-G/TV-PG/TV-Y/TV-Y7/U) are admitted, explicit mature certifications (`TV-MA`, `R`, `PG-13`, `TV-14`, etc.) and mature genres are rejected, and unrated titles are admitted only when explicitly tagged Kids/Family. Animation is admitted only when family-tagged or all-ages rated.
+  - Kids profiles can be opened/managed directly from the hub; TV, desktop, mobile, web, and PWA all share the route and screen.
+- **End-of-Episode Up Next Card & Autoplay Setting ([player.tsx](packages/ui/src/player.tsx), [controls.tsx](packages/ui/src/player/controls.tsx), [player.css](packages/ui/src/styles/player.css), [settings-sections.tsx](packages/ui/src/screens/settings-sections.tsx), [types.ts](packages/core/src/types.ts), [auth-settings.ts](packages/server/src/routes/auth-settings.ts)):**
+  - Reworked the end-of-episode prompt into a clear card with episode thumbnail, series name, `SxEx` title, overview, and prominent **▶ Play next episode** / **Not now** actions.
+  - Added a synced `autoplayNextEpisode` setting (`Settings → Player`): when on (default), a countdown auto-advances after 8 seconds; when off, the card stays open without auto-playing. The same code runs on Web, Desktop, Android/iOS native player events, and Smart TV.
+- **Verification:** `npm run check:versions` (`3.10.0`, build code `52`), core tests `91/91`, UI tests `118/118`, `verify:tv --strict` (standard + BYO), and the full multi-OS release workflow.
 
 ## v3.9.10
 

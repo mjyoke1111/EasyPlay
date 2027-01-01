@@ -22,6 +22,8 @@ export interface VideoEnhanceConfig {
   sharpen: number;    // 0..100 (0 default, SVG convolve unsharp / native sharpen)
   hue: number;        // -180..180 (0 default)
   ambientGlow: boolean;
+  /** Ambient light timing in ms: − delays, + advances up to the latest buffered sample. */
+  lightShift: number;
 }
 
 export type EqGains5 = [number, number, number, number, number];
@@ -46,7 +48,7 @@ export const VIDEO_PRESET_LABELS: ReadonlyArray<readonly [VideoPresetId, string]
   ['custom', 'Custom']
 ];
 
-export const VIDEO_PRESETS: Record<Exclude<VideoPresetId, 'custom'>, Omit<VideoEnhanceConfig, 'preset' | 'ambientGlow'>> = {
+export const VIDEO_PRESETS: Record<Exclude<VideoPresetId, 'custom'>, Omit<VideoEnhanceConfig, 'preset' | 'ambientGlow' | 'lightShift'>> = {
   off:    { brightness: 100, contrast: 100, saturation: 100, gamma: 100, warmth: 0,  sharpen: 0,  hue: 0 },
   cinema: { brightness: 98,  contrast: 112, saturation: 106, gamma: 104, warmth: 8,  sharpen: 15, hue: 0 },
   vivid:  { brightness: 104, contrast: 116, saturation: 132, gamma: 100, warmth: 4,  sharpen: 25, hue: 0 },
@@ -64,7 +66,8 @@ export const VIDEO_DEFAULTS: VideoEnhanceConfig = {
   warmth: 0,
   sharpen: 0,
   hue: 0,
-  ambientGlow: false
+  ambientGlow: false,
+  lightShift: 0
 };
 
 export const EQ_PRESET_LABELS: ReadonlyArray<readonly [EqPresetId, string]> = [
@@ -143,6 +146,87 @@ function clampEqGains5(raw: unknown, fallback: readonly [number, number, number,
   ];
 }
 
+/** Upstream `lightShift`: −3000..+2000 ms in 50 ms increments (0 = reset). */
+export const LIGHT_SHIFT_MIN = -3000;
+export const LIGHT_SHIFT_MAX = 2000;
+export const LIGHT_SHIFT_STEP = 50;
+export const LIGHT_SHIFT_HELP = '− delays the light. + pushes the light forward only as far as buffered samples allow. With no future samples, including on live streams, + works like 0.';
+export function normalizeLightShift(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  const clamped = Math.max(LIGHT_SHIFT_MIN, Math.min(LIGHT_SHIFT_MAX, n));
+  return Math.round(clamped / LIGHT_SHIFT_STEP) * LIGHT_SHIFT_STEP || 0;
+}
+/** Human label for the Light timing control, matching upstream (`+0.25 s`). */
+export function formatLightShift(ms: number): string {
+  const v = normalizeLightShift(ms);
+  if (v === 0) return '0';
+  return `${v > 0 ? '+' : '-'}${(Math.abs(v) / 1000).toFixed(2)} s`;
+}
+
+/** Ambient glow pacing (mirrors upstream Glow: read 4×/s, glide at 50 ms steps). */
+export const AMBIENT_SAMPLE_MS = 250;
+export const AMBIENT_STEP_MS = 50;
+export const AMBIENT_STEP_FACTOR = 0.4;
+
+// Retain the full delay window plus an extra sample for timer jitter.
+const AMBIENT_CAPACITY = Math.ceil(-LIGHT_SHIFT_MIN / AMBIENT_SAMPLE_MS) + 2;
+
+export class AmbientSampleBuffer {
+  private readonly samples: { timeMs: number; rgb: string }[] = [];
+
+  push(timeMs: number, rgb: string): void {
+    if (this.samples.length === AMBIENT_CAPACITY) this.samples.shift();
+    this.samples.push({ timeMs, rgb });
+  }
+
+  colorAt(nowMs: number, lightShift: number): string | null {
+    // Negative delays. Positive advances only through buffered samples: a live
+    // video element has no future frames, so + then behaves exactly like 0.
+    const cutoff = nowMs + normalizeLightShift(lightShift);
+    for (let i = this.samples.length - 1; i >= 0; i--) {
+      if (this.samples[i].timeMs <= cutoff) return this.samples[i].rgb;
+    }
+    return null; // Still filling the delay window; never show a frame early.
+  }
+
+  clear(): void {
+    this.samples.length = 0;
+  }
+}
+
+/** @deprecated Legacy easing helper; playback now shifts samples, not the glide factor. */
+export function ambientStepFactorForShift(lightShiftMs: number): number {
+  const shift = normalizeLightShift(lightShiftMs);
+  if (shift === 0) return AMBIENT_STEP_FACTOR;
+  // ±3 s spans roughly 0.18 (very held back) .. 0.75 (nearly instant).
+  const scaled = AMBIENT_STEP_FACTOR + (shift / 3000) * 0.35;
+  return Math.max(0.15, Math.min(0.8, scaled));
+}
+
+/** One ambient-glow animation step toward the selected frame color. */
+export function stepAmbientRgb(current: string, target: string, factor = AMBIENT_STEP_FACTOR): { rgb: string; done: boolean } {
+  const parse = (v: string): [number, number, number] | null => {
+    const m = /^(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})$/.exec(v.trim());
+    if (!m) return null;
+    return [Number(m[1]), Number(m[2]), Number(m[3])];
+  };
+  const c = parse(current);
+  const t = parse(target);
+  if (!t) return { rgb: current, done: true };
+  if (!c) return { rgb: `${t[0]}, ${t[1]}, ${t[2]}`, done: true };
+  const out: number[] = [];
+  for (let i = 0; i < 3; i++) {
+    const d = t[i] - c[i];
+    if (Math.abs(d) < 1) { out.push(t[i]); continue; }
+    const moved = Math.round(c[i] + d * factor);
+    // Integer channels must still progress by at least one unit toward the target.
+    out.push(moved === c[i] ? c[i] + (d > 0 ? 1 : -1) : moved);
+  }
+  const done = out[0] === t[0] && out[1] === t[1] && out[2] === t[2];
+  return { rgb: `${out[0]}, ${out[1]}, ${out[2]}`, done };
+}
+
 export function isVideoEnhanceActive(cfg: VideoEnhanceConfig): boolean {
   return (
     cfg.brightness !== 100 ||
@@ -189,7 +273,8 @@ export function loadVideoEnhance(isTv: boolean): VideoEnhanceConfig {
     warmth: clampNum(p.warmth, -40, 40, 0),
     sharpen: isTv ? 0 : clampNum(p.sharpen, 0, 100, 0),
     hue: clampNum(p.hue, -180, 180, 0),
-    ambientGlow: isTv ? false : Boolean(p.ambientGlow)
+    ambientGlow: isTv ? false : Boolean(p.ambientGlow),
+    lightShift: normalizeLightShift(p.lightShift)
   };
 }
 

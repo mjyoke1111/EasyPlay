@@ -1040,3 +1040,157 @@
   });
   watch();
 })();
+
+
+/* ---- X/Twitter short-video viewer remote controls ---- */
+window.__fpOwnUI = /(^|\.)(x|twitter)\.com$/.test(location.hostname);
+
+// X reels. X's own full-screen video viewer (.../status/<id>/mediaviewer) shows the videos, so they look and play as on X, but
+// what comes next is ImmersiveMedia's list: the related-videos query of X's Android app (26 a page), not the web viewer's own
+// thinner feed. Down (a swipe up, the wheel) opens the next post of that list in X's viewer, Up the one before; the next page
+// is asked for when the list runs low. On X's wide (TV) layout a press on a post's video opens the viewer; the phone layout
+// opens it itself. spatnav.js and the app hand the remote's keys to it there.
+// ponytail: query id and flags as of 2026-12-14 (github.com/fa0311/TwitterInternalAPIDocument tracks them): a push here when X rotates them
+(() => {
+  if (!window.__fpOwnUI || window !== top || window.__fpXReels) return;
+  window.__fpXReels = 1;
+  try { if (window.EasyPlay && EasyPlay.ownPlayer) EasyPlay.ownPlayer(); } catch (e) { }   // EasyPlay: manual handoff on X
+  const IM = 'https://x.com/i/api/graphql/kBIKnPM1tdmDOzkWklvT-g/ImmersiveMedia';
+  const FEATURES = {"rweb_video_screen_enabled":false,"rweb_cashtags_enabled":true,"profile_label_improvements_pcf_label_in_post_enabled":true,"responsive_web_profile_redirect_enabled":true,"rweb_tipjar_consumption_enabled":false,"verified_phone_label_enabled":false,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_timeline_navigation_enabled":true,"premium_content_api_read_enabled":false,"communities_web_enable_tweet_community_results_fetch":true,"c9s_tweet_anatomy_moderator_badge_enabled":true,"responsive_web_grok_analyze_button_fetch_trends_enabled":false,"responsive_web_grok_analyze_post_followups_enabled":true,"rweb_cashtags_composer_attachment_enabled":true,"responsive_web_jetfuel_frame":true,"rweb_sports_post_context_enabled":true,"x_elections_post_context_enabled":true,"responsive_web_grok_share_attachment_enabled":true,"responsive_web_grok_annotations_enabled":true,"articles_preview_enabled":true,"responsive_web_edit_tweet_api_enabled":true,"rweb_conversational_replies_downvote_enabled":false,"graphql_is_translatable_rweb_tweet_is_translatable_enabled":true,"view_counts_everywhere_api_enabled":true,"longform_notetweets_consumption_enabled":true,"responsive_web_twitter_article_tweet_consumption_enabled":true,"content_disclosure_indicator_enabled":true,"content_disclosure_ai_generated_indicator_enabled":true,"responsive_web_grok_show_grok_translated_post":true,"responsive_web_grok_analysis_button_from_backend":true,"post_ctas_fetch_enabled":true,"freedom_of_speech_not_reach_fetch_enabled":true,"standardized_nudges_misinfo":true,"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,"longform_notetweets_rich_text_read_enabled":true,"longform_notetweets_inline_media_enabled":false,"responsive_web_nested_quote_preview_enabled":true,"responsive_web_grok_image_annotation_enabled":true,"responsive_web_grok_imagine_annotation_enabled":true,"responsive_web_grok_community_note_auto_translation_is_enabled":true,"responsive_web_enhance_cards_enabled":false};
+  const BEARER = 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
+  const VIEWER = /^\/(\w+)\/status\/(\d+)\/(mediaviewer|video\/\d+)/;
+  const at = () => { const m = VIEWER.exec(location.pathname); return m && { user: m[1], id: m[2] }; };
+  let s = null;   // { list: [{ id, user }], i, cursor, loading, done }
+
+  // every post with a video in an ImmersiveMedia answer, in its order, and the cursor of the next page
+  const posts = j => {
+    const out = [], seen = new Set();
+    let cursor = null;
+    (function walk(n) {
+      if (!n || typeof n !== 'object') return;
+      if (n.cursorType === 'Bottom') cursor = n.value;
+      const media = n.legacy && n.legacy.extended_entities && n.legacy.extended_entities.media;
+      if (n.rest_id && media && media.some(m => m.video_info) && !seen.has(n.rest_id)) {
+        const u = n.core && n.core.user_results && n.core.user_results.result;
+        const user = u && ((u.core && u.core.screen_name) || (u.legacy && u.legacy.screen_name));
+        if (user) { seen.add(n.rest_id); out.push({ id: n.rest_id, user }); }
+      }
+      for (const k in n) walk(n[k]);
+    })(j);
+    return { out, cursor };
+  };
+
+  const load = async () => {
+    const t = s;
+    if (!t || t.loading || t.done) return;
+    t.loading = true;
+    try {
+      const seed = t.list[0];
+      const v = { includePromotedContent: false, pinned_tweet_id: seed.id, page_name: seed.user };
+      if (t.cursor) v.cursor = t.cursor;
+      const r = await fetch(IM + '?variables=' + encodeURIComponent(JSON.stringify(v)) + '&features=' + encodeURIComponent(JSON.stringify(FEATURES)), {
+        credentials: 'include',
+        headers: { authorization: BEARER, 'x-csrf-token': (document.cookie.match(/ct0=([^;]+)/) || [])[1] || '',
+          'x-twitter-auth-type': 'OAuth2Session', 'x-twitter-active-user': 'yes', 'x-twitter-client-language': 'en' },
+      });
+      const { out, cursor } = posts(await r.json());
+      const have = new Set(t.list.map(p => p.id));
+      const fresh = out.filter(p => !have.has(p.id));
+      t.list.push(...fresh);
+      t.cursor = cursor;
+      if (!fresh.length || !cursor) t.done = true;
+    } catch (e) { t.done = true; }
+    t.loading = false;
+  };
+
+  const show = p => {
+    s.expect = p.id;
+    history.pushState({}, '', '/' + p.user + '/status/' + p.id + '/mediaviewer');   // X's router follows it, no page load
+    dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+  };
+  const step = async d => {
+    if (!s) return;
+    if (d > 0 && s.i + 1 >= s.list.length) await load();
+    const k = s.i + d;
+    if (k < 0 || k >= s.list.length) return;
+    s.i = k;
+    show(s.list[k]);
+    if (s.list.length - k < 6) load();
+  };
+
+  // X's compact layout (phones, TVs: under 1024 px) gives the video what is left above its controls, so the picture ends ~90 px
+  // short of the bottom. As in X's app, the video fills the screen and the controls lie over its foot, with the author and
+  // caption raised above them
+  const fill = document.createElement('style');
+  fill.textContent = `@media (max-width: 1023px) {
+    .ap-xviewer [class*="grid-rows-[minmax(0,1fr)_auto]"] { grid-template-rows: minmax(0, 1fr) !important; }
+    .ap-xviewer [class*="grid-rows-[minmax(0,1fr)_auto]"] > * { grid-area: 1 / 1 !important; }
+    .ap-xviewer [class*="grid-rows-[minmax(0,1fr)_auto]"] > :nth-child(2) { align-self: end; z-index: 2; background: linear-gradient(transparent, rgba(0, 0, 0, .55)); }
+    .ap-xviewer [class*="grid-rows-[minmax(0,1fr)_auto]"] > :first-child > [class*="bottom-0"] { bottom: var(--immersive-compact-controls-height, 0px) !important; }
+  }`;
+  (document.head || document.documentElement).append(fill);
+
+  // A new list for each video the viewer is opened on; X moving on by itself (its own feed) is put back on ours
+  let last = '';
+  setInterval(() => {
+    document.documentElement.classList.toggle('ap-xviewer', !!at());
+    const p = at(), key = p ? p.id : '';
+    if (key === last) return;
+    const was = last;
+    last = key;
+    if (!p) { s = null; return; }
+    if (s && p.id === s.expect) return;
+    if (s && was && s.list.some(x => x.id === was)) { step(1); return; }   // X's own next: ours instead
+    s = { list: [p], i: 0, cursor: null, expect: p.id };
+    load();
+  }, 300);
+
+  // the viewer's keys and gestures: ours for next and previous, X's for the rest (seek, play/pause)
+  addEventListener('keydown', e => {
+    if (!at() || !s || e.altKey || e.ctrlKey || e.metaKey) return;
+    const d = e.key === 'ArrowDown' || e.key === 'j' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+    if (!d) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    step(d);
+  }, true);
+  let wheelAt = 0;
+  addEventListener('wheel', e => {
+    if (!at() || !s || Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    if (Date.now() - wheelAt < 600 || Math.abs(e.deltaY) < 20) return;
+    wheelAt = Date.now();
+    step(e.deltaY > 0 ? 1 : -1);
+  }, { capture: true, passive: false });
+  let y0 = null, x0 = 0;
+  addEventListener('touchstart', e => { y0 = at() && s && e.touches.length === 1 ? e.touches[0].clientY : null; x0 = e.touches[0] ? e.touches[0].clientX : 0; }, { capture: true, passive: true });
+  addEventListener('touchmove', e => {
+    if (y0 === null) return;
+    const dy = e.touches[0].clientY - y0, dx = e.touches[0].clientX - x0;
+    if (Math.abs(dy) > Math.abs(dx)) { e.preventDefault(); e.stopImmediatePropagation(); }   // X's own swipe would go to its feed
+  }, { capture: true, passive: false });
+  addEventListener('touchend', e => {
+    if (y0 === null) return;
+    const dy = e.changedTouches[0].clientY - y0, dx = e.changedTouches[0].clientX - x0;
+    y0 = null;
+    if (Math.abs(dy) > 60 && Math.abs(dy) > Math.abs(dx)) step(dy < 0 ? 1 : -1);
+  }, { capture: true, passive: true });
+
+  // X's wide layout plays a post's video in place: a press on it opens the viewer instead
+  addEventListener('click', e => {
+    if (innerWidth < 700 || at()) return;
+    const t = e.target instanceof Element ? e.target : null, post = t && t.closest('article');
+    if (!post) return;
+    // the media box: the nearest box around the press that holds the post's video, and not much bigger than the video
+    let box = t;
+    while (box && box !== post && box.tagName !== 'VIDEO' && !box.querySelector('video')) box = box.parentElement;
+    const v = box && box !== post && (box.tagName === 'VIDEO' ? box : box.querySelector('video'));
+    if (!v) return;
+    const vr = v.getBoundingClientRect(), br = box.getBoundingClientRect();
+    if (br.width * br.height > vr.width * vr.height * 1.5) return;
+    const link = [...post.querySelectorAll('a[href*="/status/"]')].find(a => /^\/\w+\/status\/\d+$/.test(a.pathname));
+    if (!link) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    history.pushState({}, '', link.pathname + '/mediaviewer');
+    dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+  }, true);
+})();
