@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="150" height="28" viewBox="0 0 150 28" role="img" aria-label="Release: v3.12.0">
-  <title>Release: v3.12.0</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="150" height="28" viewBox="0 0 150 28" role="img" aria-label="Release: v3.12.1">
+  <title>Release: v3.12.1</title>
   <rect width="150" height="28" rx="4" fill="#C81E4A"/>
   <rect width="74" height="28" rx="4" fill="#111118"/>
   <path d="M74 0h6v28h-6z" fill="#C81E4A"/>
   <g text-anchor="middle" dominant-baseline="central" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.5">
     <text x="37" y="14" fill="#F8FAFC">RELEASE</text>
-    <text x="112" y="14" fill="#FFFFFF">v3.12.0</text>
+    <text x="112" y="14" fill="#FFFFFF">v3.12.1</text>
   </g>
 </svg>

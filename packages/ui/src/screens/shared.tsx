@@ -160,15 +160,56 @@ export function useInfiniteSentinel(
   cbRef.current = onHit;
   useEffect(() => {
     const el = ref.current;
-    if (!el || !active || typeof IntersectionObserver === 'undefined') return;
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) cbRef.current();
-      },
-      { rootMargin }
-    );
-    io.observe(el);
-    return () => io.disconnect();
+    if (!el || !active) return;
+    let scroller: HTMLElement | null = el.parentElement;
+    while (scroller && scroller !== document.body) {
+      const ov = window.getComputedStyle(scroller).overflowX;
+      if (ov === 'auto' || ov === 'scroll') break;
+      scroller = scroller.parentElement;
+    }
+    const horizontal = Boolean(scroller && scroller !== document.body);
+    const marginPx = Math.max(0, parseFloat(rootMargin) || 600);
+    const check = (): void => {
+      if (horizontal && scroller) {
+        // A row that does not fill its viewport yet still needs more items, so
+        // fall through to the viewport check instead of returning early.
+        if (scroller.scrollWidth > scroller.clientWidth + 4) {
+          // RTL (negative scrollLeft) reports the same distance-to-end via abs.
+          const pos = Math.abs(scroller.scrollLeft);
+          if (pos + scroller.clientWidth >= scroller.scrollWidth - marginPx) cbRef.current();
+          return;
+        }
+      }
+      const rect = el.getBoundingClientRect();
+      const viewH = window.innerHeight || document.documentElement.clientHeight || 0;
+      if (rect.top <= viewH + marginPx && rect.bottom >= -marginPx) cbRef.current();
+    };
+    if (typeof IntersectionObserver !== 'undefined') {
+      const io = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) cbRef.current();
+        },
+        { rootMargin }
+      );
+      io.observe(el);
+      return () => io.disconnect();
+    }
+    let tick = 0;
+    const schedule = (): void => {
+      if (tick) return;
+      tick = window.setTimeout(() => { tick = 0; check(); }, 120);
+    };
+    const target: HTMLElement | Window = horizontal && scroller ? scroller : window;
+    target.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule, { passive: true });
+    document.addEventListener('focusin', schedule, true);
+    schedule();
+    return () => {
+      if (tick) window.clearTimeout(tick);
+      target.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+      document.removeEventListener('focusin', schedule, true);
+    };
   }, [ref, active, rootMargin, watch]);
 }
 

@@ -967,7 +967,8 @@ export class StreamRacer {
     signal?: AbortSignal,
     allowLoopback = false,
     autoPlayProfile?: AutoPlayProfile,
-    hasVerified4kSites = false
+    hasVerified4kSites = false,
+    canUpgradeCached = false
   ): Promise<{ winner: RaceStreamCandidate; backups: RaceStreamCandidate[] } | null> {
     if (!cacheKey) return null;
     const cached = this.cache.get(cacheKey);
@@ -978,6 +979,19 @@ export class StreamRacer {
       cached.winner.qualityHeight < 2160 &&
       !cached.had4kSites &&
       hasVerified4kSites
+    ) {
+      return null;
+    }
+    // Quality first: a cached 480p/720p winner from an earlier race must not
+    // short-circuit a new race while the current sites can still yield a
+    // better tier. Explicit maxQuality caps and favourite preference are
+    // already reflected in the cached ranking; this only re-races when a
+    // higher tier is actually possible.
+    const cacheQ = cached.winner.qualityHeight;
+    if (
+      canUpgradeCached &&
+      cacheQ < 1080 &&
+      cacheQ < (maxQuality > 0 ? maxQuality : 2160)
     ) {
       return null;
     }
@@ -1349,7 +1363,9 @@ export class StreamRacer {
         const reqAllows4k = reqMaxQ === 0 || reqMaxQ >= 2160;
         const reqHas4kSite = (req.sites ?? []).some(
           (s) =>
-            (Boolean(s.has4k) || this.stats.maxHeightFor(s.host) >= 2100 || this.stats.avgHeightFor(s.host) >= 2100) &&
+            (Boolean(s.has4k) ||
+              (typeof s.maxHeight === 'number' && s.maxHeight >= 2100) ||
+              this.stats.maxHeightFor(s.host) >= 2100 || this.stats.avgHeightFor(s.host) >= 2100) &&
             this.hostPriority(s.host, s) > -500
         );
         const canUpgrade = reqAllows4k && c.winner.qualityHeight < 2160 && !c.had4kSites && reqHas4kSite;
@@ -1602,8 +1618,12 @@ export class StreamRacer {
         return { ok: false, raceId, backups: [], tried: 0, elapsedMs: Date.now() - t0, error: 'No candidate sites' };
       }
 
+      // A site advertising maxHeight >= 2100 is UHD-capable even without the
+      // legacy has4k flag; both signals rank the same for reservation.
       const isHealthy4kSite = (s: RaceSiteInput): boolean =>
-        (Boolean(s.has4k) || this.stats.maxHeightFor(s.host) >= 2100 || this.stats.avgHeightFor(s.host) >= 2100) &&
+        (Boolean(s.has4k) ||
+          (typeof s.maxHeight === 'number' && s.maxHeight >= 2100) ||
+          this.stats.maxHeightFor(s.host) >= 2100 || this.stats.avgHeightFor(s.host) >= 2100) &&
         this.hostPriority(s.host, s) > -500;
       const currentHad4kSites = deduped.some((s) => isHealthy4kSite(s));
 
@@ -1623,8 +1643,22 @@ export class StreamRacer {
         return [...promotedFourk, ...nonPromoted];
       };
 
+      const sortedDeduped = [...deduped].sort((a, b) => this.hostPriority(b.host, b) - this.hostPriority(a.host, a));
       if (!req.enumerate && cacheKey && !req.forceFresh && !ac.signal.aborted) {
-        const hit = await this.checkCache(cacheKey, maxQuality, t0, ac.signal, allowLoopback, req.autoPlayProfile, currentHad4kSites);
+        const cachedWinner = this.cache.get(cacheKey);
+        const cachedQ = cachedWinner ? cachedWinner.winner.qualityHeight : 0;
+        const upgradePotential = Boolean(cachedWinner) && sortedDeduped.some((site) => {
+          if ((maxQuality > 0 && cachedQ >= maxQuality) || cachedQ >= 1080) return false;
+          const cap = typeof site.maxHeight === 'number' && site.maxHeight > 0 ? site.maxHeight : 0;
+          if (cap > 0 && cap <= cachedQ) return false;
+          if (this.hostPriority(site.host, site) <= -500) return false;
+          const peak = Math.max(this.stats.avgHeightFor(site.host), this.stats.maxHeightFor(site.host));
+          if (peak > cachedQ) return true;
+          // Unknown host/height: treat as a contender so a fast cached SD
+          // result cannot pre-empt a 1080p source that was not measured yet.
+          return peak === 0;
+        });
+        const hit = await this.checkCache(cacheKey, maxQuality, t0, ac.signal, allowLoopback, req.autoPlayProfile, currentHad4kSites, upgradePotential);
         if (hit) {
           return {
             ok: true,
@@ -2045,6 +2079,7 @@ export class StreamRacer {
         let graceTimer: ReturnType<typeof setTimeout> | null = null;
         let budgetTimer: ReturnType<typeof setTimeout> | null = null;
         let settleMode: 'none' | 'grace' | 'hd' = 'none';
+        let graceForHeight = 0;
         let resolveRace!: () => void;
         const racePromise = new Promise<void>((r) => {
           resolveRace = r;
@@ -2109,6 +2144,14 @@ export class StreamRacer {
           }
           const top = pickTopScored(verified);
           if (!top) return;
+          // A better tier arrived while a lower-quality grace timer is pending:
+          // drop the old deadline and let the new top re-evaluate its own wait.
+          if (graceTimer && top.qualityHeight > graceForHeight) {
+            clearTimeout(graceTimer);
+            graceTimer = null;
+            settleMode = 'none';
+            graceForHeight = 0;
+          }
           const topViolatesProfile = isAutoPlayProfileViolation(
             top,
             rawHeightByUrl.get(top.url) ?? top.qualityHeight,
@@ -2129,6 +2172,7 @@ export class StreamRacer {
             if (settleMode !== 'hd') {
               if (graceTimer) clearTimeout(graceTimer);
               settleMode = 'hd';
+              graceForHeight = top.qualityHeight;
               this.triggerPrewarm(top, [], allowLoopback);
               const elapsed = Date.now() - t0;
               const waitMs = req.hdSettleMs !== undefined ? req.hdSettleMs : Math.min(3500, Math.max(1200, 7500 - elapsed));
@@ -2147,6 +2191,7 @@ export class StreamRacer {
             }
             if (settleMode === 'none') {
               settleMode = 'grace';
+              graceForHeight = top.qualityHeight;
               const elapsed = Date.now() - t0;
               const waitMs = Math.min(2800, Math.max(1000, 6500 - elapsed));
               if (waitMs <= 0) finishRace();
@@ -2159,6 +2204,7 @@ export class StreamRacer {
           }
           if (settleMode === 'none') {
             settleMode = 'grace';
+            graceForHeight = top.qualityHeight;
             const elapsed = Date.now() - t0;
             const dynGrace =
               req.graceMs !== undefined

@@ -201,7 +201,7 @@ export function createPinMiddleware(getPin: () => string | undefined, limiter: P
 export function warpStatusPayload(ctx: Pick<ServerCtx, 'warp' | 'settings'>) {
   const st = ctx.warp.status();
   const s = ctx.settings.get();
-  return { ...st, enabled: Boolean(s.warpCli || st.running), warpBrowser: Boolean(s.warpBrowser), proxyUrl: maskProxyUrl(s.proxyUrl ?? '') };
+  return { ...st, enabled: Boolean(s.warpCli || st.running), warpBrowser: Boolean(s.warpBrowser), warpEndpoint: s.warpEndpoint ?? '', proxyUrl: maskProxyUrl(s.proxyUrl ?? '') };
 }
 
 export function persistIptv(ctx: ServerCtx): void {

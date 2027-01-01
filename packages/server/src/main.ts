@@ -217,6 +217,7 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
   const punchplay = new PunchPlayService(settings, dispatcher, log);
   const warp = new WarpService(dataDir, log, APP_VERSION, (info) => broadcast('warp:failed', info));
   warp.dns = settings.get().warpDns ?? '';
+  warp.customEndpoint = settings.get().warpEndpoint ?? '';
   const blocklist = new Blocklist(dataDir, dispatcher, log);
   const indexService = new IndexService(indexes, dispatcher, log);
   const events = new EventsService(sources, settings, dispatcher, log);

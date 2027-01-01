@@ -405,6 +405,7 @@ export async function handleIptvRoutes(
     const q = (query.get('q') ?? '').trim().toLowerCase(), grp = query.get('group') ?? '', lang = query.get('language') ?? '';
     const ctry = (query.get('country') ?? '').trim().toUpperCase();
     const limit = Math.max(1, Math.min(20000, Number(query.get('limit') ?? 20000) || 20000));
+    const offset = Math.max(0, Math.floor(Number(query.get('offset') ?? 0) || 0));
     const filtered = visibleScoped.filter((c) => {
       if (q && !c.name.toLowerCase().includes(q) && !(c.group ?? '').toLowerCase().includes(q)) return false;
       if (grp && c.group !== grp && !mergeIptvCategories(c.group).split(';').map((x) => x.trim()).includes(grp)) return false;
@@ -417,7 +418,7 @@ export async function handleIptvRoutes(
       languages: [...new Set(visibleScoped.map((c) => c.language).filter((l): l is string => Boolean(l)))].sort(),
       countries,
       countryCounts,
-      channels: filtered.slice(0, limit), total: filtered.length, hidden, workingCount,
+      channels: filtered.slice(offset, offset + limit), total: filtered.length, hidden, workingCount,
       check: (checkRunning || checkTested > 0) ? healthProgress() : { running: false, tested: 0, total: scoped.length, offline: hidden }
     };
   }

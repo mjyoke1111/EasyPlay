@@ -1076,9 +1076,12 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
               } else {
                 if (activeIndices.size <= 1 || !hasHigherPotential(siteIdx)) done();
                 else if (graceState.kind === 'none') {
+                  // Quality-first: a fast 480p result must not beat a 720p/1080p
+                  // site that is still probing. Wait long enough for one slow
+                  // HD page to answer, bounded so dead peers cannot stall playback.
                   const waitMs = hasPending4k(siteIdx)
-                    ? Math.min(2000, Math.max(800, 5200 - elapsed))
-                    : Math.min(320, Math.max(80, 500 - elapsed));
+                    ? Math.min(2000, Math.max(1200, 5200 - elapsed))
+                    : Math.min(2200, Math.max(900, 4500 - elapsed));
                   scheduleGrace('low', waitMs);
                 }
               }

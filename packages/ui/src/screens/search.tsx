@@ -46,6 +46,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
   const [localPool, setLocalPool] = useState<LocalMediaItem[]>([]);
   const [playingCloudId, setPlayingCloudId] = useState('');
   const [busy, setBusy] = useState(false);
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [tab, setTab] = useState<TabKey>('all');
   const [recents, setRecents] = useState<string[]>(loadRecents);
   const reqIdRef = useRef(0);
@@ -112,24 +113,25 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
     for (const list of [...Object.values(siteDir.rows ?? {}), ...Object.values(siteDir.languages ?? {})]) {
       for (const s of list ?? []) consider(s);
     }
-    setSites([...byHost.values()].slice(0, 24));
+    setSites([...byHost.values()]);
     setMatchedLangs(
       Object.entries(siteDir.languages ?? {})
         .filter(([name, list]) => name.toLowerCase().includes(needle) && list.length > 0)
         .map(([name, list]) => ({ name, count: list.length }))
     );
-    setContinueMatches(contList.filter((c) => c.name.toLowerCase().includes(needle)).slice(0, 12));
+    setContinueMatches(contList.filter((c) => c.name.toLowerCase().includes(needle)));
     setSeriesMatches(
       filmSeriesRef.current.filter(({ brand }) =>
         brand.name.toLowerCase().includes(needle) ||
         (brand.titles ?? []).some((t) => t.name.toLowerCase().includes(needle))
-      ).slice(0, 12)
+      )
     );
   }, []);
 
   const run = useCallback((text: string): void => {
     const term = text.trim();
     const myReq = ++reqIdRef.current;
+    setExpanded({});
     if (term.length < 2) {
       setTitles([]);
       setChannels([]);
@@ -148,7 +150,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
     filterStatic(term);
 
     void api.iptv.channels('', { q: term })
-      .then((r) => { if (myReq === reqIdRef.current) setChannels(r.channels.slice(0, 24)); })
+      .then((r) => { if (myReq === reqIdRef.current) setChannels(r.channels); })
       .catch(() => { if (myReq === reqIdRef.current) setChannels([]); })
       .finally(done);
 
@@ -388,8 +390,15 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
           <div key={key}>
             <div className="row-title"><h2>{heading}</h2><span className="muted">{list.length}</span></div>
             <div className="poster-grid">
-              {list.slice(0, 24).map((item) => <PosterCard key={item.id + item.type} t={item} />)}
+              {(expanded[key] ? list : list.slice(0, 24)).map((item) => <PosterCard key={item.id + item.type} t={item} />)}
             </div>
+            {!expanded[key] && list.length > 24 && (
+              <div className="loadmore">
+                <button data-nav className="chipbtn" onClick={() => setExpanded((prev) => ({ ...prev, [key]: true }))}>
+                  Show all {list.length} ›
+                </button>
+              </div>
+            )}
           </div>
         ) : null
       )}
@@ -451,7 +460,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
         <>
           <div className="row-title"><h2>{t('search.channels')}</h2><span className="muted">{channels.length}</span></div>
           <div className="grid tight">
-            {channels.map((c) => (
+            {(expanded.channels ? channels : channels.slice(0, 24)).map((c) => (
               <button key={c.id} className="card channel" data-nav onClick={() => void playChannel(c)}>
                 {c.logo && <img src={c.logo} alt="" loading="lazy" onError={(e) => (e.currentTarget.style.display = 'none')} />}
                 <div className="card-title">{c.name}</div>
@@ -459,6 +468,13 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
               </button>
             ))}
           </div>
+          {!expanded.channels && channels.length > 24 && (
+            <div className="loadmore">
+              <button data-nav className="chipbtn" onClick={() => setExpanded((prev) => ({ ...prev, channels: true }))}>
+                Show all {channels.length} channels ›
+              </button>
+            </div>
+          )}
         </>
       )}
 
@@ -466,7 +482,7 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
         <>
           <div className="row-title"><h2>{t('search.sites')}</h2><span className="muted">{sites.length}</span></div>
           <div className="row">
-            {sites.map((s) => (
+            {(expanded.sites ? sites : sites.slice(0, 24)).map((s) => (
               <SiteCard
                 key={s.url}
                 s={s}
@@ -475,6 +491,13 @@ export function SearchScreen({ q: initial }: { q: string }): JSX.Element {
               />
             ))}
           </div>
+          {!expanded.sites && sites.length > 24 && (
+            <div className="loadmore">
+              <button data-nav className="chipbtn" onClick={() => setExpanded((prev) => ({ ...prev, sites: true }))}>
+                Show all {sites.length} sites ›
+              </button>
+            </div>
+          )}
         </>
       )}
 

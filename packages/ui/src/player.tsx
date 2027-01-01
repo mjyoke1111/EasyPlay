@@ -5,7 +5,7 @@ import {
   api, clientIdentity, desktopBridge, getPlatformInfo, isStandaloneMode, nativeAndroidBridge, peekCache, playUrl, screenClients,
   type CastDeviceInfo, type PlayerRequest, type RaceResult, type SiteSnapshot
 } from './api';
-import { SUB_STYLE_KEY, loadSubStyle, type SubStyle } from './theme';
+import { SUB_STYLE_KEY, getThemeState, loadSubStyle, type SubStyle } from './theme';
 import { navigate, openPlayer, requestEpisode, toast, ui, useStoreSelector } from './store';
 import type {
   CatalogEpisode, CatalogTitle, PlayerBarControlId, RaceStreamCandidate, SiteSubtitle, StreamMetaTags, StreamType
@@ -56,6 +56,7 @@ import {
   type PlayerMenu as Menu,
   type PlayerZoom as Zoom
 } from './player/helpers';
+import { AMBIENT_SAMPLE_MS, AMBIENT_STEP_MS, ambientStepFactorForShift, stepAmbientRgb } from './player-dsp';
 import {
   attachNativePlayback,
   createNativeEventHandler,
@@ -2254,42 +2255,94 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
     else if (iosAvActive) syncIosVideoFilter(effectiveVideoCfg);
   }, [effectiveVideoCfg, exoActive, iosAvActive, isTvClassic]);
 
-  /* Ambient Cinema Glow sampler (auto-disabled on TV/low-RAM; zero cost when off) */
+  /* Ambient Cinema Glow sampler: reads the same video frame 4×/s and glides the light in 50 ms steps
+     (auto-disabled on low-RAM; native AV/Exo sessions keep their own capture). */
+  const ambientTargetRef = useRef<string>('');
+  const ambientNowRef = useRef<string>('');
+  const ambientStepTimerRef = useRef<number>(0);
+  const ambientFactorRef = useRef<number>(ambientStepFactorForShift(videoCfg.lightShift));
+  ambientFactorRef.current = ambientStepFactorForShift(videoCfg.lightShift);
   useEffect(() => {
+    const stopTimer = (): void => {
+      if (ambientStepTimerRef.current) {
+        window.clearInterval(ambientStepTimerRef.current);
+        ambientStepTimerRef.current = 0;
+      }
+    };
     if (!videoCfg.ambientGlow || lowMemTv || !playing || exoActive || iosAvActive) {
-      if (!videoCfg.ambientGlow || lowMemTv) setAmbientRgb('');
+      stopTimer();
+      if (!videoCfg.ambientGlow || lowMemTv) {
+        ambientTargetRef.current = '';
+        ambientNowRef.current = '';
+        setAmbientRgb('');
+      }
       return;
     }
     let canvas: HTMLCanvasElement | null = null;
     let ctx2d: CanvasRenderingContext2D | null = null;
     try {
       canvas = document.createElement('canvas');
-      canvas.width = 16;
-      canvas.height = 9;
+      canvas.width = 32;
+      canvas.height = 18;
       ctx2d = canvas.getContext('2d', { willReadFrequently: true });
     } catch {
       return;
     }
     if (!ctx2d) return;
+    const startSteps = (): void => {
+      if (ambientStepTimerRef.current) return;
+      ambientStepTimerRef.current = window.setInterval(() => {
+        if (!ambientTargetRef.current) return;
+        const next = stepAmbientRgb(ambientNowRef.current || ambientTargetRef.current, ambientTargetRef.current, ambientFactorRef.current);
+        if (next.rgb !== ambientNowRef.current) {
+          ambientNowRef.current = next.rgb;
+          setAmbientRgb(next.rgb);
+        }
+        if (next.done) stopTimer();
+      }, AMBIENT_STEP_MS);
+    };
     const sample = (): void => {
       const v = videoRef.current;
       if (!v || v.readyState < 2 || v.paused || !ctx2d) return;
       try {
-        ctx2d.drawImage(v, 0, 0, 16, 9);
-        const data = ctx2d.getImageData(0, 0, 16, 9).data;
+        ctx2d.drawImage(v, 0, 0, 32, 18);
+        const data = ctx2d.getImageData(0, 0, 32, 18).data;
         let r = 0, g = 0, b = 0, n = 0;
         for (let i = 0; i < data.length; i += 16) {
           r += data[i]; g += data[i + 1]; b += data[i + 2]; n += 1;
         }
-        if (n > 0) setAmbientRgb(`${Math.round(r / n)}, ${Math.round(g / n)}, ${Math.round(b / n)}`);
+        if (!n) return;
+        const target = `${Math.round(r / n)}, ${Math.round(g / n)}, ${Math.round(b / n)}`;
+        if (!ambientTargetRef.current) {
+          ambientTargetRef.current = target;
+          ambientNowRef.current = target;
+          setAmbientRgb(target);
+          return;
+        }
+        // Reduced motion: jump straight to the sampled colour instead of gliding.
+        if (getThemeState().reducedMotion) {
+          ambientNowRef.current = target;
+          setAmbientRgb(target);
+          return;
+        }
+        if (target === ambientTargetRef.current) return;
+        ambientTargetRef.current = target;
+        startSteps();
       } catch {
-        // Cross-origin canvas without CORS — keep gentle accent fallback
-        setAmbientRgb('96, 120, 220');
+        // Cross-origin canvas without CORS — keep the gentle accent fallback
+        if (!ambientTargetRef.current) {
+          ambientTargetRef.current = '96, 120, 220';
+          ambientNowRef.current = '96, 120, 220';
+          setAmbientRgb(ambientNowRef.current);
+        }
       }
     };
     sample();
-    const tmr = window.setInterval(sample, 700);
-    return () => window.clearInterval(tmr);
+    const tmr = window.setInterval(sample, AMBIENT_SAMPLE_MS);
+    return () => {
+      window.clearInterval(tmr);
+      stopTimer();
+    };
   }, [videoCfg.ambientGlow, lowMemTv, playing, exoActive, iosAvActive]);
 
   /* Pre-warm adjacent Live TV HLS manifests only (never open extra live .ts streams on 1-connection IPTV accounts) */
@@ -4087,7 +4140,8 @@ export function Player({ req, onClose }: { req: PlayerRequest; onClose: () => vo
           aria-hidden="true"
           style={{
             boxShadow: `inset 0 0 110px 28px rgba(${ambientRgb}, 0.55)`,
-            background: `radial-gradient(ellipse at center, rgba(${ambientRgb}, 0.08) 45%, rgba(${ambientRgb}, 0.34) 100%)`
+            background: `radial-gradient(ellipse at center, rgba(${ambientRgb}, 0.08) 45%, rgba(${ambientRgb}, 0.34) 100%)`,
+            ...(typeof videoAspectStyle.transform === 'string' && videoAspectStyle.transform ? { transform: videoAspectStyle.transform, transformOrigin: typeof videoAspectStyle.transformOrigin === 'string' ? videoAspectStyle.transformOrigin : 'center center' } : null)
           }}
         />
       )}

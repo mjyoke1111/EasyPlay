@@ -347,6 +347,29 @@ test('StreamRacer default grace does not settle for fast 480p while a 1080p site
   assert.equal(res.winner?.host, 'slow-hd-http.example');
 });
 
+test('StreamRacer does not return a cached 480p winner while a current 1080p source is pending', async () => {
+  assert.ok(handle.ctx.racer);
+  const first = await handle.ctx.racer.race({
+    sites: [{ url: `${base}/site-http-sd`, host: 'cached-sd-upgrade.example' }],
+    cacheKey: 'test-cached-sd-upgrade',
+    allowLoopback: true
+  });
+  assert.equal(first.ok, true, first.error ?? 'race failed');
+  assert.equal(first.winner?.qualityHeight, 480);
+
+  const second = await handle.ctx.racer.race({
+    sites: [
+      { url: `${base}/site-http-sd`, host: 'cached-sd-upgrade.example' },
+      { url: `${base}/site-http-hd-slow`, host: 'slow-hd-http.example' }
+    ],
+    cacheKey: 'test-cached-sd-upgrade',
+    allowLoopback: true
+  });
+  assert.equal(second.ok, true, second.error ?? 'race failed');
+  assert.equal(second.winner?.qualityHeight, 1080, 'cached 480p must not short-circuit a reachable 1080p source');
+  assert.equal(second.winner?.host, 'slow-hd-http.example');
+});
+
 test('StreamRacer races multiple Chromium sites, picks highest quality, cleans up losers, caches, and honors sticky source', async (t) => {
   if (!hasBrowser) {
     t.skip('No Chromium-family binary found');
@@ -1986,6 +2009,32 @@ test('StreamRacer prioritizes 4K-first quality over fast 1080p, settles fast wit
     assert.equal(res4kSite.winner?.host, 'a-slow-4k.example');
     assert.equal(res4kSite.winner?.qualityHeight, 2160);
     assert.equal(res4kSite.winner?.qualityLabel, '4K');
+
+    // 2a-bis. A site advertising only maxHeight >= 2100 (no legacy has4k flag) is reserved and wins as 4K
+    const res4kByMaxHeight = await racer.race({
+      sites: [
+        { url: `${origin}/slow-4k`, host: 'a-slow-4k.example', maxHeight: 2160 },
+        { url: `${origin}/fast-1080`, host: 'z-fast-1080.example' }
+      ],
+      cacheKey: `4k-maxheight-wins-${Date.now()}`,
+      allowLoopback: true
+    });
+    assert.equal(res4kByMaxHeight.ok, true, res4kByMaxHeight.error ?? 'expected maxHeight 4K site win');
+    assert.equal(res4kByMaxHeight.winner?.qualityHeight, 2160);
+    assert.equal(res4kByMaxHeight.winner?.host, 'a-slow-4k.example');
+
+    // 2a-ter. An explicit maxQuality cap keeps the race at or below the cap
+    const resCapped = await racer.race({
+      sites: [
+        { url: `${origin}/slow-4k`, host: 'a-slow-4k.example', maxHeight: 2160 },
+        { url: `${origin}/fast-1080`, host: 'z-fast-1080.example' }
+      ],
+      maxQuality: 1080,
+      cacheKey: `quality-cap-1080-${Date.now()}`,
+      allowLoopback: true
+    });
+    assert.equal(resCapped.ok, true, resCapped.error ?? 'expected capped race');
+    assert.ok((resCapped.winner?.qualityHeight ?? 0) <= 1080, 'maxQuality cap must be honoured');
 
     // 2b. When a 4K addon delivers 2160p after ~450ms alongside a 20ms 1080p site, 4K addon wins
     const res4kAddon = await racer.race({

@@ -2,6 +2,18 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.12.1
+
+**Kids hub refresh, truly continuous catalog browsing, "Watch on" source chips, and quality-first cache fixes:**
+
+- **Kids hub (screenshot parity):** compact header with an accessible profile button instead of the bulky intro card; ordered **New Movies, New TV, Popular Movies, Popular TV**, **Channels** with real count + logo cards (name, country/group), **Studios**, wide **Film series**, **Top rated Movies/TV**, then an inline **All Movies** three-column phone grid. Rail cards show title, year, rating and certification. Family-safe filtering now runs on every page and every drill-down (category, studios, film series), with no 18/24/30-item caps and no duplicate rows.
+- **Continuous catalog browsing:** shared raw-cursor pager (`catalog-paging`) advances the source offset even when a filtered page yields nothing, so Kids rows skip a whole page of filtered titles without re-fetching it. Rails, list/grid, brand pages, anime genres/Classics/rated/new and search (progressive reveal) all paginate consistently on the server and in standalone mode. Old TVs without IntersectionObserver get a throttled scroll/resize/focus fallback.
+- **Title "Watch on" sources:** compact side-by-side poster and metadata (year, runtime, age, genres, cast, director, country) with the synopsis spanning below, a labelled **Play** button that still auto-picks the best quality, My list, Trailer and the existing actions. **Best / All-in-one / One server / Many servers** chips scroll in one row with true counts; each remaining provider appears under exactly one section chip; two columns on phones and five on TV; ten cards initially and **More** adds ten in place per chip. A card tap starts that exact provider (no index drift after filtering).
+- **Quality-first playback:** server and standalone races no longer return a cached 480p/720p winner while a reachable higher tier exists; Android native settle timers reschedule when a better candidate arrives; manual quality caps and favourite ordering are unchanged.
+- **Ambient cinema glow:** reads the same video frame 4×/s and glides the light in 50 ms steps (matching the upstream pacing), following the video zoom/pinch transform.
+- **Regional WARP routing:** optional user-configured WARP endpoint (host:port) with automatic fallback to the nearest reachable Cloudflare endpoint; existing HTTP/SOCKS regional proxy field remains. No bundled credentials or unsupported country picker.
+- **Build fix:** strict BYO Tizen builds again after the film-series feed exports were added to the Vite and esbuild fallback shims, with a new drift guard test pinning every `@easyplay/core` fallback-feed export.
+
 ## Unreleased
 
 - **Automatic Multi-Store Publishing (hard release rule):** every `v*` tag push now runs `release.yml` → `publish-stores` (`.github/workflows/publish-stores.yml` + `scripts/publish-stores.mjs`) after publishing GitHub Releases. It auto-updates **Scoop** (`mjyoke1111/scoop-bucket`), **Homebrew tap** (`mjyoke1111/homebrew-easyplay`), **Komi Store** topics + refresh, **Obtainium** badge/deep-link, and opens **WinGet** + **AppImageHub** PRs; optional credential-gated targets (**Docker Hub**, **AUR**, **Chocolatey**, **Google Play**) activate automatically when their secrets exist. Added Obtainium/Komi/WinGet/Homebrew/Scoop badges, package-manager install table, and full store matrix in [docs/PACKAGING.md](docs/PACKAGING.md).

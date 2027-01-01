@@ -9,7 +9,8 @@ import {
 import { isLowMemoryTv, getTvOverscan, setTvOverscan } from '../nav';
 import {
   AUDIO_DSP_DEFAULTS, BOOST_PRESETS, EQ_BAND_LABELS, EQ_PRESET_GAINS, EQ_PRESET_LABELS,
-  PICTURE_SLIDERS, VIDEO_DEFAULTS, VIDEO_PRESETS, VIDEO_PRESET_LABELS, effectiveEqGains,
+  LIGHT_SHIFT_MAX, LIGHT_SHIFT_MIN, LIGHT_SHIFT_STEP, PICTURE_SLIDERS, VIDEO_DEFAULTS, VIDEO_PRESETS, VIDEO_PRESET_LABELS,
+  effectiveEqGains, formatLightShift, normalizeLightShift,
   formatBoostLabel, loadAudioDsp, loadVideoEnhance, saveAudioDsp, saveVideoEnhance,
   type AudioDspConfig, type EqGains5, type EqPresetId, type VideoEnhanceConfig, type VideoPresetId
 } from '../player-dsp';
@@ -473,6 +474,17 @@ export function SettingsConnectionSection({
         extra={<button data-nav onClick={() => void api.warpLog().then((r) => setWarpLog(r.log || 'WARP has not run yet — its log appears here after a start.')).catch((err) => setWarpLog((err as Error).message))}>WARP log</button>}
       />
       <p className="muted small">WARP looks up Cloudflare through this DNS first. If WARP says it cannot connect, put your provider&apos;s DNS here (the router&apos;s status page has it).</p>
+      <InputRow
+        value={v('warpEndpoint')}
+        onChange={(val) => setV('warpEndpoint', val)}
+        placeholder="WARP route: host:port (empty = automatic, fastest reachable)"
+        onSave={() => void save({ warpEndpoint: v('warpEndpoint').trim() || '' })}
+      />
+      <p className="muted small">
+        Automatic routing uses Cloudflare&apos;s global WARP network. There is no supported country picker in WARP;
+        to prefer a region, enter one of Cloudflare&apos;s relay endpoints (host:port) above, or set a regional HTTP/SOCKS proxy in the field below.
+        A route that is unreachable falls back to the nearest working endpoint — the log shows which one was used.
+      </p>
       {warpLog && <pre className="logbox">{warpLog}</pre>}
 
       <div className="muted small" style={{ marginBottom: 8 }}>
@@ -1079,6 +1091,21 @@ export function SettingsPlayerSection({
           </div>
           {!lowMemTv && (
             <ToggleRow checked={videoCfg.ambientGlow} onChange={(on) => patchVideo({ ambientGlow: on })} label="Ambient cinema glow (soft backlight around video)" />
+          )}
+          {!lowMemTv && videoCfg.ambientGlow && (
+            <div className="p-range-row">
+              <div className="p-range-head">
+                <span>Light timing</span>
+                <button type="button" className="p-range-val" data-nav onClick={() => patchVideo({ lightShift: 0 })}>
+                  {formatLightShift(videoCfg.lightShift)}
+                </button>
+              </div>
+              <div className="p-range-ctrl">
+                <button type="button" className="p-range-step" data-nav aria-label="Hold the light back" onClick={() => patchVideo({ lightShift: normalizeLightShift(videoCfg.lightShift - LIGHT_SHIFT_STEP) })}>−</button>
+                <input data-nav="native" type="range" min={LIGHT_SHIFT_MIN} max={LIGHT_SHIFT_MAX} step={LIGHT_SHIFT_STEP} value={normalizeLightShift(videoCfg.lightShift)} onChange={(e) => patchVideo({ lightShift: normalizeLightShift(e.target.value) })} />
+                <button type="button" className="p-range-step" data-nav aria-label="Push the light forward" onClick={() => patchVideo({ lightShift: normalizeLightShift(videoCfg.lightShift + LIGHT_SHIFT_STEP) })}>+</button>
+              </div>
+            </div>
           )}
         </>
       )}

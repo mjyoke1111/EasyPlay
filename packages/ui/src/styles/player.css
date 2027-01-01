@@ -543,7 +543,6 @@ html.player-open .app > main .mobile-top {
   left: 0;
   pointer-events: none;
   z-index: 1;
-  transition: box-shadow 0.65s ease, background 0.65s ease;
 }
 .p-subs-secondary {
   top: 66px;

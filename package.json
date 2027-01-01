@@ -1,10 +1,10 @@
 {
   "name": "easyplay",
-  "version": "3.12.0",
+  "version": "3.12.1",
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "easyPLAY — any streaming site, a real player. Multi-platform media player for desktop, Samsung TV (Tizen), LG TV (webOS), Android, iOS and the web.",
+  "description": "easyPLAY \u2014 any streaming site, a real player. Multi-platform media player for desktop, Samsung TV (Tizen), LG TV (webOS), Android, iOS and the web.",
   "homepage": "https://mjyoke1111.github.io/EasyPlay",
   "repository": {
     "type": "git",
@@ -20,7 +20,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "build": "npm run build -w @easyplay/core && npm run build --workspaces --if-present",
+    "build": "npm run build --workspaces --if-present",
     "build:native": "node scripts/build-native.mjs",
     "test": "npm run test --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",

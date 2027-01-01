@@ -44,7 +44,8 @@ const ES2018_RUNTIME_CHECKS = [
   ['.matchAll(', /\.matchAll\s*\(/],
   ['.flatMap(', /\.flatMap\s*\(/],
   ['.replaceAll(', /\.replaceAll\s*\(/],
-  ['.at(', /\.at\s*\(/],
+  // `...at()` is a spread call of a minified identifier, not Array.prototype.at.
+  ['.at(', /(?<!\.)\.at\s*\(/],
   ['Object.fromEntries', /\bObject\.fromEntries\b/],
   ['Object.hasOwn', /\bObject\.hasOwn\b/],
   ['Promise.allSettled', /\bPromise\.allSettled\b/],

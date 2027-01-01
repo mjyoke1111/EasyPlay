@@ -9,7 +9,7 @@ import type { IosNativeBridge } from './tv-native';
 export type { StreamType };
 
 export type NativeIosBridge = IosNativeBridge;
-export interface WarpStatus { running: boolean; paired: boolean; socksUrl: string; httpUrl?: string; enabled?: boolean; warpBrowser?: boolean; }
+export interface WarpStatus { running: boolean; paired: boolean; socksUrl: string; httpUrl?: string; enabled?: boolean; warpBrowser?: boolean; warpEndpoint?: string; customEndpoint?: string; }
 
 export interface NativeAndroidBridge {
   isTv?: () => boolean;

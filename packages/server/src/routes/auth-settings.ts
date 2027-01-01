@@ -1,3 +1,4 @@
+import { normalizeWarpEndpoint } from '../warp';
 import type { Router } from 'express';
 import * as os from 'node:os';
 import {
@@ -51,7 +52,7 @@ const ALLOWED_SETTINGS_KEYS = new Set<string>([
   'introWindowEnd', 'autoplayNextEpisode', 'showAdult', 'hideOffline', 'downloadConnections', 'downloadsFolder', 'autoSubs',
   'autoSubsLang', 'smoothVideo', 'warpBrowser', 'maxQuality', 'siteRules', 'sitePlayerMode', 'traktClientId',
   'traktClientSecret', 'anilistClientId', 'malClientId', 'simklClientId', 'mdblistKey', 'mdblistLists',
-  'catalogAddons', 'warpDns', 'eventsOffered', 'accessPin', 'loadingStyle', 'showAddressBar',
+  'catalogAddons', 'warpDns', 'warpEndpoint', 'eventsOffered', 'accessPin', 'loadingStyle', 'showAddressBar',
   'cursorMode', 'cursorLook', 'cursorSize', 'swipeControls', 'autoPip', 'audioLanguage',
   'defaultVolumeBoost', 'defaultDialogBoost', 'defaultNightMode', 'defaultMonoAudio', 'defaultEqPreset', 'defaultVideoPreset', 'sitePlays', 'siteOrder', 'smartAutoPlay',
   'raceConcurrency', 'titleSources', 'theme', 'accent', 'uiDensity', 'reducedMotion',
@@ -291,6 +292,12 @@ export function mountAuthSettingsRoutes(r: Router, deps: RouteDeps): void {
     if (patch.debrid !== undefined) debrid.invalidateCache();
     if (patch.downloadConnections !== undefined) ctx.downloads.connections = Math.max(1, Math.min(8, Number(patch.downloadConnections) || 4));
     if (patch.warpDns !== undefined) ctx.warp.dns = String(patch.warpDns ?? '');
+    if (patch.warpEndpoint !== undefined) {
+      const rawEp = String(patch.warpEndpoint ?? '').trim();
+      if (rawEp && !normalizeWarpEndpoint(rawEp)) fail(400, 'warpEndpoint must be host:port (e.g. 162.159.192.1:2408)');
+      next.warpEndpoint = rawEp ? normalizeWarpEndpoint(rawEp) : undefined;
+      ctx.warp.customEndpoint = next.warpEndpoint ?? '';
+    }
     if (patch.downloadsFolder !== undefined) ctx.downloads.downloadsFolder = String(patch.downloadsFolder ?? '');
     if (patch.aioUrl !== undefined) { ctx.catalog.clearMemo(); deps.homeCache.clear(); }
     if (patch.mdblistKey !== undefined) ctx.mdblist?.clearCache();

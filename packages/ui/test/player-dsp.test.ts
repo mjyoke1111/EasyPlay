@@ -338,3 +338,41 @@ test('buildVideoCssFilter, gammaExponent, and sharpenMatrixValues synthesize GPU
   const sum = nums.reduce((acc, v) => acc + v, 0);
   assert.ok(Math.abs(sum - 1) < 0.005, `Kernel weights should sum to ~1, got ${sum}`);
 });
+
+test('ambient glow: glide easing steps toward the target and reports completion', async () => {
+  const dsp = await import('../src/player-dsp');
+  assert.equal(dsp.AMBIENT_SAMPLE_MS, 250);
+  assert.equal(dsp.AMBIENT_STEP_MS, 50);
+  let rgb = '0, 0, 0';
+  let steps = 0;
+  let done = false;
+  while (!done && steps < 60) {
+    const next = dsp.stepAmbientRgb(rgb, '200, 100, 50');
+    rgb = next.rgb;
+    done = next.done;
+    steps += 1;
+  }
+  assert.ok(steps > 1 && steps < 30, `expected multi-step glide, got ${steps}`);
+  assert.equal(rgb, '200, 100, 50');
+  const first = dsp.stepAmbientRgb('0, 0, 0', '200, 100, 50');
+  assert.equal(first.done, false);
+  assert.equal(first.rgb, '80, 40, 20');
+  assert.equal(dsp.stepAmbientRgb('96, 120, 220', '96, 120, 220').done, true);
+  assert.equal(dsp.stepAmbientRgb('', '96, 120, 220').rgb, '96, 120, 220');
+});
+
+test('ambient Light timing shifts glide pacing and normalizes the stored value', async () => {
+  const dsp = await import('../src/player-dsp');
+  assert.equal(dsp.normalizeLightShift(0), 0);
+  assert.equal(dsp.normalizeLightShift(123), 100, 'rounded to the 50 ms step grid');
+  assert.equal(dsp.normalizeLightShift(99999), 2000, 'clamped to +2 s');
+  assert.equal(dsp.normalizeLightShift(-99999), -3000, 'clamped to -3 s');
+  assert.equal(dsp.normalizeLightShift('nope'), 0);
+  assert.equal(dsp.formatLightShift(0), '0');
+  assert.equal(dsp.formatLightShift(250), '+0.25 s');
+  assert.equal(dsp.formatLightShift(-1000), '-1.00 s');
+  assert.equal(dsp.ambientStepFactorForShift(0), 0.4);
+  assert.ok(dsp.ambientStepFactorForShift(2000) > 0.4, 'positive pushes the light forward');
+  assert.ok(dsp.ambientStepFactorForShift(-3000) < 0.4, 'negative holds the light back');
+  assert.ok(dsp.ambientStepFactorForShift(-99999) >= 0.15);
+});

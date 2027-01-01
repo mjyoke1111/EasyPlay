@@ -1176,3 +1176,75 @@ test('wave2: sortStreamCandidatesBest ranks tier first and rankEntries ignores r
     false
   );
 });
+
+test('standalone race re-races instead of returning cached 480p when a 1080p site is reachable', async () => {
+  const g = globalThis as unknown as { fetch: typeof fetch; window?: unknown };
+  const origFetch = g.fetch;
+  const origWindow = g.window;
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  g.window = {
+    setTimeout: (fn: () => void, ms: number) => {
+      const t = setTimeout(fn, ms);
+      (t as { unref?: () => void }).unref?.();
+      timers.push(t);
+      return t;
+    },
+    clearTimeout: (t: ReturnType<typeof setTimeout>) => clearTimeout(t)
+  };
+  g.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const makeRes = (status: number, body: string) =>
+      ({ ok: status >= 200 && status < 300, status, text: async () => body }) as unknown as Response;
+    if (url.includes('cached-sd.example/e')) {
+      return makeRes(200, '<html><video src="https://cdn.cached-sd.example/master.m3u8"></video></html>');
+    }
+    if (url === 'https://cdn.cached-sd.example/master.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=854x480\n480.m3u8\n');
+    }
+    if (url === 'https://cdn.cached-sd.example/480.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:1800.0,\nseg.ts\n#EXT-X-ENDLIST\n');
+    }
+    if (url.includes('delay-hd.example/e')) {
+      return await new Promise<Response>((resolve) => {
+        const t = setTimeout(() => resolve(makeRes(200, '<html><video src="https://cdn.delay-hd.example/master.m3u8"></video></html>')), 600);
+        (t as { unref?: () => void }).unref?.();
+        timers.push(t);
+        init?.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(makeRes(404, '')); }, { once: true });
+      });
+    }
+    if (url === 'https://cdn.delay-hd.example/master.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080\n1080.m3u8\n');
+    }
+    if (url === 'https://cdn.delay-hd.example/1080.m3u8') {
+      return makeRes(200, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:1800.0,\nseg.ts\n#EXT-X-ENDLIST\n');
+    }
+    return makeRes(404, '');
+  }) as typeof fetch;
+  try {
+    const first = (await handleRaceRoutes('/api/site/race', 'POST', {
+      cacheKey: 'sa-cached-sd-upgrade',
+      sites: [{ url: 'https://cached-sd.example/e', host: 'cached-sd.example' }]
+    })) as { ok: boolean; winner?: { host: string; qualityHeight: number } };
+    assert.equal(first.ok, true);
+    assert.equal(first.winner?.qualityHeight, 480);
+
+    const t2 = Date.now();
+    const second = (await handleRaceRoutes('/api/site/race', 'POST', {
+      cacheKey: 'sa-cached-sd-upgrade',
+      sites: [
+        { url: 'https://cached-sd.example/e', host: 'cached-sd.example' },
+        { url: 'https://delay-hd.example/e', host: 'delay-hd.example' }
+      ]
+    })) as { ok: boolean; winner?: { host: string; qualityHeight: number } };
+    const elapsed = Date.now() - t2;
+    assert.equal(second.ok, true);
+    assert.notEqual(second.winner?.via, undefined);
+    assert.equal(second.winner?.qualityHeight, 1080, 'cached 480p must not short-circuit a reachable 1080p site');
+    assert.equal(second.winner?.host, 'delay-hd.example');
+    assert.ok(elapsed >= 450, `must wait for the delayed 1080p site, took ${elapsed}ms`);
+  } finally {
+    for (const t of timers) clearTimeout(t);
+    g.fetch = origFetch;
+    g.window = origWindow;
+  }
+});

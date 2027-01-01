@@ -498,6 +498,12 @@ test('standalone catalogCast enriches missing portraits cleanly and fast catalog
           thumbnail: { source: 'https://upload.wikimedia.org/liam.jpg' }
         }), { status: 200 });
       }
+      if (decoded.includes('/brands/disney/movie-1.json')) {
+        return new Response(JSON.stringify([
+          { id: 'tt0000001', name: 'Brand One', type: 'movie', year: '2001' },
+          { id: 'tt0000002', name: 'Brand Two', type: 'movie', year: '2002' }
+        ]), { status: 200 });
+      }
       if (decoded.includes('v3-cinemeta.strem.io/catalog/movie/imdbRating.json')) {
         return new Response(JSON.stringify({
           metas: [
@@ -529,6 +535,17 @@ test('standalone catalogCast enriches missing portraits cleanly and fast catalog
 
     const classics = await handleCatalogRoutes('/api/catalog/movie/list', 'GET', new URLSearchParams('extra=classics'), {}, stubDeps) as Array<{ id: string }>;
     assert.ok(classics.some((t) => t.id === 'tt0068646'), 'classics catalog should include pre-2005 classic titles');
+
+    // Brand feed windows: brand=<id>/<kind> with skip%100 -> page N.
+    const brandRes = await handleCatalogRoutes('/api/catalog/movie/list', 'GET', new URLSearchParams('extra=brand=disney/movie'), {}, stubDeps) as Array<{ id: string }>;
+    assert.equal(brandRes.length, 2);
+    assert.equal(brandRes[0]?.id, 'tt0000001');
+
+    const brandPage2 = await handleCatalogRoutes('/api/catalog/movie/list', 'GET', new URLSearchParams('extra=brand=disney/movie&skip=100'), {}, stubDeps) as Array<{ id: string }>;
+    assert.equal(brandPage2.length, 0, 'page 2 uses a different window and is empty here');
+
+    const brandUnaligned = await handleCatalogRoutes('/api/catalog/movie/list', 'GET', new URLSearchParams('extra=brand=disney/movie&skip=50'), {}, stubDeps) as Array<{ id: string }>;
+    assert.equal(brandUnaligned.length, 0, 'unaligned skip returns nothing instead of repeating page 1');
   } finally {
     if (prevFetchDesc) Object.defineProperty(globalThis, 'fetch', prevFetchDesc);
     else delete (globalThis as Record<string, unknown>).fetch;

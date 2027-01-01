@@ -112,6 +112,8 @@ export interface AppSettings {
   profiles?: UserProfile[];
   activeProfileId?: string;
   warpDns?: string;
+  /** Optional Cloudflare WARP endpoint host:port chosen by the user; empty = automatic. */
+  warpEndpoint?: string;
   eventsOffered?: boolean;
   accessPin?: string;
   loadingStyle?: 'spinner' | 'cats';

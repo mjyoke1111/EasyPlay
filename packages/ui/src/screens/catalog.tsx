@@ -373,7 +373,7 @@ export function Platform({ id }: { id: string }): JSX.Element {
   }, [movies, series, activeBrand, brands, group]);
 
   const loadMore = useCallback((): void => {
-    if (brand || loading || loadingMore || done || all.length >= 1000) return;
+    if (brand || loading || loadingMore || done || all.length >= 5000) return;
     const gen = genRef.current;
     setLoadingMore(true);
     void Promise.all([
@@ -395,7 +395,7 @@ export function Platform({ id }: { id: string }): JSX.Element {
       .finally(() => { if (gen === genRef.current) setLoadingMore(false); });
   }, [brand, loading, loadingMore, done, all.length, id, skip, movies, series]);
 
-  useInfiniteSentinel(sentinelRef, !brand && !done && all.length > 0 && all.length < 1000, loadMore);
+  useInfiniteSentinel(sentinelRef, !brand && !done && all.length > 0 && all.length < 5000, loadMore);
 
   if (isSeriesList) {
     return (
@@ -468,7 +468,7 @@ export function Platform({ id }: { id: string }): JSX.Element {
       <div className="poster-grid">
         {all.map((t) => <PosterCard key={t.id + t.type} t={t} />)}
       </div>
-      {!brand && !done && all.length > 0 && all.length < 1000 && (
+      {!brand && !done && all.length > 0 && all.length < 5000 && (
         <div ref={sentinelRef} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
           {loadingMore ? 'Loading more…' : ''}
         </div>

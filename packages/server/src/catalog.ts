@@ -78,6 +78,10 @@ function animeOffsets(extra: string): number[] {
   return [skip, skip + 20, skip + 40];
 }
 
+function animeSkipOf(extra: string): number {
+  return Number(/skip=(\d+)/.exec(extra)?.[1] ?? 0);
+}
+
 function filterClassics(list: CatalogTitle[], maxYear = 2000): CatalogTitle[] {
   return list.filter((t) => {
     const y = Number((YEAR_4_RE.exec(t.year || t.released || '') ?? [])[1] ?? 0);
@@ -1060,34 +1064,120 @@ export class CatalogService {
     return [...out.values()];
   }
 
+  private animePagedCache = new Map<string, {
+    at: number; items: CatalogTitle[]; seen: Set<string>; rawOffset: number; exhausted: boolean; inflight: Promise<void> | null;
+  }>();
+
+  /** Fixed-size Classics result set (rating+trending+popular up to 2005), paged by index. */
+  private animeClassicsCache = new Map<string, { at: number; items: CatalogTitle[] }>();
+
+  /** One upstream Kitsu page (20 entries) starting at a RAW offset. */
+  private async kitsuPage(catalog: string, skip: number): Promise<Array<Record<string, unknown>>> {
+    const text = await this.get(`${KITSU}/catalog/anime/${catalog}${skip ? (catalog.includes('/') ? '&skip=' : '/skip=') + skip : ''}.json`);
+    if (!text) return [];
+    try {
+      return (JSON.parse(text).metas ?? []) as Array<Record<string, unknown>>;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Paged Kitsu catalog. Kitsu pages are fixed 20-entry raw windows; `skip` is
+   * an index into the filtered, deduplicated list we assemble from those raw
+   * windows. The state remembers how many raw entries were consumed, so
+   * successive calls (even concurrent ones) never re-read or overlap a window
+   * and can continue past the previous cap.
+   */
+  private async animePaged(catalog: string, skip: number, fromYear = 0, maxYear = 0): Promise<CatalogTitle[]> {
+    const key = `${catalog}|${fromYear}|${maxYear}`;
+    const now = Date.now();
+    let entry = this.animePagedCache.get(key);
+    if (!entry || now - entry.at > 600_000) {
+      entry = { at: now, items: [], seen: new Set(), rawOffset: 0, exhausted: false, inflight: null };
+      this.animePagedCache.set(key, entry);
+      if (this.animePagedCache.size > 64) this.animePagedCache.delete(this.animePagedCache.keys().next().value as string);
+    }
+    const state = entry;
+    const want = skip + 50;
+    const pump = async (): Promise<void> => {
+      // Fetch up to two raw windows per pass, advancing rawOffset by exactly the
+      // windows consumed. A short (or empty) window marks the upstream end.
+      let pages = 0;
+      while (state.items.length < want && !state.exhausted && pages < 4) {
+        const windowStart = state.rawOffset;
+        const metas = await this.kitsuPage(catalog, windowStart);
+        state.rawOffset += 20;
+        pages += 1;
+        if (metas.length < 20) state.exhausted = true;
+        if (metas.length === 0) break;
+        for (const o of metas) {
+          const imdb = String(o.imdb_id ?? '');
+          if (!imdb.startsWith('tt')) continue;
+          const year = Number(/(\d{4})/.exec(String(o.releaseInfo ?? ''))?.[1] ?? 0);
+          if (fromYear && year < fromYear) continue;
+          if (maxYear && !(year > 0 && year <= maxYear)) continue;
+          if (state.seen.has(imdb)) continue;
+          const t = parseCinemetaMeta(o, String(o.type) === 'movie' ? 'movie' : 'series');
+          t.id = imdb;
+          t.anime = true;
+          if (!this.isReleased(t)) continue;
+          state.seen.add(imdb);
+          state.items.push(t);
+        }
+        if (state.rawOffset > 4000) state.exhausted = true;
+      }
+      state.at = Date.now();
+    };
+    // Serialize pumps per cache entry so concurrent callers share work and never
+    // fetch the same raw window twice.
+    while (state.inflight) await state.inflight;
+    if (state.items.length < want && !state.exhausted) {
+      state.inflight = pump();
+      try { await state.inflight; } finally { state.inflight = null; }
+    }
+    return state.items.slice(skip, skip + 50);
+  }
+
   animeGenre(genre: string, sort = 'popular', extra = ''): Promise<CatalogTitle[]> {
     const clean = ANIME_GENRES.find((g) => g.toLowerCase() === genre.trim().toLowerCase());
     if (!clean) return Promise.resolve([]);
     const g = clean.replace(/ /g, '-');
-    const offsets = animeOffsets(extra);
-    if (sort === 'new') return this.kitsu(`kitsu-anime-airing/genre=${g}`, offsets, new Date().getFullYear() - 1);
-    if (sort === 'rated') return this.kitsu(`kitsu-anime-rating/genre=${g}`, offsets);
-    if (sort === 'classics') return this.kitsu(`kitsu-anime-popular/genre=${g}`, [0, 40, 60, 80, 100]).then((all) => filterClassics(all, 2005));
-    return this.kitsu(`kitsu-anime-popular/genre=${g}`, offsets);
+    const skip = Number(/skip=(\d+)/.exec(extra)?.[1] ?? 0);
+    if (sort === 'new') return this.animePaged(`kitsu-anime-airing/genre=${g}`, skip, new Date().getFullYear() - 1);
+    if (sort === 'rated') return this.animePaged(`kitsu-anime-rating/genre=${g}`, skip);
+    if (sort === 'classics') return this.animePaged(`kitsu-anime-popular/genre=${g}`, skip, 0, 2005);
+    return this.animePaged(`kitsu-anime-popular/genre=${g}`, skip);
   }
 
-  animeTrending(extra = ''): Promise<CatalogTitle[]> { return this.kitsu('kitsu-anime-trending', animeOffsets(extra)); }
-  animeNew(extra = ''): Promise<CatalogTitle[]> { return this.kitsu('kitsu-anime-airing', animeOffsets(extra), new Date().getFullYear() - 1); }
-  animePopular(extra = ''): Promise<CatalogTitle[]> { return this.kitsu('kitsu-anime-popular', animeOffsets(extra)); }
-  animeRated(extra = ''): Promise<CatalogTitle[]> { return this.kitsu('kitsu-anime-rating', animeOffsets(extra)); }
-  async animeClassics(_extra = ''): Promise<CatalogTitle[]> {
-    const pages = await Promise.allSettled([
-      this.kitsu('kitsu-anime-rating', [0, 20, 40, 60]),
-      this.kitsu('kitsu-anime-trending', [0, 50, 100]),
-      this.kitsu('kitsu-anime-popular', [0, 20, 40])
-    ]);
-    const seen = new Map<string, CatalogTitle>();
-    for (const r of pages) {
-      if (r.status === 'fulfilled') {
-        for (const t of filterClassics(r.value, 2005)) if (t.id && !seen.has(t.id)) seen.set(t.id, t);
+  animeTrending(extra = ''): Promise<CatalogTitle[]> { return this.animePaged('kitsu-anime-trending', animeSkipOf(extra)); }
+  animeNew(extra = ''): Promise<CatalogTitle[]> { return this.animePaged('kitsu-anime-airing', animeSkipOf(extra), new Date().getFullYear() - 1); }
+  animePopular(extra = ''): Promise<CatalogTitle[]> { return this.animePaged('kitsu-anime-popular', animeSkipOf(extra)); }
+  animeRated(extra = ''): Promise<CatalogTitle[]> { return this.animePaged('kitsu-anime-rating', animeSkipOf(extra)); }
+  async animeClassics(extra = ''): Promise<CatalogTitle[]> {
+    const skip = animeSkipOf(extra);
+    const key = 'animeClassics';
+    const at = Date.now();
+    let entry = this.animeClassicsCache.get(key);
+    if (!entry || at - entry.at > 600_000) {
+      const pages = await Promise.allSettled([
+        this.kitsu('kitsu-anime-rating', [0, 20, 40, 60]),
+        this.kitsu('kitsu-anime-trending', [0, 50, 100]),
+        this.kitsu('kitsu-anime-popular', [0, 20, 40])
+      ]);
+      const seen = new Map<string, CatalogTitle>();
+      for (const r of pages) {
+        if (r.status === 'fulfilled') {
+          for (const t of filterClassics(r.value, 2005)) if (t.id && !seen.has(t.id)) seen.set(t.id, t);
+        }
       }
+      entry = {
+        at,
+        items: [...seen.values()].sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0))
+      };
+      this.animeClassicsCache.set(key, entry);
     }
-    return [...seen.values()].sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
+    return entry.items.slice(skip, skip + 50);
   }
 
   async isAnime(imdb: string): Promise<boolean> {

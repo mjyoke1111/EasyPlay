@@ -51,6 +51,34 @@ const WARP_ENDPOINTS = [
 ];
 const PORT_WAIT_MS = 18000;
 
+/**
+ * Bundled WARP routing is Cloudflare's anycast network: it has no supported
+ * country picker, so "auto" probes every known Cloudflare WARP endpoint and
+ * uses the fastest reachable one. A specific route is a user-configured
+ * preference — a custom Cloudflare WARP endpoint (host:port); regional HTTP or
+ * SOCKS proxies are set separately in Settings. Neither is bundled, and a
+ * configured route that fails is reported rather than silently replaced.
+ */
+export function normalizeWarpEndpoint(input: unknown): string {
+  const raw = String(input ?? '').trim().toLowerCase();
+  if (!raw || raw.length > 120) return '';
+  // Hostname or IPv4 followed by :port (IPv6 literals stay out of warp.conf).
+  const m = /^([a-z0-9]([a-z0-9.-]*[a-z0-9])?):(\d{1,5})$/.exec(raw);
+  if (!m) return '';
+  const port = Number(m[3]);
+  if (!Number.isFinite(port) || port < 1 || port > 65535) return '';
+  return raw;
+}
+
+/** Endpoints to try: saved endpoint, user custom endpoint, then the built-in pool. */
+export function warpCandidateEndpoints(preferred = '', customEndpoint = ''): string[] {
+  const custom = normalizeWarpEndpoint(customEndpoint);
+  const pool = custom ? [custom, ...WARP_ENDPOINTS] : [...WARP_ENDPOINTS];
+  return [...new Set([preferred, ...pool].filter(Boolean))];
+}
+
+
+
 interface WarpRegResponse {
   id?: string;
   account?: { id?: string };
@@ -66,6 +94,7 @@ export interface WarpStatus {
   paired: boolean;
   socksUrl: string;
   httpUrl?: string;
+  customEndpoint?: string;
 }
 
 export interface WarpStartResult {
@@ -79,6 +108,8 @@ export class WarpService {
   private child: ChildProcess | null = null;
   private running = false;
   dns = '';
+  /** Optional user-configured Cloudflare WARP endpoint host:port; empty = auto. */
+  customEndpoint = '';
 
   constructor(
     dataDir: string,
@@ -106,7 +137,13 @@ export class WarpService {
   }
 
   status(): WarpStatus {
-    return { running: this.running, paired: fs.existsSync(this.confPath), socksUrl: SOCKS_URL, httpUrl: HTTP_URL };
+    return {
+      running: this.running,
+      paired: fs.existsSync(this.confPath),
+      socksUrl: SOCKS_URL,
+      httpUrl: HTTP_URL,
+      customEndpoint: normalizeWarpEndpoint(this.customEndpoint) || undefined
+    };
   }
 
   private async resolveApiIp(): Promise<string> {
@@ -322,7 +359,7 @@ export class WarpService {
 
     let preferred = '';
     try { preferred = fs.readFileSync(this.endpointPath, 'utf8').trim(); } catch { /* none yet */ }
-    const candidates = [...new Set([preferred, ...WARP_ENDPOINTS].filter(Boolean))];
+    const candidates = warpCandidateEndpoints(preferred, this.customEndpoint);
     // Probe every endpoint at once and try the fastest reachable ones first (worst case ~1.5s instead of ~1 min).
     const probed = await Promise.all(candidates.map(async (ep) => ({ ep, ms: await this.probeEndpoint(ep) })));
     const reachable = probed.filter((p) => Number.isFinite(p.ms)).sort((a, b) => a.ms - b.ms).map((p) => p.ep);

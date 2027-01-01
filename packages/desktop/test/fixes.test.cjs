@@ -1218,7 +1218,7 @@ test('ep:servers never re-clicks active server, prefers 4K unselected q/s, gates
 
   const mockElectron = {
     app: Object.assign(new EventEmitter(), {
-      isPackaged: false, name: 'easyPLAY', getVersion: () => '3.12.0',
+      isPackaged: false, name: 'easyPLAY', getVersion: () => '3.12.1',
       commandLine: { appendSwitch() {} }, disableHardwareAcceleration() {},
       requestSingleInstanceLock: () => true, setAsDefaultProtocolClient() {},
       whenReady: () => new Promise(() => {}), getPath: () => os.tmpdir(), quit() {}, exit() {}

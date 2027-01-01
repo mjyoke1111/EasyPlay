@@ -29,10 +29,19 @@ export function SeriesRail({
       .catch(() => { if (alive) setItems([]); });
     return () => { alive = false; };
   }, [platform]);
-  const visible = useMemo(
-    () => (items ?? []).filter((b) => !genre || b.genre === genre).slice(0, limit),
-    [items, genre, limit]
+  // `limit` is the initial batch size; Load more always appends beyond it.
+  const initialCount = limit > 0 ? limit : 24;
+  const [visibleCount, setVisibleCount] = useState(initialCount);
+  useEffect(() => { setVisibleCount(initialCount); }, [platform, genre, initialCount]);
+  const matching = useMemo(
+    () => (items ?? []).filter((b) => !genre || b.genre === genre),
+    [items, genre]
   );
+  const visible = useMemo(
+    () => matching.slice(0, visibleCount),
+    [matching, visibleCount]
+  );
+  const hasMore = visible.length < matching.length;
   if (items && visible.length === 0) return null;
   return (
     <section className="film-series-section">
@@ -61,6 +70,11 @@ export function SeriesRail({
             <span className="film-series-name">{b.name}</span>
           </button>
         ))}
+        {hasMore && (
+          <button type="button" data-nav className="chipbtn" onClick={() => setVisibleCount((n) => n + 24)}>
+            Load more
+          </button>
+        )}
       </ScrollRow>
     </section>
   );

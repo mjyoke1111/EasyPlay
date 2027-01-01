@@ -224,3 +224,17 @@ components:
 - **Don't** apply rainbow gradient fills (`bg-clip-text` / gradient `<text>`) to `easyPLAY` or section headlines.
 - **Don't** add white glossy top-half reflection rectangles to buttons or cards.
 - **Don't** ship duplicate, broken, or filename-mangled SVG badges.
+
+## Interaction Notes — Carousel, Swipe Rows & Filter Chips
+
+Adapted patterns (layout and behaviour only, no copied code) from the live references reviewed for the 3.12.1 catalog work:
+
+- **hover.dev (cards & image reveals):** the useful idea is that the card frame stays still and only the *content layer* responds. Applied here as a 1px hairline + 2px crimson focus ring on the whole source card, never a lift/scale of the card itself, so poster grids on TV and phone keep a stable hit target.
+- **bencho.dev (pill / segmented controls):** one-row horizontal filter chips with the active chip filled in ink-on-canvas and every other chip neutral hairline; counts live inside the chip label (`Best (12)`, `All-in-one (3)`) instead of a second badge row. Chips scroll horizontally instead of wrapping to a second line, which keeps the "Watch on" header aligned at any width.
+- **Carousel / rail behaviour (both references):** rows never page by replacing items — they append. A rail shows a fixed number of poster cards, an end sentinel or an explicit **More** triggers the next slice in place, and skeleton placeholders occupy only the incoming slots. The first card is preloaded; later cards load lazily.
+
+Rules for these components:
+
+- **Rail cards:** poster, title, year · rating, and age badge are always visible on the card (no badges hidden behind hover, because TV has no hover).
+- **Source cards:** favicon + one-line host + single-line address, heart and mirror asterisk only when applicable; the selected card uses the crimson outline. Ten cards render first; **More (N)** appends ten more without resetting scroll position.
+- **Motion:** the only ambient motion in playback is the picture-derived glow, and it follows the existing `prefers-reduced-motion` rule — 250 ms sampling and 50 ms glide steps, adjustable with **Light timing** (−3 s … +2 s, 50 ms steps) so users can compensate for their TV's panel latency.

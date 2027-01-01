@@ -885,13 +885,14 @@ export const api = {
     refresh: (id: string) => post<{ channelCount: number }>(`/api/iptv/playlists/${id}/refresh`),
     refreshAll: () => post<{ refreshed: number; channels: number; playlists: IptvPlaylist[] }>('/api/iptv/refresh-all', {}),
     remove: (id: string) => del(`/api/iptv/playlists/${id}`),
-    channels: (playlistId: string, opts?: { q?: string; group?: string; language?: string; country?: string; show?: string; limit?: number }) => {
+    channels: (playlistId: string, opts?: { q?: string; group?: string; language?: string; country?: string; show?: string; limit?: number; offset?: number }) => {
       const p = buildQuery({ playlistId });
       if (opts?.q) p.set('q', opts.q);
       if (opts?.group) p.set('group', opts.group);
       if (opts?.language) p.set('language', opts.language);
       if (opts?.country) p.set('country', opts.country);
       if (opts?.show) p.set('show', opts.show);
+      if (opts?.offset && opts.offset > 0) p.set('offset', String(opts.offset));
       p.set('limit', String(opts?.limit ?? 20000));
       return get<{ groups: string[]; languages: string[]; countries?: string[]; countryCounts?: Record<string, number>; channels: IptvChannel[]; total: number; hidden: number; workingCount?: number; check: { running: boolean; tested: number; total: number; offline: number } }>(`/api/iptv/channels?${p}`);
     },

@@ -4,8 +4,8 @@ import { navigate, toast, useRoute } from '../store';
 import { PosterCard } from './catalog-cards';
 import { BackHeader, FilterSortBar, ScrollTopButton, filterSortItems, useInfiniteSentinel, useScrollTop, type SortKey } from './shared';
 import { isKidSafeTitle, type CatalogTitle } from '@easyplay/core';
+import { loadCatalogPage, mergeCatalogItems } from './catalog-paging';
 
-const MAX_ITEMS = 1000;
 const peekListInitial = (t: string, ex: string): CatalogTitle[] | undefined =>
   peekCache<CatalogTitle[]>(catalogListCachePath(t, ex, 0), true) ??
   (ex.startsWith('person=') ? peekCache<CatalogTitle[]>(catalogListCachePath(t, ex, 0, false, true), true) : undefined);
@@ -120,18 +120,21 @@ export function ListGrid(): JSX.Element {
   }, [scopeKey]);
 
   const fetchPage = useCallback((from: number, curItems: CatalogTitle[]): void => {
-    if (from >= MAX_ITEMS) {
-      setDone(true);
-      setLoading(false);
-      return;
-    }
     const gen = genRef.current;
     const reqScope = scopeKey;
     setLoading(true);
-    void api.catalog.list(type, extra, from)
-      .then((more): Promise<void> | void => {
+    void loadCatalogPage<CatalogTitle>({
+      cursor: from,
+      existing: curItems,
+      keyOf: (x) => `${x.type}:${x.id}`,
+      accept: kidsOnly ? (x) => isKidSafeTitle(x) : undefined,
+      want: 50,
+      fetchPage: (skip) => api.catalog.list(type, extra, skip),
+      isCancelled: () => gen !== genRef.current
+    })
+      .then((res): Promise<void> | void => {
         if (gen !== genRef.current) return;
-        if (!more.length) {
+        if (res.loadedPages === 0 || (res.cursor === from && !res.items.length && from === 0)) {
           if (
             from === 0 &&
             isPerson &&
@@ -167,21 +170,22 @@ export function ListGrid(): JSX.Element {
           return;
         }
         setLoadedScope(reqScope);
-        const seen = new Set(curItems.map((x) => x.id));
-        const fresh = more.filter((m) => !seen.has(m.id));
-        const merged = [...curItems, ...fresh].slice(0, MAX_ITEMS);
-        setItems(merged);
-        if (!fresh.length || merged.length >= MAX_ITEMS) setDone(true);
-        setSkip(from + more.length);
+        if (res.items.length) {
+          setItems((prev) => mergeCatalogItems(prev, res.items, (x) => `${x.type}:${x.id}`));
+          setSkip(res.cursor);
+        } else {
+          setSkip(res.cursor);
+          if (res.done) setDone(true);
+        }
+        if (res.done) setDone(true);
       })
       .catch((err) => {
         if (gen !== genRef.current) return;
-        setLoadedScope(reqScope);
         toast((err as Error).message, 'error');
-        setDone(true);
+        /* keep done=false so the sentinel offers a retry instead of stopping at the error */
       })
       .finally(() => { if (gen === genRef.current) setLoading(false); });
-  }, [type, extra, scopeKey]);
+  }, [type, extra, scopeKey, kidsOnly, isPerson, label]);
 
   useEffect(() => {
     genRef.current += 1;
@@ -207,7 +211,7 @@ export function ListGrid(): JSX.Element {
         .then((more) => {
           if (gen !== genRef.current || !more.length) return;
           setLoadedScope(scopeKey);
-          setItems(more.slice(0, MAX_ITEMS));
+          setItems(mergeCatalogItems([], more, (x) => `${x.type}:${x.id}`));
           setSkip(more.length);
         })
         .catch(() => undefined);

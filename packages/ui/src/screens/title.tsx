@@ -8,7 +8,8 @@ import { openPlayer, toast, navigate, ui } from '../store';
 import { t as tr, tt } from '../i18n';
 import { IconPlay, IconRestart, IconCheck, IconAdd, IconMovies, IconShare, IconServers } from '../icons';
 import { PosterCard } from './catalog-cards';
-import { SiteCard, hostOfSite, SiteKindChips, siteKindOf as classifySiteKind, type SiteItem } from '../components/SiteCard';
+import { SiteCard, hostOfSite, type SiteItem } from '../components/SiteCard';
+import { buildSourceChips, nextShowLimit, visibleSourceCount, SITES_SHOWN } from './source-kinds';
 import { AddIndexCard, goBack, lsGet, lsSet, openSafeExternalUrl, useBackClose } from './shared';
 import {
   extractProviderOptions, filterAndSortStreams, formatEpisodeAirDate, pickHighestResStream, sortStreamCandidatesBest, streamQualityBucket, youtubeEmbedUrl
@@ -70,6 +71,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   const [inList, setInList] = useState(() => Boolean(peekCache<MyListItem[]>('/api/mylist', true)?.some((m) => m.key === id || m.id === id)));
   const [links, setLinks] = useState<DeeplinkSite[]>(() => initLinks ?? []);
   const [kindFilter, setKindFilter] = useState<string>('best');
+  const [showLimit, setShowLimit] = useState<number>(SITES_SHOWN);
   const openPerson = useCallback((personName: string, photo?: string): void => {
     if (!personName) return;
     if (photo) seedPersonPhoto(personName, photo);
@@ -566,26 +568,82 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     const raw = (t.anime ? catalogSites.anime : catalogSites[t.type === 'movie' ? 'movies' : 'tv']) ?? [];
     const nonIndex = raw.filter((s) => !s.index && !linked.has(hostOfSite(s.url)));
     const filtered = nonIndex.some((s) => s.health !== 'dead') ? nonIndex.filter((s) => s.health !== 'dead') : nonIndex;
-    return rankEntries(filtered, (s) => hostOfSite(s.url), (s) => s.url, (s) => s.health === 'challenged', activeOrder, favHosts, sitePrefs.plays).slice(0, 16);
+    return rankEntries(filtered, (s) => hostOfSite(s.url), (s) => s.url, (s) => s.health === 'challenged', activeOrder, favHosts, sitePrefs.plays);
   }, [t, links, catalogSites, activeOrder, favHosts, sitePrefs.plays]);
 
-  const kindOfLink = useCallback((l: DeeplinkSite): string => {
-    const host = cleanHost(l.host);
-    const meta = siteMetaMap.get(host) ?? siteMetaMap.get(`~${siteStem(host)}`);
-    return classifySiteKind(meta ?? {});
-  }, [siteMetaMap]);
-  const linkKindCounts = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const l of rankedLinks) {
-      const k = kindOfLink(l);
-      counts[k] = (counts[k] ?? 0) + 1;
+  type SourceCardEntry = {
+    key: string; host: string; url: string; group?: string; direct: boolean; favorited: boolean;
+    kind: 'direct' | 'search';
+    directIndex: number;
+    searchIndex: number;
+    link?: DeeplinkSite;
+    site?: SiteItem;
+    name: string;
+  };
+
+  const sourceEntries = useMemo<SourceCardEntry[]>(() => {
+    const out: SourceCardEntry[] = [];
+    rankedLinks.forEach((l, i) => {
+      const c = cleanHost(l.host);
+      const stem = siteStem(c);
+      const meta = siteMetaMap.get(c) ?? siteMetaMap.get(`~${stem}`);
+      out.push({
+        key: `d:${l.host}:${l.url}`,
+        host: l.host,
+        url: l.url,
+        group: meta?.group,
+        direct: true,
+        favorited: Boolean(favHosts.get(l.url) ?? favHosts.get(c)),
+        kind: 'direct',
+        directIndex: i,
+        searchIndex: -1,
+        link: l,
+        name: meta?.name ?? l.host
+      });
+    });
+    rankedMore.forEach((sm, i) => {
+      const c = hostOfSite(sm.url);
+      out.push({
+        key: `s:${sm.url}`,
+        host: sm.name,
+        url: sm.url,
+        group: sm.group,
+        direct: false,
+        favorited: Boolean(favHosts.get(sm.url) ?? favHosts.get(c)),
+        kind: 'search',
+        directIndex: -1,
+        searchIndex: i,
+        site: sm,
+        name: sm.name
+      });
+    });
+    return out;
+  }, [rankedLinks, rankedMore, siteMetaMap, favHosts]);
+
+  const feedGroupOrder = useMemo(() => {
+    const row = (t?.anime ? catalogSites.anime : catalogSites[t?.type === 'movie' ? 'movies' : 'tv']) ?? [];
+    const seen: string[] = [];
+    for (const sm of row) {
+      const g = (sm.group || '').trim();
+      if (g && seen.indexOf(g) < 0) seen.push(g);
     }
-    return counts;
-  }, [rankedLinks, kindOfLink]);
-  const filteredLinks = useMemo(() => {
-    if (kindFilter === 'best') return rankedLinks;
-    return rankedLinks.filter((l) => kindOfLink(l) === kindFilter);
-  }, [rankedLinks, kindFilter, kindOfLink]);
+    return seen;
+  }, [catalogSites, t?.anime, t?.type]);
+
+  const sourceChips = useMemo(() => buildSourceChips(sourceEntries, feedGroupOrder), [sourceEntries, feedGroupOrder]);
+  const activeChip = useMemo(
+    () => sourceChips.find((c) => c.id === kindFilter) ?? sourceChips[0] ?? { id: 'best', label: 'Best', items: [] as SourceCardEntry[] },
+    [sourceChips, kindFilter]
+  );
+  const visibleSources = useMemo(
+    () => activeChip.items.slice(0, visibleSourceCount(activeChip.items.length, showLimit)),
+    [activeChip, showLimit]
+  );
+
+  useEffect(() => {
+    setKindFilter('best');
+    setShowLimit(SITES_SHOWN);
+  }, [id, t?.id]);
 
   const commitMove = useCallback(async (orderToSave?: string[]): Promise<void> => {
     const order = orderToSave ?? draftOrder;
@@ -1454,131 +1512,138 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
             <div className="t-pills">
               {t.year && <span className="t-pill">{t.year}</span>}
               {t.rating && (t.id.startsWith('tt') ? <span className="imdb-badge"><b>IMDb</b> {t.rating}</span> : <span className="t-pill star">★ {t.rating}</span>)}
-              {t.rt && <span className="t-pill">🍅 {t.rt}</span>}
-              {t.metascore && <span className="t-pill">MC {t.metascore}</span>}
-              {mdbRatings?.items?.filter((r) => {
-                if (r.source === 'IMDb' && t.rating) return false;
-                if (r.source === 'RT' && t.rt) return false;
-                if (r.source === 'Metacritic' && t.metascore) return false;
-                return true;
-              }).map((r) => (
-                <span key={r.source} className="t-pill mdb-pill" title={`MDBList · ${r.source}`}>
-                  <b>{r.source}</b> {r.value ?? r.score}
-                </span>
-              ))}
               {t.ageRating && <span className="age-badge">{t.ageRating}</span>}
               {t.runtime && <span className="t-pill">{t.runtime}</span>}
+              {t.rt && <span className="t-pill">🍅 {t.rt}</span>}
+              {t.metascore && <span className="t-pill">MC {t.metascore}</span>}
               {t.anime && <span className="t-pill">Anime</span>}
-              {t.genres.split(' · ').filter(Boolean).map((g) => <span key={g} className="t-pill">{g}</span>)}
             </div>
-            {t.overview && <p className="t-ov">{t.overview}</p>}
-            {(t.director || t.writer || t.country || t.awards) && (
+            {t.genres.split(' · ').filter(Boolean).length > 0 && (
+              <div className="t-genres">
+                {t.genres.split(' · ').filter(Boolean).map((g) => <span key={g} className="t-pill">{g}</span>)}
+              </div>
+            )}
+            {(t.director || t.writer || t.country || t.awards || displayPeople.length > 0) && (
               <div className="t-credits">
                 {t.director && <span><b>Director</b> {t.director}</span>}
                 {t.writer && <span><b>Writer</b> {t.writer}</span>}
-                {t.country && <span><b>From</b> {t.country}</span>}
+                {displayPeople.length > 0 && <span><b>Cast</b> {displayPeople.slice(0, 4).map((p) => p.name).join(', ')}</span>}
+                {t.country && <span><b>Country</b> {t.country}</span>}
                 {t.awards && <span><b>Awards</b> {t.awards}</span>}
               </div>
             )}
-            <div className="t-actions">
-              <button className="play-fab" data-nav onClick={primaryPlay} title="Play"><IconPlay size={26} /></button>
-              {nextEp ? (
-                <button className="t-listbtn primary" data-nav onClick={() => playEpisode(nextEp.number, nextEp.season)}>
-                  <IconPlay size={18} /><span>{`Next · S${nextEp.season}E${nextEp.number}`}</span>
+          </div>
+        </div>
+        <div className="t-hero-detail">
+          {t.overview && <p className="t-ov">{t.overview}</p>}
+          {mdbRatings?.items?.filter((r) => {
+            if (r.source === 'IMDb' && t.rating) return false;
+            if (r.source === 'RT' && t.rt) return false;
+            if (r.source === 'Metacritic' && t.metascore) return false;
+            return true;
+          }).map((r) => (
+            <span key={r.source} className="t-pill mdb-pill" title={`MDBList · ${r.source}`}>
+              <b>{r.source}</b> {r.value ?? r.score}
+            </span>
+          ))}
+          <div className="t-actions">
+            <button className="t-listbtn primary t-play-btn" data-nav onClick={primaryPlay} title="Play best quality automatically">
+              <IconPlay size={18} />
+              <span>{t.type === 'series' && episode ? `Play S${season}E${episode}` : 'Play'}</span>
+            </button>
+            {nextEp ? (
+              <button className="t-listbtn" data-nav onClick={() => playEpisode(nextEp.number, nextEp.season)}>
+                <IconPlay size={18} /><span>{`Next · S${nextEp.season}E${nextEp.number}`}</span>
+              </button>
+            ) : continueEntry && (continueEntry.position > 0 || continueEntry.pageUrl || continueEntry.siteUrl) ? (
+              <>
+                <button className="t-listbtn" data-nav onClick={() => resumeOrRestart(false)}>
+                  <IconPlay size={18} />
+                  <span>{`Resume${t.type === 'series' && continueEntry.season && continueEntry.episode ? ` S${continueEntry.season}E${continueEntry.episode}` : ''}`}</span>
                 </button>
-              ) : continueEntry && (continueEntry.position > 0 || continueEntry.pageUrl || continueEntry.siteUrl) ? (
-                <>
-                  <button className="t-listbtn primary" data-nav onClick={() => resumeOrRestart(false)}>
-                    <IconPlay size={18} />
-                    <span>{`Resume${t.type === 'series' && continueEntry.season && continueEntry.episode ? ` S${continueEntry.season}E${continueEntry.episode}` : ''}${hostOfSite(continueEntry.siteUrl || continueEntry.pageUrl || '') ? ` on ${hostOfSite(continueEntry.siteUrl || continueEntry.pageUrl || '')}` : ''}`}</span>
-                  </button>
-                  <button className="t-listbtn" data-nav onClick={() => resumeOrRestart(true)}>
-                    <IconRestart size={18} /><span>Restart</span>
-                  </button>
-                </>
-              ) : null}
-              {(chainSites.length > 0 || streamAddons.length > 0 || hasDebrid) && (
-                <button className="t-listbtn" data-nav onClick={openStreamPicker} title="Pick stream source">
-                  <IconServers size={18} /><span>Sources</span>
+                <button className="t-listbtn" data-nav onClick={() => resumeOrRestart(true)}>
+                  <IconRestart size={18} /><span>Restart</span>
                 </button>
-              )}
+              </>
+            ) : null}
+            <button
+              className="t-listbtn"
+              data-nav
+              title="My list"
+              onClick={() =>
+                void api.mylist.toggle({ id: t.id, name: t.name, type: t.type, poster: t.poster, year: t.year })
+                  .then((out) => { setInList(out.added); toast(out.added ? 'Added to My list' : 'Removed from My list', 'ok'); })
+                  .catch((err) => toast((err as Error).message, 'error'))
+              }
+            >
+              {inList ? <IconCheck size={18} /> : <IconAdd size={18} />}
+              <span>{inList ? 'In My list' : 'My list'}</span>
+            </button>
+            {t.trailer && (
               <button
                 className="t-listbtn"
                 data-nav
-                title="My list"
-                onClick={() =>
-                  void api.mylist.toggle({ id: t.id, name: t.name, type: t.type, poster: t.poster, year: t.year })
-                    .then((out) => { setInList(out.added); toast(out.added ? 'Added to My list' : 'Removed from My list', 'ok'); })
-                    .catch((err) => toast((err as Error).message, 'error'))
-                }
-              >
-                {inList ? <IconCheck size={18} /> : <IconAdd size={18} />}
-                <span>{inList ? 'In My list' : 'My list'}</span>
-              </button>
-              <button
-                className={`t-listbtn ${isTitleWatched ? 'is-watched' : ''}`}
-                data-nav
-                title={isTitleWatched ? 'Mark unwatched' : 'Mark watched'}
                 onClick={() => {
-                  if (t.type === 'series' && !episode && eps.length) { void toggleSeasonWatched(); return; }
-                  void toggleWatchedState(
-                    t.type === 'series' && episode ? season : undefined,
-                    t.type === 'series' && episode ? episode : undefined,
-                    t.type === 'series' && episode ? `${t.name} S${season}E${episode}` : t.name
-                  );
+                  const raw = String(t.trailer ?? '').trim();
+                  const watchUrl = /^https?:\/\//i.test(raw)
+                    ? raw
+                    : `https://www.youtube.com/watch?v=${encodeURIComponent(raw)}`;
+                  const embedUrl = youtubeEmbedUrl(raw);
+                  if (embedUrl) {
+                    setTrailerModal({ embedUrl, watchUrl });
+                    return;
+                  }
+                  if (!openSafeExternalUrl(watchUrl)) toast('Invalid trailer link', 'error');
                 }}
+                title={tr('title.trailer')}
               >
-                <IconCheck size={18} />
-                <span>
-                  {t.type === 'series' && !episode
-                    ? (allSeasonWatched ? `S${season} watched` : `Mark S${season} watched`)
-                    : (isTitleWatched ? 'Watched' : 'Mark watched')}
-                </span>
+                <IconMovies size={18} /><span>{tr('title.trailer')}</span>
               </button>
-              {t.trailer && (
-                <button
-                  className="t-listbtn"
-                  data-nav
-                  onClick={() => {
-                    const raw = String(t.trailer ?? '').trim();
-                    const watchUrl = /^https?:\/\//i.test(raw)
-                      ? raw
-                      : `https://www.youtube.com/watch?v=${encodeURIComponent(raw)}`;
-                    const embedUrl = youtubeEmbedUrl(raw);
-                    if (embedUrl) {
-                      setTrailerModal({ embedUrl, watchUrl });
-                      return;
-                    }
-                    if (!openSafeExternalUrl(watchUrl)) toast('Invalid trailer link', 'error');
-                  }}
-                  title={tr('title.trailer')}
-                >
-                  <IconMovies size={18} /><span>{tr('title.trailer')}</span>
-                </button>
-              )}
-              <button
-                className="t-listbtn"
-                data-nav
-                title="Share title"
-                onClick={() => {
-                  const shareUrl = window.location.href;
-                  const nav = navigator as Navigator & { share?: (d: { title?: string; url?: string }) => Promise<void> };
-                  if (nav.share) void nav.share({ title: t.name, url: shareUrl }).catch(() => undefined);
-                  else void copyText(shareUrl).then((ok) => toast(ok ? 'Title link copied' : shareUrl, ok ? 'ok' : 'info'));
-                }}
-              >
-                <IconShare size={18} /><span>Share</span>
+            )}
+            {(chainSites.length > 0 || streamAddons.length > 0 || hasDebrid) && (
+              <button className="t-listbtn" data-nav onClick={openStreamPicker} title="Pick stream source">
+                <IconServers size={18} /><span>Sources</span>
               </button>
-              {rankedLinks.length > 0 && (
-                <span className="t-hint muted small">▶ {rankedLinks.length} site{rankedLinks.length === 1 ? '' : 's'} ready — pick one below, or press play</span>
-              )}
-              {(dvFallbackActive || sizeCapGb > 0) && (
-                <span className="stream-tags" style={{ marginLeft: 4 }}>
-                  {dvFallbackActive && <span className="stag stag-hdr" title="Smart Auto-Play Profile: Avoid Dolby Vision / HDR10 Fallback active">HDR10 Fallback</span>}
-                  {sizeCapGb > 0 && <span className="stag stag-size" title={`Smart Auto-Play Profile: capping preferred streams at ${sizeCapGb} GB`}>≤ {sizeCapGb} GB</span>}
-                </span>
-              )}
-            </div>
+            )}
+            <button
+              className={`t-listbtn ${isTitleWatched ? 'is-watched' : ''}`}
+              data-nav
+              title={isTitleWatched ? 'Mark unwatched' : 'Mark watched'}
+              onClick={() => {
+                if (t.type === 'series' && !episode && eps.length) { void toggleSeasonWatched(); return; }
+                void toggleWatchedState(
+                  t.type === 'series' && episode ? season : undefined,
+                  t.type === 'series' && episode ? episode : undefined,
+                  t.type === 'series' && episode ? `${t.name} S${season}E${episode}` : t.name
+                );
+              }}
+            >
+              <IconCheck size={18} />
+              <span>
+                {t.type === 'series' && !episode
+                  ? (allSeasonWatched ? `S${season} watched` : `Mark S${season} watched`)
+                  : (isTitleWatched ? 'Watched' : 'Mark watched')}
+              </span>
+            </button>
+            <button
+              className="t-listbtn"
+              data-nav
+              title="Share title"
+              onClick={() => {
+                const shareUrl = window.location.href;
+                const nav = navigator as Navigator & { share?: (d: { title?: string; url?: string }) => Promise<void> };
+                if (nav.share) void nav.share({ title: t.name, url: shareUrl }).catch(() => undefined);
+                else void copyText(shareUrl).then((ok) => toast(ok ? 'Title link copied' : shareUrl, ok ? 'ok' : 'info'));
+              }}
+            >
+              <IconShare size={18} /><span>Share</span>
+            </button>
+            {(dvFallbackActive || sizeCapGb > 0) && (
+              <span className="stream-tags" style={{ marginLeft: 4 }}>
+                {dvFallbackActive && <span className="stag stag-hdr" title="Smart Auto-Play Profile: Avoid Dolby Vision / HDR10 Fallback active">HDR10 Fallback</span>}
+                {sizeCapGb > 0 && <span className="stag stag-size" title={`Smart Auto-Play Profile: capping preferred streams at ${sizeCapGb} GB`}>≤ {sizeCapGb} GB</span>}
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -1718,10 +1783,24 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
           </>
         )}
 
-        {rankedLinks.length > 0 && (
+        {(sourceEntries.length > 0 || rankedLinks.length > 0) && (
           <>
             <div className="row-title"><h2>{tr('title.watchOn')}</h2><span className="muted small">pick any — skips dead sites automatically</span></div>
-            <SiteKindChips total={rankedLinks.length} counts={linkKindCounts} active={kindFilter} onChange={setKindFilter} />
+            <div className="chip-row source-chip-row" role="tablist" aria-label="Source groups">
+              {sourceChips.map((chip) => (
+                <button
+                  key={chip.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeChip.id === chip.id}
+                  data-nav
+                  className={activeChip.id === chip.id ? 'chipbtn on' : 'chipbtn'}
+                  onClick={() => { setKindFilter(chip.id); setShowLimit(SITES_SHOWN); }}
+                >
+                  {chip.label} ({chip.items.length})
+                </button>
+              ))}
+            </div>
             {movingStem && (
               <div className="move-banner">
                 <span>Moving <b>{movingStem}</b> — use ← / → or click a position, Enter to save, Esc to cancel</span>
@@ -1729,72 +1808,75 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                 <button data-nav onClick={cancelMove}>Cancel</button>
               </div>
             )}
-            <div className={t.type === 'series' ? 'row' : 'site-grid'}>
-              {filteredLinks.slice(0, 14).map((l, i) => {
-                const c = cleanHost(l.host);
-                const stem = siteStem(c);
-                const meta = siteMetaMap.get(c) ?? siteMetaMap.get(`~${stem}`);
-                const fk = favHosts.get(l.url) ?? favHosts.get(c);
+            <div className="source-grid">
+              {visibleSources.map((entry) => {
+                if (entry.kind === 'direct' && entry.link) {
+                  const l = entry.link;
+                  const c = cleanHost(l.host);
+                  const stem = siteStem(c);
+                  const meta = siteMetaMap.get(c) ?? siteMetaMap.get(`~${stem}`);
+                  const fk = favHosts.get(l.url) ?? favHosts.get(c);
+                  return (
+                    <SiteCard
+                      key={entry.key}
+                      s={{
+                        name: meta?.name ?? l.host, url: l.url,
+                        tags: meta?.tags?.length ? meta.tags : l.challenged ? ['Human check'] : undefined,
+                        mirrors: meta?.mirrors, pick: meta?.pick ?? l.stable,
+                        badge: l.has4k ? '4K' : l.stable ? 'Direct' : undefined
+                      }}
+                      picked={entry.directIndex === 0 && !movingStem}
+                      moving={movingStem === stem}
+                      favorited={Boolean(fk)}
+                      favKey={fk}
+                      onFavoriteChange={() => void api.favorites.list().then(setFavorites).catch(() => undefined)}
+                      onMove={() => { setMovingStem(stem); setDraftOrder([...new Set(rankedLinks.map((x) => siteStem(x.host)))]); }}
+                      onResetOrder={savedOrder.length ? () => void api.sitesPrefs.setOrder(orderKind, [])
+                        .then((res) => { setSitePrefs((p) => ({ ...p, order: res.order })); toast('Custom site order reset', 'ok'); })
+                        .catch((err) => toast((err as Error).message, 'error')) : undefined}
+                      onOpen={() => {
+                        if (movingStem) {
+                          if (stem === movingStem) void commitMove();
+                          else setDraftOrder((prev) => {
+                            const base = prev ? [...prev] : [...new Set(rankedLinks.map((x) => siteStem(x.host)))];
+                            const without = base.filter((s) => s !== movingStem);
+                            const idx = without.indexOf(stem);
+                            if (idx < 0) without.push(movingStem); else without.splice(idx, 0, movingStem);
+                            return without;
+                          });
+                          return;
+                        }
+                        const rankIdx = entry.directIndex;
+                        if (desktop) startChainFrom(rankIdx); else void startWebChain(rankIdx);
+                      }}
+                      onOpenMirror={(mUrl) => void watchOn({ host: l.host, url: mUrl })}
+                    />
+                  );
+                }
+                const sm = entry.site!;
+                const fk = favHosts.get(sm.url) ?? favHosts.get(hostOfSite(sm.url));
                 return (
                   <SiteCard
-                    key={l.host}
-                    s={{
-                      name: meta?.name ?? l.host, url: l.url,
-                      tags: meta?.tags?.length ? meta.tags : l.challenged ? ['Human check'] : undefined,
-                      mirrors: meta?.mirrors, pick: meta?.pick ?? l.stable,
-                      badge: l.has4k ? '4K' : l.stable ? 'Direct' : undefined
-                    }}
-                    picked={i === 0 && !movingStem}
-                    moving={movingStem === stem}
+                    key={entry.key}
+                    s={sm}
                     favorited={Boolean(fk)}
                     favKey={fk}
                     onFavoriteChange={() => void api.favorites.list().then(setFavorites).catch(() => undefined)}
-                    onMove={() => { setMovingStem(stem); setDraftOrder([...new Set(rankedLinks.map((x) => siteStem(x.host)))]); }}
-                    onResetOrder={savedOrder.length ? () => void api.sitesPrefs.setOrder(orderKind, [])
-                      .then((res) => { setSitePrefs((p) => ({ ...p, order: res.order })); toast('Custom site order reset', 'ok'); })
-                      .catch((err) => toast((err as Error).message, 'error')) : undefined}
-                    onOpen={() => {
-                      if (movingStem) {
-                        if (stem === movingStem) void commitMove();
-                        else setDraftOrder((prev) => {
-                          const base = prev ? [...prev] : [...new Set(rankedLinks.map((x) => siteStem(x.host)))];
-                          const without = base.filter((s) => s !== movingStem);
-                          const idx = without.indexOf(stem);
-                          if (idx < 0) without.push(movingStem); else without.splice(idx, 0, movingStem);
-                          return without;
-                        });
-                        return;
-                      }
-                      const rankIdx = rankedLinks.findIndex((x) => x.host === l.host);
-                      const chainIdx = rankIdx >= 0 ? rankIdx : i;
-                      if (desktop) startChainFrom(chainIdx); else void startWebChain(chainIdx);
-                    }}
-                    onOpenMirror={(mUrl) => void watchOn({ host: l.host, url: mUrl })}
+                    onOpen={() => (desktop ? startChainFrom(rankedLinks.length + entry.searchIndex) : void startWebChain(rankedLinks.length + entry.searchIndex))}
+                    onOpenMirror={(mUrl, mName) => searchOnSite({ ...sm, url: mUrl, name: mName })}
                   />
                 );
               })}
-            </div>
-          </>
-        )}
-
-        {rankedMore.length > 0 && (
-          <>
-            <div className="row-title"><h2>Search on other sites</h2><span className="muted small">types “{t.name}” into the site and plays it</span></div>
-            <div className={t.type === 'series' ? 'row' : 'site-grid'}>
-              {rankedMore.map((s, j) => {
-                const fk = favHosts.get(s.url) ?? favHosts.get(hostOfSite(s.url));
-                return (
-                  <SiteCard
-                    key={s.url}
-                    s={s}
-                    favorited={Boolean(fk)}
-                    favKey={fk}
-                    onFavoriteChange={() => void api.favorites.list().then(setFavorites).catch(() => undefined)}
-                    onOpen={() => (desktop ? startChainFrom(rankedLinks.length + j) : void startWebChain(rankedLinks.length + j))}
-                    onOpenMirror={(mUrl, mName) => searchOnSite({ ...s, url: mUrl, name: mName })}
-                  />
-                );
-              })}
+              {visibleSources.length < activeChip.items.length && (
+                <button
+                  type="button"
+                  className="site-card source-more-card"
+                  data-nav
+                  onClick={() => setShowLimit((n) => nextShowLimit(activeChip.items.length, n))}
+                >
+                  <span className="sn">More ({activeChip.items.length - visibleSources.length}) ›</span>
+                </button>
+              )}
             </div>
           </>
         )}
