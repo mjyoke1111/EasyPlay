@@ -6,6 +6,7 @@ import {
   siteStem, cleanHost, MOVIE_GENRES, TV_GENRES, ANIME_GENRES, cinemetaExtra,
   languagesForCountry, platformsForCountry, parseCinemetaMeta, parseCinemetaList,
   parseTmdbAddonList, parseBrandTitle, parseIntroDb, parseAniSkip, rankDeeplinks, rankPersonFallbackTitles,
+  isKidSafeTitle,
   BUNDLED_FALLBACK_DEEPLINKS, DEEPLINK_MIRRORS, COLLECTION_MIRRORS, FILM_SERIES_MIRRORS,
   LANGUAGE_BASE_MIRRORS, BRAND_BASE_MIRRORS, isSiteVerified4k
 } from '@easyplay/core';
@@ -214,7 +215,7 @@ export class CatalogService {
   fetchCached(fullUrl: string, keep = true, force = false, opts?: { allowLoopback?: boolean }): Promise<string | null> {
     return this.get(fullUrl, keep, force, opts);
   }
-  clearMemo(): void { this.memo.clear(); this.parsedCache.clear(); this.searchCache.clear(); this.freshCache.clear(); this.pagedFilteredCache.clear(); }
+  clearMemo(): void { this.memo.clear(); this.parsedCache.clear(); this.searchCache.clear(); this.freshCache.clear(); this.pagedFilteredCache.clear(); this.kidsPagedCache.clear(); }
   clearFailedCache(): void { this.failedAt.clear(); }
   clearDeeplinks(): void { this.deeplinks = null; this.deeplinksAt = 0; }
   searchTitles(titles: CatalogTitle[], query: string, limit = 50): CatalogTitle[] { return searchCatalogTitles(titles, query, limit); }
@@ -233,6 +234,9 @@ export class CatalogService {
     }
     for (const [k, at] of this.failedAt) {
       if (now - at >= FAILURE_COOLDOWN_MS) { this.failedAt.delete(k); removed += 1; }
+    }
+    for (const [k, v] of this.kidsPagedCache) {
+      if (now - v.createdAt >= MEMO_MS) { this.kidsPagedCache.delete(k); removed += 1; }
     }
     return removed;
   }
@@ -473,6 +477,139 @@ export class CatalogService {
     return page;
   }
 
+  private kidsPagedCache = new Map<string, {
+    createdAt: number; at: number; items: CatalogTitle[]; seen: Set<string>; prefixPage: number; prefixDone: boolean;
+    suffixSkip: number; suffixDone: boolean; inflight: Promise<void> | null; transientFailed: boolean;
+  }>();
+
+  /** One fixed-size `kidstitles/<type>` brand window (100 raw titles), or null when unavailable. */
+  private async fetchKidsBrandWindow(type: 'movie' | 'series', pageNum: number, force = false): Promise<{ items: CatalogTitle[]; rawCount: number } | null> {
+    const brandPath = `kidstitles/${type}`;
+    const urls = BRAND_BASE_MIRRORS.map((base) => `${base}${brandPath}-${pageNum}.json`);
+    const text = force && urls.length
+      ? await this.get(urls[0], true, true) // bypass memo + failure cooldown for the one retry
+      : await this.getMirror(urls, true);
+    if (!text) return null;
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      let arr: unknown[] | null = null;
+      if (Array.isArray(parsed)) arr = parsed;
+      else if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { titles?: unknown }).titles)) {
+        arr = (parsed as { titles: unknown[] }).titles;
+      }
+      if (!arr) return null;
+      return {
+        items: arr.map((x) => parseBrandTitle(x as Record<string, unknown>)).filter((t): t is CatalogTitle => t !== null),
+        rawCount: arr.length
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Unbounded Kids stream: curated `kidstitles/<type>` brand windows first,
+   * then the large Family catalog. Pages are slices of one append-only,
+   * deduplicated list so the raw `skip` cursor is stable across the seam.
+   * A missing later brand window simply ends the prefix; a missing first
+   * window is retryable instead of becoming a false end.
+   */
+  private async kidsPage(type: 'movie' | 'series', skip: number, country: string): Promise<CatalogTitle[]> {
+    const key = `kids:${type}:${country}:${this.aio.base()}`;
+    const now = Date.now();
+    let entry = this.kidsPagedCache.get(key);
+    if (!entry || now - entry.createdAt > MEMO_MS) {
+      entry = {
+        createdAt: now, at: now, items: [], seen: new Set(), prefixPage: 1, prefixDone: false,
+        suffixSkip: 0, suffixDone: false, inflight: null, transientFailed: false
+      };
+      this.kidsPagedCache.set(key, entry);
+      if (this.kidsPagedCache.size > 32) this.kidsPagedCache.delete(this.kidsPagedCache.keys().next().value as string);
+    }
+    const state = entry;
+    const PAGE_SIZE = 100;
+    const MAX_KIDS_ITEMS = 20_000;
+    if (skip >= MAX_KIDS_ITEMS) return []; // safety cap is a finite end, not retryable
+    const MAX_WINDOWS_PER_PASS = 40;
+    const want = skip + PAGE_SIZE;
+    const append = (list: CatalogTitle[], safeTail: boolean): void => {
+      for (const t of list) {
+        if (!t.id) continue;
+        const k = `${t.type}:${t.id}`;
+        if (state.seen.has(k) || !this.isReleased(t)) continue;
+        if (safeTail && !isKidSafeTitle(t, type === 'series')) continue;
+        state.seen.add(k);
+        state.items.push(t);
+      }
+    };
+    let budgetStopped = false;
+    const pump = async (): Promise<void> => {
+      state.transientFailed = false;
+      budgetStopped = false;
+      let windows = 0;
+      while (state.items.length < want && !(state.prefixDone && state.suffixDone) && windows < MAX_WINDOWS_PER_PASS) {
+        if (!state.prefixDone) {
+          windows += 1;
+          let win = await this.fetchKidsBrandWindow(type, state.prefixPage);
+          if (!win && state.prefixPage > 1) {
+            // One immediate retry separates a one-off mirror blip from the
+            // confirmed end of the finite curated window set.
+            win = await this.fetchKidsBrandWindow(type, state.prefixPage, true);
+          }
+          if (!win) {
+            if (state.prefixPage === 1) {
+              state.transientFailed = true;
+              break;
+            }
+            state.prefixDone = true;
+            continue;
+          }
+          append(win.items, false);
+          if (win.rawCount < 100) state.prefixDone = true;
+          state.prefixPage += 1;
+          continue;
+        }
+        windows += 1;
+        const suffixExtra = state.suffixSkip > 0 ? `genre=Family&skip=${state.suffixSkip}` : 'genre=Family';
+        let page: CatalogTitle[] | null = null;
+        try {
+          page = await this.list(type, suffixExtra, country);
+        } catch {
+          state.transientFailed = true;
+          break;
+        }
+        if (!page) {
+          state.transientFailed = true;
+          break;
+        }
+        if (page.length === 0) {
+          state.suffixDone = true;
+          break;
+        }
+        state.suffixSkip += page.length;
+        append(page, true);
+      }
+      if (windows >= MAX_WINDOWS_PER_PASS && state.items.length < want && !(state.prefixDone && state.suffixDone)) {
+        budgetStopped = true;
+      }
+      state.at = Date.now();
+    };
+    while (state.inflight) {
+      try { await state.inflight; } catch { /* retried below */ }
+    }
+    if (state.items.length < want && !(state.prefixDone && state.suffixDone)) {
+      const run = pump();
+      state.inflight = run;
+      try { await run; } finally { state.inflight = null; }
+    }
+    state.at = Date.now();
+    const page = state.items.slice(skip, skip + PAGE_SIZE);
+    if ((state.transientFailed || budgetStopped) && page.length === 0) {
+      throw new Error('Kids catalog temporarily unavailable');
+    }
+    return page;
+  }
+
   async list(type: 'movie' | 'series', extra: string, country = '', opts?: { fastOnly?: boolean }): Promise<CatalogTitle[] | null> {
     const skip = Number(/(?:^|&)skip=(\d+)$/.exec(extra)?.[1] ?? 0);
     const rest = extra.replace(/(?:^|&)skip=\d+$/, '');
@@ -507,6 +644,11 @@ export class CatalogService {
       );
       if (page === null) throw new Error('Catalog temporarily unavailable');
       return page;
+    }
+    if (rest === 'kids' || rest.startsWith('kids=')) {
+      const spec = rest.startsWith('kids=') ? rest.slice(5).split('&')[0] : '';
+      const kidsType: 'movie' | 'series' = spec === 'series' ? 'series' : spec === 'movie' ? 'movie' : type;
+      return this.kidsPage(kidsType, skip, country);
     }
     if (rest.startsWith('brand=')) {
       const brandRows = await this.brandPage(extra);
@@ -691,6 +833,37 @@ export class CatalogService {
       return page;
     }
     const mapped = cinemetaExtra(type, genreExtra);
+    if (!sortFn) {
+      const page = await this.filteredPaged(
+        `cinemeta:genre:${type}:${rest}:${country}`,
+        skip,
+        async (rawSkip) => {
+          const pageExtra = `${mapped}${rawSkip ? `${mapped ? '&' : ''}skip=${rawSkip}` : ''}`;
+          const url = `${CINEMETA}/catalog/${type}/top${pageExtra ? '/' + pageExtra : ''}.json`;
+          const read = (text: string | null): { items: CatalogTitle[]; rawCount: number } | null => {
+            if (!text) return null;
+            try {
+              const parsed = JSON.parse(text) as { metas?: unknown } | null;
+              if (!parsed || !Array.isArray(parsed.metas)) return null;
+              return { items: parseCinemetaList(text, type), rawCount: parsed.metas.length };
+            } catch {
+              return null;
+            }
+          };
+          let text = await this.get(url, true);
+          if (!text) return null;
+          let out = read(text);
+          if (out) return out;
+          // A CDN/gateway HTML 200 may have been cached as a "successful"
+          // response. Refetch once with force instead of pinning the bad body.
+          text = await this.get(url, true, true);
+          out = read(text);
+          return out;
+        }
+      );
+      if (page === null) throw new Error('Catalog temporarily unavailable');
+      return page;
+    }
     const text = await this.get(`${CINEMETA}/catalog/${type}/top${mapped ? '/' + mapped : ''}.json`, true);
     if (!text) throw new Error('Catalog temporarily unavailable');
     let parsedRows: CatalogTitle[] | null = null;
@@ -1256,6 +1429,7 @@ export class CatalogService {
     const state = entry;
     const pageSize = opts?.pageSize ?? 50;
     const want = skip + pageSize;
+    const PLAIN_WINDOWS_PER_PASS = 40;
     const SORT_WINDOWS_PER_PASS = 20;
     let stoppedEarly = false;
     const takePage = (res: { items: CatalogTitle[]; rawCount: number; rawSignature?: string }, into: CatalogTitle[]): boolean => {
@@ -1276,7 +1450,12 @@ export class CatalogService {
     };
     const pumpPlain = async (): Promise<void> => {
       state.transientFailed = false;
-      while (!state.exhausted && state.items.length < want) {
+      let used = 0;
+      // A deep skip must not walk an unbounded number of upstream windows in
+      // one request. Stop at the same bounded-pass scale as sorted sources;
+      // the next retry continues from the cached raw offset.
+      while (!state.exhausted && state.items.length < want && used < PLAIN_WINDOWS_PER_PASS) {
+        used += 1;
         const res = await fetchWindow(state.rawOffset);
         if (!res) { state.transientFailed = true; break; }
         const added: CatalogTitle[] = [];

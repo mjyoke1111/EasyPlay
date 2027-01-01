@@ -16,6 +16,7 @@ function make(fetchImpl: (skip: number) => Promise<Item[]>, extra: Partial<Param
     fetchPage: fetchImpl,
     keyOf,
     want: 20,
+    prefetchPages: 0,
     ...extra
   });
   return feed;

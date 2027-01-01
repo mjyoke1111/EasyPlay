@@ -70,7 +70,10 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
       return;
     }
     const type = asType(req.params.type) ?? fail(400, 'bad type');
-    const withSkip = rawSkip > 0 ? (extra ? `${extra}&skip=${rawSkip}` : `skip=${rawSkip}`) : extra;
+    // `extra` may carry its own trailing skip (older callers/deep links). Do
+    // not append a second skip that would corrupt the extra parser.
+    const hasExtraSkip = /(?:^|&)skip=\d+(?:&|$)/.test(extra);
+    const withSkip = rawSkip > 0 && !hasExtraSkip ? (extra ? `${extra}&skip=${rawSkip}` : `skip=${rawSkip}`) : extra;
     const rows = await ctx.catalog.list(type, withSkip, country, { fastOnly });
     if (rows === null) throw new Error('Catalog temporarily unavailable');
     const out = compact ? rows.map(compactCard) : rows;

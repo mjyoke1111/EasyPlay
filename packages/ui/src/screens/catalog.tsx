@@ -58,9 +58,10 @@ function CatalogGrid({ type, extra }: { type: string; extra: string }): JSX.Elem
     initialItems: seed,
     autoStart: true,
     want: 48,
+    prefetchPages: 2,
     keyOf: (x) => `${x.type}:${x.id}`,
     accept: (item) => isSectionItem(type, item),
-    fetchPage: (from) => api.catalog.list(type, extra, from)
+    fetchPage: (from, o) => api.catalog.list(type, extra, from, o?.priority ? { priority: o.priority } : undefined)
   });
   const { items, loading, done, stalled, loadMore, retry } = feed;
   const sentinelRef = useRef<HTMLDivElement | null>(null);
@@ -274,7 +275,7 @@ export function Platform({ id }: { id: string }): JSX.Element {
     want: 48,
     keyOf: (x) => `${x.type}:${x.id}`,
     accept: (t) => t.type === 'movie',
-    fetchPage: (from) => api.catalog.platformList(id, 'movie', from)
+    fetchPage: (from, o) => api.catalog.platformList(id, 'movie', from, '', o?.priority ? { priority: o.priority } : undefined)
   });
   const seriesFeed = useCatalogFeed<CatalogTitle>({
     scope: `${id}|series`,
@@ -282,7 +283,7 @@ export function Platform({ id }: { id: string }): JSX.Element {
     want: 48,
     keyOf: (x) => `${x.type}:${x.id}`,
     accept: (t) => t.type === 'series',
-    fetchPage: (from) => api.catalog.platformList(id, 'series', from)
+    fetchPage: (from, o) => api.catalog.platformList(id, 'series', from, '', o?.priority ? { priority: o.priority } : undefined)
   });
   const movies = movieFeed.items;
   const series = seriesFeed.items;

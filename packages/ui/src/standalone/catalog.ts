@@ -3,6 +3,7 @@ import {
   EASYPLAY_INDEX_URL, INDEX_MIRRORS, LANGUAGE_BASE_MIRRORS, MOVIE_GENRES, TV_GENRES, ANIME_GENRES,
   buildStremioSubUrl, buildSubdlSearchUrl, buildSubtitleDbSearchUrl, buildWyzieSearchUrl,
   cinemetaExtra, cleanAioUrl, cleanHost, defaultAutoPlayProfile, hostOf, isSiteVerified4k, languagesForCountry,
+  isKidSafeTitle,
   normalizeCatalog, normalizeHomeRows, normalizeSubLang, parseAniSkip, parseBrandTitle, parseCinemetaList,
   parseCinemetaMeta, parseIntroDb, parseMdbRatings, parseScoredEvents, parseSourceIndex,
   parseStremioSubResponse, parseSubdlResponse, parseSubtitleDbResponse, parseTmdbAddonList, parseWyzieResponse,
@@ -186,6 +187,121 @@ const saAnimePageCache = new Map<string, {
 const saAnimeClassicsCache = new Map<string, { at: number; items: CatalogTitle[] }>();
 const saFreshCache = new Map<string, { at: number; items: CatalogTitle[] }>();
 const saRatedCache = new Map<string, { at: number; items: CatalogTitle[] }>();
+const saKidsCache = new Map<string, {
+  createdAt: number; at: number; items: CatalogTitle[]; seen: Set<string>; brandPage: number; prefixDone: boolean;
+  suffixSkip: number; suffixDone: boolean; lastSuffixSig: string; inflight: Promise<void> | null; transientFailed: boolean;
+}>();
+function saIsReleasedTitle(t: CatalogTitle, now = new Date()): boolean {
+  const y = Number((/(\d{4})/.exec(t.released || t.year || '') ?? [])[1] ?? 0);
+  if (!y) return true;
+  const cur = now.getUTCFullYear();
+  if (y < cur) return true;
+  if (y > cur) return false;
+  const full = /^(\d{4})-(\d{2})-(\d{2})/.exec(t.released || '');
+  return !full || Date.UTC(Number(full[1]), Number(full[2]) - 1, Number(full[3])) <= now.getTime();
+}
+async function saKidsPage(type: 'movie' | 'series', skip: number, country: string): Promise<CatalogTitle[]> {
+  const key = `kids:${type}:${country}`;
+  const now = Date.now();
+  let entry = saKidsCache.get(key);
+  if (!entry || now - entry.createdAt > 600_000) {
+    entry = {
+      createdAt: now, at: now, items: [], seen: new Set(), brandPage: 1, prefixDone: IS_BYO_SOURCES,
+      suffixSkip: 0, suffixDone: false, lastSuffixSig: '', inflight: null, transientFailed: false
+    };
+    saKidsCache.set(key, entry);
+    if (saKidsCache.size > 16) saKidsCache.delete(saKidsCache.keys().next().value as string);
+  }
+  const state = entry;
+  const PAGE_SIZE = 100;
+  const MAX_KIDS_ITEMS = 20_000;
+  if (skip >= MAX_KIDS_ITEMS) return []; // safety cap is a finite end, not retryable
+  const MAX_WINDOWS_PER_PASS = 40;
+  const want = skip + PAGE_SIZE;
+  const append = (list: CatalogTitle[], safeTail: boolean): void => {
+    for (const t of list) {
+      if (!t.id) continue;
+      const k = `${t.type}:${t.id}`;
+      if (state.seen.has(k) || !saIsReleasedTitle(t)) continue;
+      if (safeTail && !isKidSafeTitle(t, type === 'series')) continue;
+      state.seen.add(k);
+      state.items.push(t);
+    }
+  };
+  let budgetStopped = false;
+  const pump = async (): Promise<void> => {
+    state.transientFailed = false;
+    budgetStopped = false;
+    let windows = 0;
+    while (state.items.length < want && !(state.prefixDone && state.suffixDone) && windows < MAX_WINDOWS_PER_PASS) {
+      if (!state.prefixDone) {
+        windows += 1;
+        const pageNum = state.brandPage;
+        const brandUrls = BRAND_BASE_MIRRORS.map((base) => `${base}kidstitles/${type}-${pageNum}.json`);
+        let text = await firstMirrorText(
+          brandUrls,
+          { ttlMs: 1800_000 }
+        );
+        if (!text && pageNum > 1) {
+          text = brandUrls.length
+            ? await fetchExternalText(brandUrls[0], { ttlMs: 1800_000, force: true })
+            : null;
+        }
+        if (!text) {
+          if (pageNum === 1) { state.transientFailed = true; break; }
+          state.prefixDone = true;
+          continue;
+        }
+        let arr: unknown[] | null = null;
+        try {
+          const parsed = JSON.parse(text) as unknown[] | { titles?: unknown[] };
+          arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed.titles) ? parsed.titles : null;
+        } catch {
+          arr = null;
+        }
+        if (!arr) { state.transientFailed = true; break; }
+        append(arr.map((x) => parseBrandTitle(x as Record<string, unknown>)).filter((t): t is CatalogTitle => t !== null), false);
+        if (arr.length < 100) state.prefixDone = true;
+        state.brandPage += 1;
+        continue;
+      }
+      windows += 1;
+      const suffixExtra = state.suffixSkip > 0 ? `genre=Family&skip=${state.suffixSkip}` : 'genre=Family';
+      let page: CatalogTitle[] | null = null;
+      try {
+        page = await catalogList(type, suffixExtra, country, false);
+      } catch {
+        state.transientFailed = true;
+        break;
+      }
+      if (!page) { state.transientFailed = true; break; }
+      if (page.length === 0) { state.suffixDone = true; break; }
+      const sig = page.map((t) => `${t.type}:${t.id}`).join('\u0001');
+      if (sig && sig === state.lastSuffixSig) { state.suffixDone = true; break; }
+      state.lastSuffixSig = sig;
+      state.suffixSkip += page.length;
+      append(page, true);
+    }
+    if (windows >= MAX_WINDOWS_PER_PASS && state.items.length < want && !(state.prefixDone && state.suffixDone)) {
+      budgetStopped = true;
+    }
+    state.at = Date.now();
+  };
+  while (state.inflight) {
+    try { await state.inflight; } catch { /* retried below */ }
+  }
+  if (state.items.length < want && !(state.prefixDone && state.suffixDone)) {
+    const run = pump();
+    state.inflight = run;
+    try { await run; } finally { state.inflight = null; }
+  }
+  state.at = Date.now();
+  const page = state.items.slice(skip, skip + PAGE_SIZE);
+  if ((state.transientFailed || budgetStopped) && page.length === 0) {
+    throw new Error('Kids catalog temporarily unavailable');
+  }
+  return page;
+}
 async function saAnimePaged(catalog: string, skip: number, fromYear = 0, maxYear = 0): Promise<CatalogTitle[]> {
   const key = `${catalog}|${fromYear}|${maxYear}`;
   const now = Date.now();
@@ -910,6 +1026,11 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
   const skip = Number(/(?:^|&)skip=(\d+)/.exec(extra)?.[1] ?? 0);
   const rest = extra.replace(/&?skip=\d+/g, '').replace(/^&/, '');
   const aioBase = getAioBase();
+  if (rest === 'kids' || rest.startsWith('kids=')) {
+    const spec = rest.startsWith('kids=') ? rest.slice(5).split('&')[0] : '';
+    const kidsType: 'movie' | 'series' = spec === 'series' ? 'series' : spec === 'movie' ? 'movie' : type;
+    return saKidsPage(kidsType, skip, _country);
+  }
   if (rest.startsWith('brand=')) {
     // Brand feeds are fixed 100-title windows served from BRAND_BASE_MIRRORS.
     // BYO builds ship zero external feed URLs, so this returns nothing there.
@@ -1142,10 +1263,31 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
       : [...ordered].sort((a, b) => (parseFloat(b.rating || '0') || 0) - (parseFloat(a.rating || '0') || 0));
     return ordered.slice(skip, skip + 50);
   }
-  const mapped = cinemetaExtra(type, extra);
-  const text = await fetchExternalText(`${CINEMETA}/catalog/${type}/top${mapped ? '/' + mapped : ''}.json`, { ttlMs: 1800_000 });
+  const mapped = cinemetaExtra(type, rest);
+  const pageExtra = `${mapped}${skip > 0 ? `${mapped ? '&' : ''}skip=${skip}` : ''}`;
+  const url = `${CINEMETA}/catalog/${type}/top${pageExtra ? '/' + pageExtra : ''}.json`;
+  const read = (text: string | null): CatalogTitle[] | null => {
+    if (text === null) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray((parsed as { metas?: unknown }).metas)) return null;
+    return parseCinemetaList(text, type);
+  };
+  let text = await fetchExternalText(url, { ttlMs: 1800_000 });
   if (text === null) throw new Error('Catalog temporarily unavailable');
-  return parseCinemetaList(text, type);
+  let rows = read(text);
+  if (!rows) {
+    // A malformed HTTP 200 body (gateway HTML, truncated JSON) is cached by
+    // the text layer; force one refetch rather than serving a fake empty end.
+    text = await fetchExternalText(url, { ttlMs: 1800_000, force: true });
+    rows = read(text);
+  }
+  if (!rows) throw new Error('Catalog temporarily unavailable');
+  return rows;
 }
 
 function safeParseMetaRecord(txt: string | null): Record<string, unknown> | null {

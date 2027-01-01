@@ -150,9 +150,13 @@ export function filterSortItems(items: CatalogTitle[], filterText: string, sortB
   return list;
 }
 
-export function gridPrefetchMargin(fallback = 600): string {
+export function gridPrefetchMargin(fallback = 1200): string {
   const h = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : 0;
-  return `${Math.max(fallback, h * 2)}px`;
+  // Look ~4 viewports ahead (at least 1200px) so the next page is in the
+  // pipeline before the sentinel reaches the viewport. Cap it so huge TV/web
+  // viewports cannot trigger an unbounded burst of page loads into memory.
+  const px = Math.min(4800, Math.max(fallback, h * 4));
+  return `${px}px`;
 }
 
 export function useScrollTop(threshold = 600): boolean {
@@ -169,7 +173,7 @@ export function useInfiniteSentinel(
   ref: RefObject<HTMLElement | null>,
   active: boolean,
   onHit: () => void,
-  rootMargin = '600px',
+  rootMargin = '1200px',
   watch: unknown = 0
 ): void {
   const cbRef = useRef(onHit);
@@ -184,7 +188,7 @@ export function useInfiniteSentinel(
       scroller = scroller.parentElement;
     }
     const horizontal = Boolean(scroller && scroller !== document.body);
-    const marginPx = Math.max(0, parseFloat(rootMargin) || 600);
+    const marginPx = Math.max(0, parseFloat(rootMargin) || 1200);
     const scrollerEl = scroller;
 
     // Vertical lists use IntersectionObserver when it exists. Horizontal

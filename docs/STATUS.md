@@ -2,7 +2,7 @@
 
 Current verification status for **easyPLAY** across all supported platforms.
 
-_Last verified baseline: **v3.13.0** (build 57) — unified Aniyomi-style Movies / TV / Anime browse with server-backed listings and filters, fixed continuous infinite scroll across every catalog surface, deterministic server/standalone paging, and strict 4K > 1440p > 1080p > 720p stream racing with cap-aware cache upgrades. Published across GitHub Releases (38 assets with verified SHA-256 checksums), GHCR multi-arch images, the strict-BYO EasyPlay-Tizen mirror, and the configured store pipeline. See [docs/TESTING.md](TESTING.md) for the full matrix, [docs/ROADMAP.md](ROADMAP.md) for the continuation record, and [CHANGELOG.md](../CHANGELOG.md) for release notes._
+_Last verified baseline: **v3.14.0** (build 58) — truly infinite Kids browsing with curated + Family streams and an All TV grid, shared 1–2 page low-priority look-ahead across every infinite-scroll surface, and hardened paging/recovery across server and standalone. Published across GitHub Releases, GHCR multi-arch images, the strict-BYO EasyPlay-Tizen mirror, and the configured store pipeline. See [docs/TESTING.md](TESTING.md) for the full matrix, [docs/ROADMAP.md](ROADMAP.md) for the continuation record, and [CHANGELOG.md](../CHANGELOG.md) for release notes._
 
 ## Verification Commands
 

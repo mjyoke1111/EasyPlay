@@ -2,6 +2,15 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.14.0
+
+**Truly infinite Kids browsing and much faster infinite scrolling everywhere:**
+
+- **Kids never stops at 200 titles:** the Kids hub now uses a dedicated unbounded `kids=movie|series` stream — the curated `kidstitles` brand windows are the prefix, then a deduplicated, family-safe Family catalog tail continues without gaps or overlaps. Added a matching **All TV** infinite grid beside **All Movies**. Works in server-backed mode and standalone/BYO; curated rows are trusted and the Family suffix is safety-filtered on both server and standalone.
+- **Faster infinite scrolling on every section:** the shared catalog feed now looks ahead 1–2 raw pages at low priority after each page, so the next batch is already in memory when the scroll sentinel approaches; grids run two pages ahead and rails one. Brand, Movies/TV/Anime, Platform, Kids, genre rows and Home rails all share it. Sentinel prefetch margin is now four viewports (capped) and the old-TV scroll throttle stays safe.
+- **Paging resilience:** plain genre lists now honor `skip` in server and standalone Cinemeta fallbacks; malformed HTTP-200 bodies are force-refetched instead of becoming false ends; deep scans are bounded per pass; duplicate skip params/`kids` spec parsing are hardened; Kids caches use fixed-age TTLs and a 20k-title memory cap; in-flight prefetch failures are retried once on demand.
+- **Verification:** UI 211/211, core 91/91, server 296/296, strict version gate `3.14.0` (build 58).
+
 ## v3.13.0
 
 **Aniyomi-style unified browsing, fixed infinite scroll everywhere, and faster quality-first streaming:**

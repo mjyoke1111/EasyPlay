@@ -58,7 +58,7 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
     want: BRAND_PAGE,
     keyOf: titleKey,
     accept: (t) => t.type === 'movie',
-    fetchPage: (from) => api.catalog.list('movie', `brand=${id}/movie`, from)
+    fetchPage: (from, o) => api.catalog.list('movie', `brand=${id}/movie`, from, o?.priority ? { priority: o.priority } : undefined)
   });
   const seriesFeed = useCatalogFeed<CatalogTitle>({
     scope: `${platform}|${id}|series`,
@@ -66,7 +66,7 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
     want: BRAND_PAGE,
     keyOf: titleKey,
     accept: (t) => t.type === 'series',
-    fetchPage: (from) => api.catalog.list('series', `brand=${id}/series`, from)
+    fetchPage: (from, o) => api.catalog.list('series', `brand=${id}/series`, from, o?.priority ? { priority: o.priority } : undefined)
   });
   const rawMovies = movieFeed.items;
   const rawSeries = seriesFeed.items;

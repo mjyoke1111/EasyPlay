@@ -697,8 +697,8 @@ export const api = {
     deeplinks: (tmdb: string, type: string, season = 1, episode = 1, anime = false, imdb?: string) =>
       cachedReq<DeeplinkSite[]>(`/api/deeplinks?tmdb=${enc(tmdb)}${imdb ? `&imdb=${enc(imdb)}` : ''}&type=${type}&season=${season}&episode=${episode}${anime ? '&anime=1' : ''}`, 300_000, { persist: true }),
     platforms: (country?: string) => cachedReq<PlatformService[]>(`/api/catalog/platforms${country ? `?country=${enc(country)}` : ''}`, 600_000, { persist: true }),
-    platformList: (id: string, type: string, skip = 0, genre = '') =>
-      cachedReq<CatalogTitle[]>(`/api/catalog/platform/${id}/list?${qs({ type, skip, genre, country: countryCode() })}`, 600_000, { persist: skip === 0 }),
+    platformList: (id: string, type: string, skip = 0, genre = '', opts?: { priority?: 'low' | 'high' }) =>
+      cachedReq<CatalogTitle[]>(`/api/catalog/platform/${id}/list?${qs({ type, skip, genre, country: countryCode() })}`, 600_000, { persist: skip === 0, priority: opts?.priority }),
     brands: (platform: string) => cachedReq<Brand[]>(`/api/catalog/brands/${platform}`, 600_000, { persist: true, skipEmptyArray: true })
   },
   sports: {

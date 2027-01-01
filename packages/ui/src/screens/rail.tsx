@@ -50,7 +50,7 @@ export const Rail = memo(function Rail({
     want: RAIL_PAGE_SIZE,
     keyOf,
     accept: (item) => type === 'anime' || item.type === type,
-    fetchPage: (from) => api.catalog.list(type, extra, from, { compact: true })
+    fetchPage: (from, o) => api.catalog.list(type, extra, from, o?.priority ? { compact: true, priority: o.priority } : { compact: true })
   });
   const { items, loading, done, stalled, loadMore, retry } = feed;
 

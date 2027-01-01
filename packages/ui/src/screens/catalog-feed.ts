@@ -1,18 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { loadCatalogPage, mergeCatalogItems } from './catalog-paging';
 
+export interface CatalogPageFetchOptions {
+  priority?: 'low' | 'high';
+}
+
 export interface CatalogFeedOptions<T> {
   /** Scope identity; changing it resets the feed and cancels in-flight work. */
   scope: string;
-  /** Raw source page fetch for a `skip` offset. */
-  fetchPage: (skip: number) => Promise<T[]>;
+  /** Raw source page fetch for a `skip` offset. `priority: 'low'` marks look-ahead fetches. */
+  fetchPage: (skip: number, opts?: CatalogPageFetchOptions) => Promise<T[]>;
   keyOf: (item: T) => string;
   accept?: (item: T) => boolean;
   want?: number;
   initialItems?: readonly T[];
   /** Start loading immediately when the feed has no seed (default true). */
   autoStart?: boolean;
+  /** Raw source pages to prefetch ahead of demand (default 1; 0 disables). */
+  prefetchPages?: number;
 }
+
+const DEFAULT_PREFETCH_PAGES = 1;
+const MAX_PREFETCH_PAGES = 8;
 
 export interface CatalogFeed<T> {
   items: T[];
@@ -49,6 +58,14 @@ interface FeedState<T> {
   stalled: boolean;
 }
 
+interface PageEntry<T> {
+  skip: number;
+  promise: Promise<T[]>;
+  settled: boolean;
+  failed: boolean;
+  items: T[] | undefined;
+}
+
 /**
  * Pure-ish state machine behind useCatalogFeed: no React inside, so the
  * stall/retry/seed/cancel rules are unit-testable with fake timers.
@@ -65,9 +82,123 @@ export function createCatalogFeed<T>(opts: CatalogFeedOptions<T> & { onChange?: 
   };
   let cursor = state.items.length;
 
+  // Look-ahead state: raw source pages fetched ahead of demand, keyed by the
+  // raw `skip` offset they belong to. Entries are consumed once by a demand
+  // pass so a page can never be merged twice.
+  const pages = new Map<number, PageEntry<T>>();
+  let prefetchGen = 0;
+  let prefetchRunGen = -1;
+
   const emit = (patch: Partial<FeedState<T>>): void => {
     state = { ...state, ...patch };
     current.onChange?.(state);
+  };
+
+  const prefetchLimit = (): number => {
+    const raw = current.prefetchPages ?? DEFAULT_PREFETCH_PAGES;
+    if (typeof raw !== 'number' || !isFinite(raw)) return DEFAULT_PREFETCH_PAGES;
+    return Math.max(0, Math.min(MAX_PREFETCH_PAGES, Math.floor(raw)));
+  };
+
+  const clearPrefetch = (): void => {
+    prefetchGen += 1;
+    pages.clear();
+  };
+
+  const startPageFetch = (skip: number, lowPriority: boolean): PageEntry<T> => {
+    const existing = pages.get(skip);
+    if (existing) return existing;
+    const o = current;
+    const promise = Promise.resolve().then(() =>
+      lowPriority ? o.fetchPage(skip, { priority: 'low' }) : o.fetchPage(skip)
+    );
+    const entry: PageEntry<T> = { skip, promise, settled: false, failed: false, items: undefined };
+    pages.set(skip, entry);
+    promise.then(
+      (items) => {
+        entry.settled = true;
+        entry.items = Array.isArray(items) ? items : [];
+      },
+      () => {
+        entry.settled = true;
+        entry.failed = true;
+      }
+    );
+    return entry;
+  };
+
+  // Demand fetch: consume a prefetched (ready or in-flight) page for this exact
+  // raw offset, otherwise hit the source directly. Deleting on consumption
+  // keeps the buffer single-use and prevents duplicate merges.
+  const demandFetchPage = (skip: number, o: typeof current): Promise<T[]> => {
+    const entry = pages.get(skip);
+    if (entry) {
+      pages.delete(skip);
+      // A prefetch that is still in flight may fail after the user reaches
+      // this page. Retry once here so a background failure never turns into
+      // a demand failure without a fresh attempt.
+      return entry.promise.catch(() => o.fetchPage(skip));
+    }
+    return o.fetchPage(skip);
+  };
+
+  const runPrefetch = async (pg: number): Promise<void> => {
+    try {
+      while (pg === prefetchGen) {
+        if (state.done || state.stalled) return;
+        const limit = prefetchLimit();
+        if (limit <= 0) return;
+        let skip = cursor;
+        let count = 0;
+        let pendingEntry: PageEntry<T> | null = null;
+        while (count < limit) {
+          const entry = pages.get(skip);
+          if (!entry) break;
+          if (!entry.settled) {
+            pendingEntry = entry;
+            break;
+          }
+          if (entry.failed) {
+            // A failed background fetch is not poisoning: drop it, stop the
+            // scheduler, and let the next real demand retry once.
+            pages.delete(skip);
+            return;
+          }
+          const len = entry.items ? entry.items.length : 0;
+          if (len === 0) return; // terminal empty page is kept for demand to consume as done
+          count += 1;
+          skip += len;
+        }
+        if (count >= limit) return;
+        if (pendingEntry) {
+          try {
+            await pendingEntry.promise;
+          } catch {
+            // reconcile the failure on the next loop pass
+          }
+          if (pg !== prefetchGen) return;
+          continue;
+        }
+        const next = startPageFetch(skip, true);
+        try {
+          await next.promise;
+        } catch {
+          // reconcile the failure on the next loop pass
+        }
+        if (pg !== prefetchGen) return;
+      }
+    } finally {
+      if (prefetchRunGen === pg) prefetchRunGen = -1;
+    }
+  };
+
+  const schedulePrefetch = (): void => {
+    if (inflight || state.done || state.stalled) return;
+    if (prefetchLimit() <= 0) return;
+    if (prefetchRunGen === prefetchGen) return;
+    const pg = prefetchGen;
+    prefetchRunGen = pg;
+    void runPrefetch(pg);
   };
 
   const request = (manual = false): void => {
@@ -75,6 +206,9 @@ export function createCatalogFeed<T>(opts: CatalogFeedOptions<T> & { onChange?: 
     if (state.stalled && !manual) return;
     const myGen = gen.n;
     inflight = true;
+    // Pause look-ahead while a demand pass drives the cursor; ready pages stay
+    // in the buffer and in-flight ones are shared instead of re-fetched.
+    prefetchGen += 1;
     emit({ loading: true, stalled: false });
     void (async () => {
       try {
@@ -87,7 +221,7 @@ export function createCatalogFeed<T>(opts: CatalogFeedOptions<T> & { onChange?: 
             keyOf: o.keyOf,
             accept: o.accept,
             want: o.want ?? 20,
-            fetchPage: o.fetchPage,
+            fetchPage: (skip) => demandFetchPage(skip, o),
             isCancelled: () => myGen !== gen.n
           });
           if (myGen !== gen.n) return;
@@ -116,6 +250,8 @@ export function createCatalogFeed<T>(opts: CatalogFeedOptions<T> & { onChange?: 
       } finally {
         if (myGen === gen.n) {
           inflight = false;
+          if (state.done || state.stalled || prefetchLimit() <= 0) clearPrefetch();
+          else schedulePrefetch();
           emit({ loading: false });
         }
       }
@@ -130,6 +266,7 @@ export function createCatalogFeed<T>(opts: CatalogFeedOptions<T> & { onChange?: 
     reset(initialItems?: readonly T[]): void {
       gen.n += 1;
       inflight = false;
+      clearPrefetch();
       const seed = initialItems ? [...initialItems] : [];
       cursor = seed.length;
       emit({ items: seed, loading: false, done: false, stalled: false });
@@ -151,6 +288,7 @@ export function createCatalogFeed<T>(opts: CatalogFeedOptions<T> & { onChange?: 
     dispose(): void {
       gen.n += 1;
       inflight = false;
+      clearPrefetch();
     },
     get inflight(): boolean {
       return inflight;

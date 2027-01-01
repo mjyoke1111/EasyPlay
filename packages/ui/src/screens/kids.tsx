@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, peekCache } from '../api';
-import { isKidSafeTitle, type Brand, type CatalogTitle, type IptvChannel, type IptvPlaylist, type UserProfile } from '@easyplay/core';
+import { type Brand, type CatalogTitle, type IptvChannel, type IptvPlaylist, type UserProfile } from '@easyplay/core';
 import { BrandLogo, brandHubStyle } from '../brand-logos';
 import { ScrollRow } from '../components/ScrollRow';
 import { IconKids } from '../icons';
 import { navigate, openPlayer } from '../store';
-import { IS_BYO_SOURCES, channelToPlayerReq, gridPrefetchMargin, useInfiniteSentinel } from './shared';
+import { channelToPlayerReq, gridPrefetchMargin, useInfiniteSentinel } from './shared';
 import { useCatalogFeed } from './catalog-feed';
+import { kidsCatalogGrid, isKidsGridTitle, type KidsGridSpec } from './kids-feed';
 import { collectKidsChannels, isKidsChannel } from './kids-channels';
 export { isKidsChannel } from './kids-channels';
 import { PosterCard } from './catalog-cards';
@@ -22,33 +23,15 @@ function channelSubtitle(ch: IptvChannel): string {
   return [ch.country, ch.group].filter(Boolean).join(' · ') || 'Live TV';
 }
 
-/** Inline family-safe movie grid with raw-cursor pagination (no fixed cap). */
-function KidsMovieGrid(): JSX.Element {
-  // Prefer the dense curated brand feed. If its very first page is missing,
-  // restart on the equally dense Family genre source instead of reusing a
-  // brand cursor against a different list. Never switch sources mid-stream.
-  const [source, setSource] = useState<'brand' | 'family'>(() => (IS_BYO_SOURCES ? 'family' : 'brand'));
+/** Inline family-safe catalog grid with raw-cursor pagination (no fixed cap). */
+function KidsCatalogGrid({ spec }: { spec: KidsGridSpec }): JSX.Element {
   const feed = useCatalogFeed<CatalogTitle>({
-    scope: `kids|movies|${source}`,
+    scope: `kids|${spec.type}|${spec.extra}`,
     autoStart: true,
     want: 48,
     keyOf: (x) => `${x.type}:${x.id}`,
-    accept: (t) => t.type === 'movie' && (source === 'brand' || isKidSafeTitle(t)),
-    fetchPage: async (from) => {
-      if (source === 'brand') {
-        try {
-          const rows = await api.catalog.list('movie', 'brand=kidstitles/movie', from, { compact: true });
-          if (rows.length > 0 || from > 0) return rows;
-        } catch (err) {
-          // A transient fetch error must retry the same source/cursor. Only a
-          // successful empty first page confirms the brand feed is absent.
-          throw err;
-        }
-        setSource('family');
-        return [];
-      }
-      return api.catalog.list('movie', 'genre=Family', from, { compact: true });
-    }
+    accept: (t) => isKidsGridTitle(spec.type, t),
+    fetchPage: (from, o) => api.catalog.list(spec.type, spec.extra, from, o?.priority ? { compact: true, priority: o.priority } : { compact: true })
   });
   const { items, loading, done, stalled, loadMore, retry } = feed;
   const endRef = useRef<HTMLDivElement | null>(null);
@@ -57,7 +40,7 @@ function KidsMovieGrid(): JSX.Element {
   return (
     <>
       <div className="kids-grid-title">
-        <h2>All Movies</h2>
+        <h2>{spec.title}</h2>
         <span className="muted small">{items.length ? `${items.length} family-safe` : ''}</span>
       </div>
       <div className="kids-grid poster-grid poster-grid-full">
@@ -67,12 +50,12 @@ function KidsMovieGrid(): JSX.Element {
       {stalled && (
         <div ref={endRef}>
           <button type="button" data-nav className="chipbtn" onClick={retry}>
-            {items.length ? 'Could not load more — retry' : 'Could not load family movies — retry'}
+            {items.length ? 'Could not load more — retry' : spec.retryText}
           </button>
         </div>
       )}
       {!done && !stalled && !loading && <div ref={endRef} style={{ height: 1 }} />}
-      {done && items.length === 0 && <p className="muted small">No family-rated movies in the catalog right now.</p>}
+      {done && items.length === 0 && <p className="muted small">{spec.emptyText}</p>}
     </>
   );
 }
@@ -291,7 +274,10 @@ export function Kids(): JSX.Element {
       )}
 
       <section className="kids-section kids-all-movies">
-        <KidsMovieGrid />
+        <KidsCatalogGrid spec={kidsCatalogGrid('movie')} />
+      </section>
+      <section className="kids-section kids-all-tv">
+        <KidsCatalogGrid spec={kidsCatalogGrid('series')} />
       </section>
     </div>
   );

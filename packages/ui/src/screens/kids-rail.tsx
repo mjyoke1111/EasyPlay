@@ -35,7 +35,7 @@ export const KidsRail = memo(function KidsRail({
     want: 20,
     keyOf: (x) => `${x.type}:${x.id}`,
     accept: (entry) => (type === 'anime' || entry.type === type) && isKidSafeTitle(entry, allowAnimation),
-    fetchPage: (from) => api.catalog.list(type, extra, from, { compact: true })
+    fetchPage: (from, o) => api.catalog.list(type, extra, from, o?.priority ? { compact: true, priority: o.priority } : { compact: true })
   });
   const { items, loading, done, stalled, loadMore, retry } = feed;
   const endRef = useRef<HTMLDivElement | null>(null);
