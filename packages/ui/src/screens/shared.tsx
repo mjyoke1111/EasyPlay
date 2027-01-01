@@ -161,8 +161,14 @@ export function gridPrefetchMargin(fallback = 1200): string {
 
 export function useScrollTop(threshold = 600): boolean {
   const [show, setShow] = useState(false);
+  const showRef = useRef(false);
   useEffect(() => {
-    const onScroll = (): void => setShow(window.scrollY > threshold);
+    const onScroll = (): void => {
+      const next = window.scrollY > threshold;
+      if (next === showRef.current) return;
+      showRef.current = next;
+      setShow(next);
+    };
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => window.removeEventListener('scroll', onScroll);
   }, [threshold]);
@@ -178,8 +184,11 @@ export function useInfiniteSentinel(
 ): void {
   const cbRef = useRef(onHit);
   cbRef.current = onHit;
+  const rearmRef = useRef<(() => void) | null>(null);
+  const lastRef = useRef<{ active: boolean; watch: unknown } | null>(null);
   useEffect(() => {
     const el = ref.current;
+    rearmRef.current = null;
     if (!el || !active) return;
     let scroller: HTMLElement | null = el.parentElement;
     while (scroller && scroller !== document.body) {
@@ -203,7 +212,12 @@ export function useInfiniteSentinel(
         { rootMargin }
       );
       io.observe(el);
-      return () => io.disconnect();
+      const rearm = (): void => { io.unobserve(el); io.observe(el); };
+      rearmRef.current = rearm;
+      return () => {
+        if (rearmRef.current === rearm) rearmRef.current = null;
+        io.disconnect();
+      };
     }
 
     const near = (): boolean => {
@@ -236,14 +250,24 @@ export function useInfiniteSentinel(
     // Old TVs without IntersectionObserver and horizontal rails both need an
     // initial look, so an underfilled row gets another page immediately.
     schedule();
+    rearmRef.current = schedule;
     return () => {
+      rearmRef.current = null;
       if (tick) window.clearTimeout(tick);
       window.removeEventListener('scroll', schedule);
       if (horizontal && scrollerEl) scrollerEl.removeEventListener('scroll', schedule);
       window.removeEventListener('resize', schedule);
       document.removeEventListener('focusin', schedule, true);
     };
-  }, [ref, active, rootMargin, watch]);
+  }, [ref, active, rootMargin]);
+  // `watch` re-arms the existing observer/listeners instead of tearing down and
+  // rescanning styles/ancestors on every page or reveal.
+  useEffect(() => {
+    const prev = lastRef.current;
+    lastRef.current = { active, watch };
+    if (!active || !prev || !prev.active || prev.watch === watch) return;
+    rearmRef.current?.();
+  }, [active, watch]);
 }
 
 export function useBackClose(active: boolean, onClose: () => void): void {

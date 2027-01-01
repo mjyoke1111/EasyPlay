@@ -1,9 +1,10 @@
-import { memo, useRef } from 'react';
+import { memo, useMemo, useRef } from 'react';
 import { api } from '../api';
 import { isKidSafeTitle, type CatalogTitle } from '@easyplay/core';
 import { ScrollRow } from '../components/ScrollRow';
 import { PosterCard } from './catalog-cards';
 import { useCatalogFeed } from './catalog-feed';
+import { catalogTitleKey } from './catalog-paging';
 import { useInfiniteSentinel } from './shared';
 
 /**
@@ -33,13 +34,17 @@ export const KidsRail = memo(function KidsRail({
     scope: `${type}|${extra}|${allowAnimation ? 1 : 0}`,
     autoStart: true,
     want: 20,
-    keyOf: (x) => `${x.type}:${x.id}`,
+    keyOf: catalogTitleKey,
     accept: (entry) => (type === 'anime' || entry.type === type) && isKidSafeTitle(entry, allowAnimation),
     fetchPage: (from, o) => api.catalog.list(type, extra, from, o?.priority ? { compact: true, priority: o.priority } : { compact: true })
   });
   const { items, loading, done, stalled, loadMore, retry } = feed;
   const endRef = useRef<HTMLDivElement | null>(null);
   useInfiniteSentinel(endRef, !done && !stalled && !loading, loadMore, '600px', items.length);
+  const cards = useMemo(
+    () => items.map((entry, idx) => <PosterCard key={catalogTitleKey(entry)} t={entry} rail eager={idx < 4} />),
+    [items]
+  );
 
   // Keep the rail mounted while loading or after an error so a user can retry;
   // only collapse it once the source actually ends with no eligible title.
@@ -55,9 +60,7 @@ export const KidsRail = memo(function KidsRail({
       )}
       <ScrollRow className="poster-rail kids-poster-rail">
         {!items.length && loading && Array.from({ length: 6 }, (_, i) => <div key={i} className="skel skel-poster" />)}
-        {items.map((entry, idx) => (
-          <PosterCard key={`${entry.type}:${entry.id}`} t={entry} rail eager={idx < 4} />
-        ))}
+        {cards}
         {stalled && (
           <div ref={endRef}>
             <button type="button" data-nav className="chipbtn rail-retry" onClick={retry}>

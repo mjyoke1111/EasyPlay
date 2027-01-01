@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { api, peekCache } from '../api';
 import { type Brand, type CatalogTitle, type IptvChannel, type IptvPlaylist, type UserProfile } from '@easyplay/core';
 import { BrandLogo, brandHubStyle } from '../brand-logos';
@@ -7,6 +7,7 @@ import { IconKids } from '../icons';
 import { navigate, openPlayer } from '../store';
 import { channelToPlayerReq, gridPrefetchMargin, useInfiniteSentinel } from './shared';
 import { useCatalogFeed } from './catalog-feed';
+import { catalogTitleKey } from './catalog-paging';
 import { kidsCatalogGrid, isKidsGridTitle, type KidsGridSpec } from './kids-feed';
 import { collectKidsChannels, isKidsChannel } from './kids-channels';
 export { isKidsChannel } from './kids-channels';
@@ -24,18 +25,22 @@ function channelSubtitle(ch: IptvChannel): string {
 }
 
 /** Inline family-safe catalog grid with raw-cursor pagination (no fixed cap). */
-function KidsCatalogGrid({ spec }: { spec: KidsGridSpec }): JSX.Element {
+const KidsCatalogGrid = memo(function KidsCatalogGrid({ spec }: { spec: KidsGridSpec }): JSX.Element {
   const feed = useCatalogFeed<CatalogTitle>({
     scope: `kids|${spec.type}|${spec.extra}`,
     autoStart: true,
     want: 48,
-    keyOf: (x) => `${x.type}:${x.id}`,
+    keyOf: catalogTitleKey,
     accept: (t) => isKidsGridTitle(spec.type, t),
     fetchPage: (from, o) => api.catalog.list(spec.type, spec.extra, from, o?.priority ? { compact: true, priority: o.priority } : { compact: true })
   });
   const { items, loading, done, stalled, loadMore, retry } = feed;
   const endRef = useRef<HTMLDivElement | null>(null);
   useInfiniteSentinel(endRef, !done && !stalled && !loading, loadMore, gridPrefetchMargin(), items.length);
+  const cards = useMemo(
+    () => items.map((t, idx) => <PosterCard key={catalogTitleKey(t)} t={t} eager={idx < 6} />),
+    [items]
+  );
 
   return (
     <>
@@ -44,7 +49,7 @@ function KidsCatalogGrid({ spec }: { spec: KidsGridSpec }): JSX.Element {
         <span className="muted small">{items.length ? `${items.length} family-safe` : ''}</span>
       </div>
       <div className="kids-grid poster-grid poster-grid-full">
-        {items.map((t, idx) => <PosterCard key={`${t.type}:${t.id}`} t={t} eager={idx < 6} />)}
+        {cards}
         {loading && items.length === 0 && Array.from({ length: 6 }, (_, i) => <div key={`ks-${i}`} className="skel skel-poster" style={{ width: '100%' }} />)}
       </div>
       {stalled && (
@@ -58,11 +63,19 @@ function KidsCatalogGrid({ spec }: { spec: KidsGridSpec }): JSX.Element {
       {done && items.length === 0 && <p className="muted small">{spec.emptyText}</p>}
     </>
   );
-}
+});
 
 export function Kids(): JSX.Element {
   const curated = useKidsCuratedBrand();
   const curatedBrand = curated.brand;
+  const curatedRows = useMemo(() => (curatedBrand ? {
+    newMovies: kidsBrandTitles(curatedBrand, 'movie', 'new'),
+    newTv: kidsBrandTitles(curatedBrand, 'series', 'new'),
+    popularMovies: kidsBrandTitles(curatedBrand, 'movie', 'popular'),
+    popularTv: kidsBrandTitles(curatedBrand, 'series', 'popular'),
+    ratedMovies: kidsBrandTitles(curatedBrand, 'movie', 'rated'),
+    ratedTv: kidsBrandTitles(curatedBrand, 'series', 'rated')
+  } : null), [curatedBrand]);
   const [studioTiles, setStudioTiles] = useState(() => {
     const cached = (platform: string): Brand[] => peekCache<Brand[]>(`/api/catalog/brands/${platform}`, true) ?? [];
     return resolveKidsStudios({ dnp: cached('dnp'), studios: cached('studios'), kids: cached('kids') });
@@ -144,8 +157,6 @@ export function Kids(): JSX.Element {
     };
   }, [channelsTick]);
 
-  const visibleChannels = channels;
-
   return (
     <div className="screen kids-screen">
       <header className="kids-topline">
@@ -166,12 +177,12 @@ export function Kids(): JSX.Element {
         </div>
       </header>
 
-      {curatedBrand ? (
+      {curatedRows ? (
         <>
-          <KidsCuratedRail title="New Movies" sub="Family-safe" items={kidsBrandTitles(curatedBrand, 'movie', 'new')} moreHref="/brand/kidstab/kidstitles" />
-          <KidsCuratedRail title="New TV" sub="Family-safe" items={kidsBrandTitles(curatedBrand, 'series', 'new')} moreHref="/brand/kidstab/kidstitles" />
-          <KidsCuratedRail title="Popular Movies" sub="Family-safe" items={kidsBrandTitles(curatedBrand, 'movie', 'popular')} moreHref="/brand/kidstab/kidstitles" />
-          <KidsCuratedRail title="Popular TV" sub="Family-safe" items={kidsBrandTitles(curatedBrand, 'series', 'popular')} moreHref="/brand/kidstab/kidstitles" />
+          <KidsCuratedRail title="New Movies" sub="Family-safe" items={curatedRows.newMovies} moreHref="/brand/kidstab/kidstitles" />
+          <KidsCuratedRail title="New TV" sub="Family-safe" items={curatedRows.newTv} moreHref="/brand/kidstab/kidstitles" />
+          <KidsCuratedRail title="Popular Movies" sub="Family-safe" items={curatedRows.popularMovies} moreHref="/brand/kidstab/kidstitles" />
+          <KidsCuratedRail title="Popular TV" sub="Family-safe" items={curatedRows.popularTv} moreHref="/brand/kidstab/kidstitles" />
         </>
       ) : (
         <>
@@ -201,33 +212,36 @@ export function Kids(): JSX.Element {
             {Array.from({ length: 6 }, (_, i) => <div key={i} className="skel" style={{ width: 150, height: 76, borderRadius: 14 }} />)}
           </div>
         )}
-        {visibleChannels.length > 0 && (
+        {channels.length > 0 && (
           <ScrollRow className="row kids-channel-row">
-            {visibleChannels.map((ch) => (
-              <button
-                key={ch.id}
-                type="button"
-                className="kids-channel"
-                data-nav
-                title={`${ch.name}${ch.country || ch.group ? ` · ${channelSubtitle(ch)}` : ''}`}
-                onClick={() => openPlayer(channelToPlayerReq(ch, { list: visibleChannels }))}
-              >
-                <span className="kids-channel-logo">
-                  {ch.logo ? (
-                    <img src={ch.logo} alt="" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
-                  ) : (
-                    <span className="kids-channel-fallback">{ch.name.slice(0, 1).toUpperCase()}</span>
-                  )}
-                </span>
-                <span className="kids-channel-info">
-                  <span className="kids-channel-name">{ch.name}</span>
-                  <span className="kids-channel-meta">{channelSubtitle(ch)}</span>
-                </span>
-              </button>
-            ))}
+            {channels.map((ch) => {
+              const subtitle = channelSubtitle(ch);
+              return (
+                <button
+                  key={ch.id}
+                  type="button"
+                  className="kids-channel"
+                  data-nav
+                  title={`${ch.name}${ch.country || ch.group ? ` · ${subtitle}` : ''}`}
+                  onClick={() => openPlayer(channelToPlayerReq(ch, { list: channels }))}
+                >
+                  <span className="kids-channel-logo">
+                    {ch.logo ? (
+                      <img src={ch.logo} alt="" loading="lazy" decoding="async" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
+                    ) : (
+                      <span className="kids-channel-fallback">{ch.name.slice(0, 1).toUpperCase()}</span>
+                    )}
+                  </span>
+                  <span className="kids-channel-info">
+                    <span className="kids-channel-name">{ch.name}</span>
+                    <span className="kids-channel-meta">{subtitle}</span>
+                  </span>
+                </button>
+              );
+            })}
           </ScrollRow>
         )}
-        {!channelsLoading && visibleChannels.length === 0 && (
+        {!channelsLoading && channels.length === 0 && (
           <p className="muted small">
             {channelsFailed
               ? 'Could not read your IPTV channels — playback has not been modified.'
@@ -261,10 +275,10 @@ export function Kids(): JSX.Element {
 
       <SeriesRail platform="kidseries" title="Film series" limit={0} />
 
-      {curatedBrand ? (
+      {curatedRows ? (
         <>
-          <KidsCuratedRail title="Top rated Movies" sub="Family-safe" items={kidsBrandTitles(curatedBrand, 'movie', 'rated')} moreHref="/brand/kidstab/kidstitles" />
-          <KidsCuratedRail title="Top rated TV" sub="Family-safe" items={kidsBrandTitles(curatedBrand, 'series', 'rated')} moreHref="/brand/kidstab/kidstitles" />
+          <KidsCuratedRail title="Top rated Movies" sub="Family-safe" items={curatedRows.ratedMovies} moreHref="/brand/kidstab/kidstitles" />
+          <KidsCuratedRail title="Top rated TV" sub="Family-safe" items={curatedRows.ratedTv} moreHref="/brand/kidstab/kidstitles" />
         </>
       ) : (
         <>

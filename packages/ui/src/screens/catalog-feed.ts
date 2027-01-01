@@ -41,6 +41,12 @@ export interface CatalogFeedPager {
   loadMore: () => void;
 }
 
+export interface CatalogFeedRetry {
+  done: boolean;
+  stalled: boolean;
+  retry: () => void;
+}
+
 /** True while at least one sibling feed can still auto-page. */
 export function hasLoadableCatalogFeed(feeds: readonly Pick<CatalogFeedPager, 'done' | 'stalled'>[]): boolean {
   return feeds.some((f) => !f.done && !f.stalled);
@@ -49,6 +55,11 @@ export function hasLoadableCatalogFeed(feeds: readonly Pick<CatalogFeedPager, 'd
 /** Advance every healthy sibling feed; a stalled one waits for explicit retry. */
 export function loadMoreCatalogFeeds(feeds: readonly CatalogFeedPager[]): void {
   for (const f of feeds) if (!f.done && !f.stalled) f.loadMore();
+}
+
+/** Retry every stalled sibling feed that has not ended. */
+export function retryStalledCatalogFeeds(feeds: readonly CatalogFeedRetry[]): void {
+  for (const f of feeds) if (f.stalled && !f.done) f.retry();
 }
 
 interface FeedState<T> {
@@ -71,16 +82,28 @@ interface PageEntry<T> {
  * stall/retry/seed/cancel rules are unit-testable with fake timers.
  */
 export function createCatalogFeed<T>(opts: CatalogFeedOptions<T> & { onChange?: (s: FeedState<T>) => void }) {
-  let current = opts;
+  let current: CatalogFeedOptions<T> & { onChange?: (s: FeedState<T>) => void } = opts;
+  let onChange = opts.onChange;
   const gen = { n: 0 };
   let inflight = false;
+  // Keys of `state.items`, maintained incrementally so demand passes never
+  // rescan the whole accumulated list.
+  const seenKeys = new Set<string>();
+  const normalizeSeed = (initialItems?: readonly T[]): { items: T[]; raw: number } => {
+    seenKeys.clear();
+    if (!initialItems || !initialItems.length) return { items: [], raw: 0 };
+    const seed = mergeCatalogItems(initialItems, [], current.keyOf);
+    for (let i = 0; i < seed.length; i++) seenKeys.add(current.keyOf(seed[i]));
+    return { items: seed, raw: initialItems.length };
+  };
+  const initialSeed = normalizeSeed(opts.initialItems);
   let state: FeedState<T> = {
-    items: opts.initialItems ? [...opts.initialItems] : [],
+    items: initialSeed.items,
     loading: false,
     done: false,
     stalled: false
   };
-  let cursor = state.items.length;
+  let cursor = initialSeed.raw;
 
   // Look-ahead state: raw source pages fetched ahead of demand, keyed by the
   // raw `skip` offset they belong to. Entries are consumed once by a demand
@@ -91,7 +114,7 @@ export function createCatalogFeed<T>(opts: CatalogFeedOptions<T> & { onChange?: 
 
   const emit = (patch: Partial<FeedState<T>>): void => {
     state = { ...state, ...patch };
-    current.onChange?.(state);
+    onChange?.(state);
   };
 
   const prefetchLimit = (): number => {
@@ -218,6 +241,7 @@ export function createCatalogFeed<T>(opts: CatalogFeedOptions<T> & { onChange?: 
           const res = await loadCatalogPage<T>({
             cursor: before,
             existing: state.items,
+            seenKeys,
             keyOf: o.keyOf,
             accept: o.accept,
             want: o.want ?? 20,
@@ -226,7 +250,9 @@ export function createCatalogFeed<T>(opts: CatalogFeedOptions<T> & { onChange?: 
           });
           if (myGen !== gen.n) return;
           cursor = res.cursor;
-          if (res.items.length) emit({ items: mergeCatalogItems(state.items, res.items, o.keyOf) });
+          // loadCatalogPage already rejected existing/duplicate keys against
+          // `seenKeys`, so accepted rows append directly.
+          if (res.items.length) emit({ items: state.items.concat(res.items) });
           if (res.done) { emit({ done: true }); return; }
           // `stoppedEarly` is a per-pass yield point, not an error/end. Keep
           // going automatically while the pass made progress (rows added or
@@ -267,21 +293,22 @@ export function createCatalogFeed<T>(opts: CatalogFeedOptions<T> & { onChange?: 
       gen.n += 1;
       inflight = false;
       clearPrefetch();
-      const seed = initialItems ? [...initialItems] : [];
-      cursor = seed.length;
-      emit({ items: seed, loading: false, done: false, stalled: false });
+      const seed = normalizeSeed(initialItems);
+      cursor = seed.raw;
+      emit({ items: seed.items, loading: false, done: false, stalled: false });
     },
     /** Late bootstrap seed: adopt only while untouched by fetching or paging. */
     adoptSeed(initialItems?: readonly T[]): boolean {
       if (!initialItems || !initialItems.length) return false;
       if (inflight || state.done || state.stalled || state.items.length > 0) return false;
-      const seed = [...initialItems];
-      cursor = seed.length;
-      emit({ items: seed });
+      const seed = normalizeSeed(initialItems);
+      cursor = seed.raw;
+      emit({ items: seed.items });
       return true;
     },
     setOptions(next: CatalogFeedOptions<T> & { onChange?: (s: FeedState<T>) => void }): void {
       current = next;
+      if (next.onChange) onChange = next.onChange;
     },
     request,
     /** Unmount: bump generation so a late response can never touch state. */
@@ -307,17 +334,18 @@ export function createCatalogFeed<T>(opts: CatalogFeedOptions<T> & { onChange?: 
 export function useCatalogFeed<T>(opts: CatalogFeedOptions<T>): CatalogFeed<T> {
   const { scope, initialItems, autoStart = true } = opts;
   const [snap, setSnap] = useState<FeedState<T>>(() => ({
-    items: initialItems ? [...initialItems] : [],
+    items: initialItems && initialItems.length ? mergeCatalogItems(initialItems, [], opts.keyOf) : [],
     loading: false,
     done: false,
     stalled: false
   }));
+  const onFeedChange = useCallback((s: FeedState<T>) => { setSnap(s); }, []);
   const ctlRef = useRef<ReturnType<typeof createCatalogFeed<T>> | null>(null);
   if (!ctlRef.current) {
-    ctlRef.current = createCatalogFeed<T>({ ...opts, onChange: (s) => setSnap({ ...s }) });
+    ctlRef.current = createCatalogFeed<T>({ ...opts, onChange: onFeedChange });
   }
   const ctl = ctlRef.current;
-  ctl.setOptions({ ...opts, onChange: (s) => setSnap({ ...s }) });
+  ctl.setOptions(opts);
 
   // Scope change (navigation, title, filter): cancel stale work and reseed.
   const scopeRef = useRef(scope);

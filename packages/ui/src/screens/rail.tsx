@@ -1,24 +1,20 @@
-import { memo, useEffect, useRef, useState } from 'react';
-import { api, peekCache } from '../api';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { api, catalogListCachePath, peekCache } from '../api';
 import { navigate } from '../store';
 import { PosterCard } from './catalog-cards';
 import { ScrollRow } from '../components/ScrollRow';
-import { lsGet, useInfiniteSentinel } from './shared';
+import { useInfiniteSentinel } from './shared';
 import { useCatalogFeed } from './catalog-feed';
+import { catalogTitleKey } from './catalog-paging';
 import type { CatalogTitle } from '@easyplay/core';
 
 const RAIL_PAGE_SIZE = 20;
 
 function cachedRailSeed(type: string, extra: string): CatalogTitle[] {
-  const cc = lsGet('easyplay.country');
-  const cSuf = cc ? `&country=${encodeURIComponent(cc)}` : '';
-  const compactKey = `/api/catalog/${type}/list?extra=${encodeURIComponent(extra)}&compact=1${cSuf}`;
-  const fullKey = `/api/catalog/${type}/list?extra=${encodeURIComponent(extra)}${cSuf}`;
-  const hit = peekCache<CatalogTitle[]>(compactKey, true) ?? peekCache<CatalogTitle[]>(fullKey, true);
+  const hit = peekCache<CatalogTitle[]>(catalogListCachePath(type, extra, 0, true), true) ??
+    peekCache<CatalogTitle[]>(catalogListCachePath(type, extra, 0), true);
   return Array.isArray(hit) ? hit : [];
 }
-
-const keyOf = (x: CatalogTitle): string => `${x.type}:${x.id}`;
 
 export const Rail = memo(function Rail({
   title,
@@ -40,7 +36,10 @@ export const Rail = memo(function Rail({
   // Seed from the bootstrap list or the cached page 0 of this exact query.
   // The feed's raw cursor equals the number of rows already held, so any seed
   // continues at its own length instead of skipping ahead.
-  const seed = initialItems?.length ? initialItems : cachedRailSeed(type, extra);
+  const seed = useMemo(
+    () => (initialItems?.length ? initialItems : cachedRailSeed(type, extra)),
+    [initialItems, type, extra]
+  );
   const feed = useCatalogFeed<CatalogTitle>({
     // Scope is the query identity only: a changing cache/seed must not reset
     // the feed after the user has already paged it.
@@ -48,7 +47,7 @@ export const Rail = memo(function Rail({
     initialItems: seed,
     autoStart: !deferLoad,
     want: RAIL_PAGE_SIZE,
-    keyOf,
+    keyOf: catalogTitleKey,
     accept: (item) => type === 'anime' || item.type === type,
     fetchPage: (from, o) => api.catalog.list(type, extra, from, o?.priority ? { compact: true, priority: o.priority } : { compact: true })
   });
@@ -83,6 +82,11 @@ export const Rail = memo(function Rail({
   const hasHiddenLocal = visibleCount < items.length;
   const canFetch = near && !deferLoad && !done && !stalled && !loading;
   useInfiniteSentinel(endRef, near && (hasHiddenLocal || canFetch), revealMore, '600px', `${visibleCount}:${items.length}:${done}:${stalled}:${deferLoad}`);
+  const shown = useMemo(() => items.slice(0, visibleCount), [items, visibleCount]);
+  const cards = useMemo(
+    () => shown.map((item, idx) => <PosterCard key={catalogTitleKey(item)} t={item} rail eager={eagerFirst && idx < 6} />),
+    [shown, eagerFirst]
+  );
 
   return (
     <section ref={railRef} className="rail-section">
@@ -101,9 +105,7 @@ export const Rail = memo(function Rail({
       <ScrollRow className="poster-rail">
         {near && loading && !items.length &&
           Array.from({ length: 6 }, (_, i) => <div key={i} className="skel skel-poster" />)}
-        {items.slice(0, visibleCount).map((item, idx) => (
-          <PosterCard key={`${item.type}:${item.id}`} t={item} rail eager={eagerFirst && idx < 6} />
-        ))}
+        {cards}
         {near && (hasHiddenLocal || stalled || (!done && !loading)) && (
           <div ref={endRef} style={hasHiddenLocal || stalled ? undefined : { minWidth: 8 }}>
             {stalled && (

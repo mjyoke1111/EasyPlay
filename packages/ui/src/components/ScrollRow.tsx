@@ -3,6 +3,12 @@ import { getPlatformInfo } from '../api';
 import { IconChevronLeft, IconChevronRight } from '../icons';
 import { getThemeState } from '../theme';
 
+let cachedIsTv: boolean | null = null;
+function scrollRowIsTv(): boolean {
+  if (cachedIsTv === null) cachedIsTv = getPlatformInfo().isTv;
+  return cachedIsTv;
+}
+
 export const ScrollRow = memo(function ScrollRow({
   className = 'row',
   children
@@ -10,9 +16,10 @@ export const ScrollRow = memo(function ScrollRow({
   className?: string;
   children: ReactNode;
 }): JSX.Element {
-  const isTv = getPlatformInfo().isTv;
+  const isTv = scrollRowIsTv();
   const ref = useRef<HTMLDivElement | null>(null);
   const rafIdRef = useRef(0);
+  const flagsRef = useRef({ left: false, right: false });
   const [canLeft, setCanLeft] = useState(false);
   const [canRight, setCanRight] = useState(false);
 
@@ -20,14 +27,19 @@ export const ScrollRow = memo(function ScrollRow({
     const el = ref.current;
     if (!el) return;
     const isRtl = typeof document !== 'undefined' && document.documentElement?.dir === 'rtl';
+    let nextLeft: boolean;
+    let nextRight: boolean;
     if (isRtl) {
       const scrolledLeft = Math.abs(el.scrollLeft);
-      setCanRight(scrolledLeft > 12);
-      setCanLeft(scrolledLeft + el.clientWidth < el.scrollWidth - 12);
+      nextRight = scrolledLeft > 12;
+      nextLeft = scrolledLeft + el.clientWidth < el.scrollWidth - 12;
     } else {
-      setCanLeft(el.scrollLeft > 12);
-      setCanRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 12);
+      nextLeft = el.scrollLeft > 12;
+      nextRight = el.scrollLeft + el.clientWidth < el.scrollWidth - 12;
     }
+    const prev = flagsRef.current;
+    if (prev.left !== nextLeft) { prev.left = nextLeft; setCanLeft(nextLeft); }
+    if (prev.right !== nextRight) { prev.right = nextRight; setCanRight(nextRight); }
   }, []);
 
   const scheduleSync = useCallback(() => {

@@ -4,7 +4,8 @@ import { isKidSafeTitle, type Brand as BrandInfo, type CatalogTitle } from '@eas
 import { navigate } from '../store';
 import { PosterCard } from './catalog-cards';
 import { ChipBar, gridPrefetchMargin, useInfiniteSentinel } from './shared';
-import { hasLoadableCatalogFeed, loadMoreCatalogFeeds, useCatalogFeed, type CatalogFeed } from './catalog-feed';
+import { hasLoadableCatalogFeed, loadMoreCatalogFeeds, retryStalledCatalogFeeds, useCatalogFeed } from './catalog-feed';
+import { catalogTitleKey } from './catalog-paging';
 import { BrandLogo, brandHubStyle } from '../brand-logos';
 
 const KIDS_PLATFORMS = new Set(['kids', 'kidseries']);
@@ -15,8 +16,6 @@ const KIND_OPTS: ReadonlyArray<readonly ['all' | 'movie' | 'series', string]> = 
   ['movie', 'Movies'],
   ['series', 'TV Shows']
 ];
-
-const titleKey = (t: CatalogTitle): string => `${t.type}:${t.id}`;
 
 export function Brand({ platform, id }: { platform: string; id: string }): JSX.Element {
   const [brandInfo, setBrandInfo] = useState<BrandInfo | null>(null);
@@ -56,7 +55,7 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
     scope: `${platform}|${id}|movie`,
     autoStart: enabledM,
     want: BRAND_PAGE,
-    keyOf: titleKey,
+    keyOf: catalogTitleKey,
     accept: (t) => t.type === 'movie',
     fetchPage: (from, o) => api.catalog.list('movie', `brand=${id}/movie`, from, o?.priority ? { priority: o.priority } : undefined)
   });
@@ -64,7 +63,7 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
     scope: `${platform}|${id}|series`,
     autoStart: enabledS,
     want: BRAND_PAGE,
-    keyOf: titleKey,
+    keyOf: catalogTitleKey,
     accept: (t) => t.type === 'series',
     fetchPage: (from, o) => api.catalog.list('series', `brand=${id}/series`, from, o?.priority ? { priority: o.priority } : undefined)
   });
@@ -74,36 +73,40 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
   const baseTitles = useMemo(() => {
     const seen = new Set<string>();
     const out: CatalogTitle[] = [];
-    for (const t of [...rawMovies, ...rawSeries, ...(brandInfo?.titles ?? [])]) {
-      if (!t.id || seen.has(titleKey(t))) continue;
-      seen.add(titleKey(t));
-      out.push(t);
-    }
+    const add = (list: readonly CatalogTitle[]): void => {
+      for (let i = 0; i < list.length; i++) {
+        const t = list[i];
+        if (!t.id) continue;
+        const key = catalogTitleKey(t);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(t);
+      }
+    };
+    add(rawMovies);
+    add(rawSeries);
+    if (brandInfo?.titles) add(brandInfo.titles);
     return out;
   }, [rawMovies, rawSeries, brandInfo]);
 
   const visible = useMemo(
     () => baseTitles.filter((t) =>
       (kind === 'all' || t.type === kind) &&
-      (!group || (t.tags ?? []).includes(group)) &&
-      (!kidsSafe || isKidSafeTitle(t, platform === 'kidseries' || platform === 'kids'))
+      (!group || Boolean(t.tags && t.tags.includes(group))) &&
+      (!kidsSafe || isKidSafeTitle(t, kidsSafe))
     ),
     [baseTitles, kind, group, kidsSafe]
   );
 
-  const feeds: Array<{ kind: 'movie' | 'series'; feed: CatalogFeed<CatalogTitle> }> = [
-    ...(kind !== 'series' ? [{ kind: 'movie' as const, feed: movieFeed }] : []),
-    ...(kind !== 'movie' ? [{ kind: 'series' as const, feed: seriesFeed }] : [])
-  ];
-  const pagerFeeds = feeds.map((f) => f.feed);
-  const canLoadMore = feeds.some((f) => !f.feed.done);
-  const stalled = feeds.filter((f) => f.feed.stalled);
-  const loadingAny = feeds.some((f) => f.feed.loading);
+  const pagerFeeds = kind === 'series' ? [seriesFeed] : kind === 'movie' ? [movieFeed] : [movieFeed, seriesFeed];
+  const canLoadMore = pagerFeeds.some((f) => !f.done);
+  const anyStalled = pagerFeeds.some((f) => f.stalled);
+  const loadingAny = pagerFeeds.some((f) => f.loading);
   const canAutoLoad = hasLoadableCatalogFeed(pagerFeeds);
-  const anyError = brandsError || (!canAutoLoad && stalled.length > 0 && baseTitles.length === 0);
+  const anyError = brandsError || (!canAutoLoad && anyStalled && baseTitles.length === 0);
 
   const retryStalled = (): void => {
-    for (const f of stalled) f.feed.retry();
+    retryStalledCatalogFeeds(pagerFeeds);
   };
 
   const loadMore = (): void => {
@@ -122,7 +125,16 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
     `${kind}|${rawMovies.length}|${rawSeries.length}|${group}|${brandInfo?.titles?.length ?? 0}|${movieFeed.loading}|${seriesFeed.loading}|${movieFeed.stalled}|${seriesFeed.stalled}`
   );
 
-  const groups = brandInfo?.groups ?? [];
+  const groups = brandInfo?.groups;
+  const groupOptions = useMemo(
+    () => (groups && groups.length ? [['', 'All groups'] as const, ...groups.map((g) => [g.id, g.name] as const)] : []),
+    [groups]
+  );
+  const grid = useMemo(() => (visible.length > 0 ? (
+    <div className="poster-grid">
+      {visible.map((t) => <PosterCard key={catalogTitleKey(t)} t={t} />)}
+    </div>
+  ) : null), [visible]);
   return (
     <div className="screen">
       <div className="toolbar">
@@ -134,8 +146,8 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
         <span className="muted small">{visible.length}</span>
       </div>
       <ChipBar items={KIND_OPTS} active={kind} onSelect={setKind} />
-      {groups.length > 0 && (
-        <ChipBar items={[['', 'All groups'], ...groups.map((g) => [g.id, g.name] as const)]} active={group} onSelect={setGroup} />
+      {groups && groups.length > 0 && (
+        <ChipBar items={groupOptions} active={group} onSelect={setGroup} />
       )}
       {brandsError && brands.length === 0 && (
         <div className="empty-state">
@@ -154,8 +166,8 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
       )}
       {!(brandsError && brands.length === 0) && !anyError && !loadingAny && visible.length === 0 && baseTitles.length > 0 && (
         <div className="empty-state">
-          <p>{stalled.length > 0 ? 'No titles match this filter yet — more titles may exist.' : 'No titles match this filter.'}</p>
-          {stalled.length > 0 && (
+          <p>{anyStalled ? 'No titles match this filter yet — more titles may exist.' : 'No titles match this filter.'}</p>
+          {anyStalled && (
             <button data-nav className="chipbtn" onClick={retryStalled}>Load more</button>
           )}
         </div>
@@ -163,14 +175,10 @@ export function Brand({ platform, id }: { platform: string; id: string }): JSX.E
       {!(brandsError && brands.length === 0) && !anyError && !loadingAny && visible.length === 0 && baseTitles.length === 0 && !canLoadMore && (
         <div className="empty-state"><p>Nothing in this brand right now.</p></div>
       )}
-      {visible.length > 0 && (
-        <div className="poster-grid">
-          {visible.map((t) => <PosterCard key={`${t.type}:${t.id}`} t={t} />)}
-        </div>
-      )}
+      {grid}
       {!(brandsError && brands.length === 0) && canLoadMore && (
         <div ref={sentinelRef} className="loadmore">
-          {loadingAny ? <span className="muted small">Loading more…</span> : stalled.length > 0 ? (
+          {loadingAny ? <span className="muted small">Loading more…</span> : anyStalled ? (
             <button data-nav className="chipbtn" onClick={retryStalled}>Could not load more — retry</button>
           ) : null}
         </div>

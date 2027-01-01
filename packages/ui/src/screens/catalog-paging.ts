@@ -24,6 +24,12 @@ export interface CatalogPageOptions<T> {
   existing: readonly T[];
   fetchPage: (skip: number) => Promise<T[]>;
   keyOf: (item: T) => string;
+  /**
+   * Optional key set of `existing` kept by long-lived callers. When supplied,
+   * `existing` is not rescanned and keys of newly accepted rows are added only
+   * after a successful (non-cancelled) pass, so a failed pass can be retried.
+   */
+  seenKeys?: Set<string>;
   accept?: (item: T) => boolean;
   want?: number;
   /** Upper bound for consecutive pages that yield no new accepted items. */
@@ -39,6 +45,9 @@ export interface CatalogPageOptions<T> {
 export const CATALOG_MAX_EMPTY_PAGES = 8;
 export const CATALOG_MAX_PAGES_PER_PASS = 12;
 
+/** Shared item identity for catalog cards/feeds. */
+export const catalogTitleKey = (item: { type: string; id: string }): string => `${item.type}:${item.id}`;
+
 /**
  * Fetch until `want` new accepted items are found, the source ends, or the
  * per-pass request/empty-page budget is exhausted.
@@ -49,8 +58,10 @@ export async function loadCatalogPage<T>(opts: CatalogPageOptions<T>): Promise<C
   const maxEmpty = Math.max(1, opts.maxEmptyPages ?? CATALOG_MAX_EMPTY_PAGES);
   const maxPages = Math.max(1, opts.maxPages ?? CATALOG_MAX_PAGES_PER_PASS);
   const seen = new Set<string>();
-  for (const item of opts.existing) seen.add(opts.keyOf(item));
+  const baseSeen = opts.seenKeys;
+  if (!baseSeen) for (const item of opts.existing) seen.add(opts.keyOf(item));
   const added: T[] = [];
+  const addedKeys: string[] = [];
   let cursor = Math.max(0, opts.cursor);
   let pages = 0;
   let emptyPages = 0;
@@ -69,20 +80,23 @@ export async function loadCatalogPage<T>(opts: CatalogPageOptions<T>): Promise<C
       done = true;
       break;
     }
+    const rawKeys = new Array<string>(raw.length);
+    for (let i = 0; i < raw.length; i++) rawKeys[i] = opts.keyOf(raw[i]);
     // A source that ignores the skip cursor returns the same page again. Stop
     // on any exact repeat (consecutive or alternating), not just the previous
     // page, instead of re-fetching a loop for the whole budget.
-    const signature = raw.map((it) => opts.keyOf(it)).join('\u0001');
+    const signature = rawKeys.join('\u0001');
     const repeated = signature.length > 0 && seenSignatures.has(signature);
     if (signature.length > 0) seenSignatures.add(signature);
     cursor = before + raw.length;
     let fresh = 0;
-    for (const item of raw) {
-      const key = opts.keyOf(item);
-      if (!key || seen.has(key)) continue;
+    for (let i = 0; i < raw.length; i++) {
+      const key = rawKeys[i];
+      if (!key || seen.has(key) || (baseSeen && baseSeen.has(key))) continue;
       seen.add(key);
-      if (opts.accept && !opts.accept(item)) continue;
-      added.push(item);
+      if (opts.accept && !opts.accept(raw[i])) continue;
+      added.push(raw[i]);
+      addedKeys.push(key);
       fresh += 1;
     }
     if (fresh === 0) emptyPages += 1;
@@ -91,6 +105,8 @@ export async function loadCatalogPage<T>(opts: CatalogPageOptions<T>): Promise<C
     if (added.length >= want) break;
     if (emptyPages >= maxEmpty) { stoppedEarly = true; break; }
   }
+  if (opts.isCancelled?.()) return { items: [], cursor: opts.cursor, loadedPages: pages, done: false, stoppedEarly: false };
+  if (baseSeen) for (const key of addedKeys) baseSeen.add(key);
   return { items: added, cursor, loadedPages: pages, done, stoppedEarly };
 }
 

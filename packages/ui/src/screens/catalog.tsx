@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, catalogListCachePath, catalogRowsCachePath, isDesktop, desktopBridge, peekCache, prefetchCatalogRow } from '../api';
 import { openPlayer, navigate } from '../store';
 import { IconIptv } from '../icons';
@@ -10,7 +10,8 @@ import {
 import { ANIME_GENRES, isKidSafeTitle, type CatalogTitle, type Brand, type SportEvent, type IptvChannel } from '@easyplay/core';
 import { PosterCard, formatEventTime, openSportLink, SportEventCard, SportLinkModal } from './catalog-cards';
 import { BrandLogo, brandHubStyle } from '../brand-logos';
-import { useCatalogFeed } from './catalog-feed';
+import { loadMoreCatalogFeeds, retryStalledCatalogFeeds, useCatalogFeed } from './catalog-feed';
+import { catalogTitleKey } from './catalog-paging';
 export { PosterCard, formatEventTime, openSportLink, SportEventCard, SportLinkModal };
 
 const TABS = [
@@ -45,7 +46,7 @@ export function catalogFeedExtra(type: string, listing: string, lang: string, ge
   return listing === 'popular' ? '' : listing;
 }
 
-function CatalogGrid({ type, extra }: { type: string; extra: string }): JSX.Element {
+const CatalogGrid = memo(function CatalogGrid({ type, extra }: { type: string; extra: string }): JSX.Element {
   const seed = useMemo<CatalogTitle[] | undefined>(() => {
     const hit = peekCache<CatalogTitle[]>(catalogListCachePath(type, extra, 0), true);
     if (!Array.isArray(hit) || !hit.length) return undefined;
@@ -59,19 +60,23 @@ function CatalogGrid({ type, extra }: { type: string; extra: string }): JSX.Elem
     autoStart: true,
     want: 48,
     prefetchPages: 2,
-    keyOf: (x) => `${x.type}:${x.id}`,
+    keyOf: catalogTitleKey,
     accept: (item) => isSectionItem(type, item),
     fetchPage: (from, o) => api.catalog.list(type, extra, from, o?.priority ? { priority: o.priority } : undefined)
   });
   const { items, loading, done, stalled, loadMore, retry } = feed;
   const sentinelRef = useRef<HTMLDivElement | null>(null);
-  const visible = useMemo(() => items.filter((t) => isSectionItem(type, t)), [items, type]);
   // Auto paging pauses on a failed page; retry clears the stall without ever marking the source done.
-  useInfiniteSentinel(sentinelRef, !done && !stalled && !loading && visible.length > 0, loadMore, gridPrefetchMargin(), visible.length);
-  const failed = stalled && !loading && visible.length === 0;
+  useInfiniteSentinel(sentinelRef, !done && !stalled && !loading && items.length > 0, loadMore, gridPrefetchMargin(), items.length);
+  const failed = stalled && !loading && items.length === 0;
+  const grid = useMemo(() => (items.length > 0 ? (
+    <div className="poster-grid">
+      {items.map((t, idx) => <PosterCard key={t.type + ':' + t.id} t={t} eager={idx < 8} />)}
+    </div>
+  ) : null), [items]);
   return (
     <>
-      {visible.length === 0 && !done && !stalled && (
+      {items.length === 0 && !done && !stalled && (
         <div className="poster-grid" aria-busy="true">
           {Array.from({ length: 12 }, (_, i) => <div key={i} className="skel skel-poster" style={{ width: '100%' }} />)}
         </div>
@@ -82,25 +87,21 @@ function CatalogGrid({ type, extra }: { type: string; extra: string }): JSX.Elem
           <button data-nav className="chipbtn" onClick={retry}>Retry</button>
         </div>
       )}
-      {visible.length > 0 && (
-        <div className="poster-grid">
-          {visible.map((t, idx) => <PosterCard key={t.id + t.type} t={t} eager={idx < 8} />)}
-        </div>
-      )}
-      {visible.length > 0 && !done && !stalled && (
+      {grid}
+      {items.length > 0 && !done && !stalled && (
         <div ref={sentinelRef} className="muted small" style={{ textAlign: 'center', padding: '14px 0' }}>
           {loading ? 'Loading more…' : null}
         </div>
       )}
-      {visible.length > 0 && stalled && (
+      {items.length > 0 && stalled && (
         <div className="loadmore">
           <button type="button" data-nav className="chipbtn" onClick={retry}>Could not load more — retry</button>
         </div>
       )}
-      {visible.length === 0 && done && <div className="muted">Nothing here right now.</div>}
+      {items.length === 0 && done && <div className="muted">Nothing here right now.</div>}
     </>
   );
-}
+});
 
 export function Catalog({ type }: { type: string }): JSX.Element {
   const tab = TABS.find((t) => t.type === type) ?? TABS[0];
@@ -273,7 +274,7 @@ export function Platform({ id }: { id: string }): JSX.Element {
     scope: `${id}|movie`,
     autoStart: !isSeriesList,
     want: 48,
-    keyOf: (x) => `${x.type}:${x.id}`,
+    keyOf: catalogTitleKey,
     accept: (t) => t.type === 'movie',
     fetchPage: (from, o) => api.catalog.platformList(id, 'movie', from, '', o?.priority ? { priority: o.priority } : undefined)
   });
@@ -281,7 +282,7 @@ export function Platform({ id }: { id: string }): JSX.Element {
     scope: `${id}|series`,
     autoStart: !isSeriesList,
     want: 48,
-    keyOf: (x) => `${x.type}:${x.id}`,
+    keyOf: catalogTitleKey,
     accept: (t) => t.type === 'series',
     fetchPage: (from, o) => api.catalog.platformList(id, 'series', from, '', o?.priority ? { priority: o.priority } : undefined)
   });
@@ -293,22 +294,24 @@ export function Platform({ id }: { id: string }): JSX.Element {
     const kidsOnly = id === 'kids' ? isKidSafeTitle : null;
     if (activeBrand) {
       const list = kidsOnly ? (activeBrand.titles ?? []).filter((t) => kidsOnly(t)) : (activeBrand.titles ?? []);
-      return group ? list.filter((t) => (t.tags ?? []).includes(group)) : list;
+      return group ? list.filter((t) => Boolean(t.tags && t.tags.includes(group))) : list;
     }
     const seen = new Set<string>();
     const out: CatalogTitle[] = [];
-    const src: CatalogTitle[] = [...movies, ...series];
-    // Curated brandInfo.titles stay visible when the optional feed pages fail (or never yielded anything).
-    if (!src.length || movieFeed.stalled || seriesFeed.stalled) {
-      for (const b of brands) {
-        for (const item of b.titles ?? []) src.push(item);
-      }
-    }
-    for (const item of src) {
-      if (kidsOnly && !kidsOnly(item)) continue;
+    const add = (item: CatalogTitle): void => {
+      if (kidsOnly && !kidsOnly(item)) return;
       if (!seen.has(item.id)) {
         seen.add(item.id);
         out.push(item);
+      }
+    };
+    for (let i = 0; i < movies.length; i++) add(movies[i]);
+    for (let i = 0; i < series.length; i++) add(series[i]);
+    // Curated brandInfo.titles stay visible when the optional feed pages fail (or never yielded anything).
+    if ((!movies.length && !series.length) || movieFeed.stalled || seriesFeed.stalled) {
+      for (const b of brands) {
+        const titles = b.titles ?? [];
+        for (let i = 0; i < titles.length; i++) add(titles[i]);
       }
     }
     return out;
@@ -326,8 +329,7 @@ export function Platform({ id }: { id: string }): JSX.Element {
 
   const loadMore = useCallback((): void => {
     if (activeBrand || loadingMore) return;
-    if (!movieFeed.done && !movieFeed.stalled) movieFeed.loadMore();
-    if (!seriesFeed.done && !seriesFeed.stalled) seriesFeed.loadMore();
+    loadMoreCatalogFeeds([movieFeed, seriesFeed]);
   }, [
     activeBrand, loadingMore,
     movieFeed.done, movieFeed.stalled, movieFeed.loadMore,
@@ -335,9 +337,13 @@ export function Platform({ id }: { id: string }): JSX.Element {
   ]);
 
   const retryStalled = (): void => {
-    if (movieFeed.stalled && !movieFeed.done) movieFeed.retry();
-    if (seriesFeed.stalled && !seriesFeed.done) seriesFeed.retry();
+    retryStalledCatalogFeeds([movieFeed, seriesFeed]);
   };
+  const grid = useMemo(() => (
+    <div className="poster-grid">
+      {all.map((t) => <PosterCard key={t.type + ':' + t.id} t={t} />)}
+    </div>
+  ), [all]);
 
   useInfiniteSentinel(
     sentinelRef,
@@ -422,9 +428,7 @@ export function Platform({ id }: { id: string }): JSX.Element {
         </div>
       )}
       {!initialLoading && (
-        <div className="poster-grid">
-          {all.map((t) => <PosterCard key={t.id + t.type} t={t} />)}
-        </div>
+        grid
       )}
       {failed && all.length === 0 && (
         <div className="empty-state">
