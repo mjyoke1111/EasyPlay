@@ -306,7 +306,7 @@ export class DownloadManager {
       return 0;
     }
 
-    let head = Buffer.alloc(0);
+    let head: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     let isPngMode: boolean | null = null;
     const pngChunks: Buffer[] = [];
     let partOut: fs.WriteStream | null = null;

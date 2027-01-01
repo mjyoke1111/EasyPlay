@@ -1,0 +1,20 @@
+{
+  "appId": "app.easyplay.mobile",
+  "appName": "easyPLAY",
+  "webDir": "../ui/dist",
+  "android": {
+    "allowMixedContent": true,
+    "captureInput": true,
+    "backgroundColor": "#0E0C13"
+  },
+  "ios": {
+    "allowsLinkPreview": false,
+    "contentInset": "never",
+    "backgroundColor": "#0E0C13",
+    "preferredContentMode": "recommended"
+  },
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true
+  }
+}
