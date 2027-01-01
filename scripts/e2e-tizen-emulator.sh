@@ -511,25 +511,45 @@ signing_bypass_install() {
   echo "[tizen-10] SIGNING BYPASSED: device certificate store (diagnostic):"
   timeout 30 sdb -s "$SERIAL" shell "ls -la /usr/share/cert-svc 2>&1; ls -la /usr/share/cert-svc/certchain 2>&1; ls -la /opt/usr/share/cert-svc 2>&1; ls -la /etc/cert-svc 2>&1" 2>&1 | head -60 || true
   timeout 60 sdb -s "$SERIAL" push "$wgt" "$remote" 2>&1 | tail -2 || true
-  echo "[tizen-10] SIGNING BYPASSED: attempt 1 - pkgcmd with the installer's no-verify switch"
-  out=$(timeout 90 sdb -s "$SERIAL" shell "pkgcmd -i -t wgt -p '${remote}' -q --no-verify" 2>&1 || true)
+  echo "[tizen-10] SIGNING BYPASSED: certificate material shipped with Studio:"
+  timeout 30 ls -la "${DIST_BASE}/sdk-public" 2>&1 | head -20 || true
+  for f in "${DIST_BASE}/sdk-public/tizen-distributor-signer-new.p12" "${DIST_BASE}/sdk-public/tizen-distributor-signer.p12"; do
+    [ -f "$f" ] || continue
+    echo "[tizen-10] SIGNING BYPASSED: $f"
+    { openssl pkcs12 -legacy -in "$f" -passin "pass:${DIST_PASS}" -nokeys -clcerts 2>/dev/null \
+      || openssl pkcs12 -in "$f" -passin "pass:${DIST_PASS}" -nokeys -clcerts 2>/dev/null; } \
+      | openssl x509 -noout -subject -issuer -dates 2>&1 | head -6 || true
+  done
+  for f in "${DIST_BASE}/sdk-public/tizen-distributor-ca-new.cer" "${DIST_BASE}/sdk-public/tizen-distributor-ca.cer"; do
+    [ -f "$f" ] || continue
+    echo "[tizen-10] SIGNING BYPASSED: $f"
+    openssl x509 -in "$f" -noout -subject -issuer -dates 2>&1 | head -6 || true
+  done
+  echo "[tizen-10] SIGNING BYPASSED: author certificate in use:"
+  timeout 30 "${TIZEN_HOME}/jdk/bin/keytool" -list -v -keystore "$AUTHOR_P12" -storetype PKCS12 \
+    -storepass "$CERT_PASS" 2>&1 | grep -iE 'Owner|Issuer|Valid|Certificate\[|Signature algorithm' | head -12 || true
+  echo "[tizen-10] SIGNING BYPASSED: device trust store locations:"
+  timeout 60 sdb -s "$SERIAL" shell "find / -xdev \( -iname '*cert-svc*' -o -iname '*certchain*' -o -iname '*security-server*' \) 2>/dev/null | head -40; echo '--- cert daemons ---'; ps -ef 2>/dev/null | grep -iE 'cert|security' | grep -v grep | head -10" 2>&1 | head -70 || true
+  echo "[tizen-10] SIGNING BYPASSED: attempt 1 - SDK debug-mode install (pkgcmd -G)"
+  out=$(timeout 90 sdb -s "$SERIAL" shell "pkgcmd -i -t wgt -p '${remote}' -q -G" 2>&1 || true)
   echo "$out"
   if echo "$out" | grep -qiE 'val\[ok\]|end process \(ok\)'; then
-    echo "[tizen-10] SIGNING BYPASSED: installed via pkgcmd --no-verify"
+    echo "[tizen-10] SIGNING BYPASSED: installed via pkgcmd -G (SDK debug mode)"
     return 0
   fi
-  echo "[tizen-10] SIGNING BYPASSED: attempt 2 - trust our distributor chain on the device, then retry"
+  echo "[tizen-10] SIGNING BYPASSED: attempt 2 - trust our distributor CA on the device, then retry"
   ca="${DIST_BASE}/sdk-public/tizen-distributor-ca-new.cer"
+  [ -f "$ca" ] || ca="${DIST_BASE}/sdk-public/tizen-distributor-ca.cer"
   if [ -f "$ca" ]; then
     timeout 60 sdb -s "$SERIAL" push "$ca" /tmp/easyplay-dist-ca.cer >/dev/null 2>&1 || true
-    timeout 60 sdb -s "$SERIAL" shell "mount -o remount,rw / 2>&1 | head -2; for d in /usr/share/cert-svc/certchain /etc/cert-svc/certchain /opt/usr/share/cert-svc/certchain /usr/share/cert-svc; do if [ -d \"\$d\" ]; then cp /tmp/easyplay-dist-ca.cer \"\$d/\" 2>/dev/null && echo \"SIGNING BYPASSED: added distributor CA to \$d\"; fi; done" 2>&1 | head -20 || true
-    timeout 60 sdb -s "$SERIAL" shell "systemctl restart cert-svc 2>&1 || (pkill -f cert-svc 2>/dev/null; echo 'SIGNING BYPASSED: cert-svc restarted via pkill')" 2>&1 | head -5 || true
-    sleep 3
+    timeout 90 sdb -s "$SERIAL" shell "mount -o remount,rw / 2>&1 | head -2; for d in /usr/share/cert-svc/certchain /opt/usr/share/cert-svc/certchain /etc/cert-svc/certchain /usr/share/cert-svc; do mkdir -p \"\$d\" 2>/dev/null; cp /tmp/easyplay-dist-ca.cer \"\$d/\" 2>/dev/null && echo \"SIGNING BYPASSED: added distributor CA to \$d\"; done" 2>&1 | head -20 || true
+    timeout 60 sdb -s "$SERIAL" shell "for s in cert-svc.service security-server.service; do systemctl restart \$s 2>/dev/null && echo \"SIGNING BYPASSED: restarted \$s\"; done; pkill -f cert-svc 2>/dev/null && echo 'SIGNING BYPASSED: cert-svc killed for respawn'" 2>&1 | head -10 || true
+    sleep 4
   fi
   out=$(timeout 90 sdb -s "$SERIAL" shell "pkgcmd -i -t wgt -p '${remote}' -q" 2>&1 || true)
   echo "$out"
   if echo "$out" | grep -qiE 'val\[ok\]|end process \(ok\)'; then
-    echo "[tizen-10] SIGNING BYPASSED: installed after trusting the distributor chain on the device"
+    echo "[tizen-10] SIGNING BYPASSED: installed after adding the distributor CA to the device store"
     return 0
   fi
   echo "[tizen-10] SIGNING BYPASSED: the relaxed install was still rejected"
