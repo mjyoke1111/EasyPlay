@@ -2,7 +2,7 @@
 
 Current verification status for **easyPLAY** across all supported platforms.
 
-_Last verified baseline: **v3.10.0** (+ 7-Platform Real OS Emulator E2E Suite + 13-Surface Autonomous End-User Agent QA) — v3.10.0 adds the dedicated **Kids & Family hub** (`#/kids`, default Home row, Home shortcut, rating/genre safe-title filtering, Kids studios, live kids channels) and upgrades the **end-of-episode Up next card** (thumbnail, overview, Play next episode / Not now, 8-second countdown, synced `autoplayNextEpisode` setting across Web, Desktop, Android/iOS and Smart TV). See [docs/TESTING.md](TESTING.md) for the full matrix, [docs/ROADMAP.md](ROADMAP.md) for the continuation record, and [CHANGELOG.md](../CHANGELOG.md) for release notes._
+_Last verified baseline: **v3.12.1** (build 55) — Kids hub refresh, continuous raw-cursor catalog paging, Watch-on source chips with selected-first manual chains, quality-first cache settling, WARP regional routes, and the TypeScript 7 toolchain upgrade. Published across GitHub Releases (38 assets with verified SHA-256 checksums), GHCR multi-arch images, the strict-BYO EasyPlay-Tizen mirror, and the configured store pipeline. See [docs/TESTING.md](TESTING.md) for the full matrix, [docs/ROADMAP.md](ROADMAP.md) for the continuation record, and [CHANGELOG.md](../CHANGELOG.md) for release notes._
 
 ## Verification Commands
 
