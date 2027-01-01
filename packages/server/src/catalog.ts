@@ -431,9 +431,10 @@ export class CatalogService {
     const langs = languagesForCountry(country);
     if (langs.length) {
       const mKey = `local:merged:${type}:${country}`;
-      let released = this.getParsed<CatalogTitle[]>(mKey);
-      if (!released) {
+      let pool = this.getParsed<CatalogTitle[]>(mKey);
+      if (!pool) {
         const lists = await Promise.all(langs.slice(0, 5).map((l) => this.rank(type, `new:${l}`)));
+        const complete = lists.every((l) => l !== null);
         const merged = new Map<string, CatalogTitle>();
         const maxLen = Math.max(0, ...lists.map((l) => l?.length ?? 0));
         for (let i = 0; i < maxLen; i++) {
@@ -442,9 +443,10 @@ export class CatalogService {
             if (item && !merged.has(item.id)) merged.set(item.id, item);
           }
         }
-        released = this.filterReleased([...merged.values()]);
-        if (released.length) this.putParsed(mKey, released);
+        pool = [...merged.values()];
+        if (complete && pool.length) this.putParsed(mKey, pool);
       }
+      const released = this.filterReleased(pool);
       if (released.length > 0) return released.slice(skip, skip + 50);
     }
     const fallbackLang = langs[0] || 'English';
@@ -1484,9 +1486,9 @@ export class CatalogService {
         }
         if (batch.length) {
           const prefixLen = Math.min(state.frozen, state.items.length);
-          state.items = state.items.slice(0, prefixLen)
-            .concat(state.items.slice(prefixLen), batch)
-            .sort(opts!.sort!);
+          const prefix = state.items.slice(0, prefixLen);
+          const tail = state.items.slice(prefixLen).concat(batch).sort(opts!.sort!);
+          state.items = prefix.concat(tail);
         }
         if (state.transientFailed || state.exhausted) break;
       }

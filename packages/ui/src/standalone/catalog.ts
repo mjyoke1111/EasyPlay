@@ -1704,11 +1704,11 @@ function parseDeeplinkMirror(text: string): Record<string, unknown> {
   memoDeeplinkMirrorParsed = next;
   return next;
 }
-let memoDlBaseKey = '';
+let memoDlBaseKey: string | null = null;
 let memoDlBaseTable: Record<string, DeeplinkTemplateEntry> = {};
 function deeplinkBaseTable(mirrorText: string | null): Record<string, DeeplinkTemplateEntry> {
   const key = IS_BYO_SOURCES ? '1' : (mirrorText ?? '');
-  if (key === memoDlBaseKey) return memoDlBaseTable;
+  if (memoDlBaseKey !== null && key === memoDlBaseKey) return memoDlBaseTable;
   const table: Record<string, DeeplinkTemplateEntry> = {};
   const merge = (raw: Record<string, unknown>): void => {
     for (const [k, v] of Object.entries(raw)) if (!k.startsWith('@') && v && typeof v === 'object' && !Array.isArray(v)) table[k] = { ...(table[k] ?? {}), ...(v as Record<string, unknown>) };

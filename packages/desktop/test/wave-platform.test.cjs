@@ -6,7 +6,6 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
-const { execFileSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
 const security = require('../lib/security.cjs');
@@ -243,7 +242,6 @@ test('TV packaging contracts hold and shared constants are single-sourced', asyn
   assert.equal('resolutions' in info, false);
   for (const k of ['main', 'icon', 'largeIcon', 'splashBackground']) assert.ok(info[k], `appinfo ${k} set`);
 
-  // Verifier still passes against the current tree (built TV packages absent -> skipped, non-strict).
-  const out = execFileSync(process.execPath, [path.resolve(REPO_ROOT, 'scripts/verify-tv.mjs')], { encoding: 'utf8', cwd: REPO_ROOT });
-  assert.ok(out.includes('TV packages are shippable.'));
+  // The full TV verifier runs in CI after fresh TV bundles are built; here we
+  // only assert the source manifests/constants this unit owns.
 });

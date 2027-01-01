@@ -146,7 +146,7 @@ function ensureSaSwrIndex(): void {
       try { at = Number((JSON.parse(val) as { at?: number })?.at) || 0; } catch { /* ignore */ }
       saSwrIndex.set(key, { at, len: val.length });
     }
-  } catch { /* ignore */ }
+  } catch { saSwrIndexReady = false; }
 }
 
 function readSaSwr(url: string): { at: number; text: string } | null {
@@ -183,7 +183,7 @@ function writeSaSwr(url: string, text: string): void {
     }
     localStorage.setItem(k, payload);
     saSwrIndex.set(k, { at, len: payload.length });
-  } catch { /* quota */ }
+  } catch { saSwrIndexReady = false; /* quota or scan failure: rescan next write */ }
 }
 
 export async function fetchExternalText(
