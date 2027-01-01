@@ -160,12 +160,60 @@ if ! tizen certificate -a EasyPlayCI -p "$CERT_PASS" -c US -s CA -ct SanFrancisc
   tizen certificate -a EasyPlayCI -p "$CERT_PASS" -c US -s CA -ct SanFrancisco -o EasyPlay -n "EasyPlay CI" -e "ci@easyplay.app" -f EasyPlayCI 2>&1 | tee -a "$cert_log" || true
 fi
 AUTHOR_P12=$(find "${HOME}/tizen-studio-data" -name 'EasyPlayCI.p12' | head -1)
+
+# Tizen Studio's certificate generator is what normally makes the author
+# certificate, and on these runners it exits with no error and leaves the
+# keystore empty. Do its job directly instead: Tizen's public distributor key
+# ships inside Tizen Studio (with its published password), the generator signs
+# the author certificate with it, and that chain is what the emulator trusts.
+make_author_cert() {
+  local dist_p12="${DIST_BASE}/sdk-public/tizen-distributor-signer-new.p12"
+  local dist_ca="${DIST_BASE}/sdk-public/tizen-distributor-ca-new.cer"
+  local work
+  work="$(mktemp -d)"
+  openssl pkcs12 -in "$dist_p12" -passin "pass:${DIST_PASS}" -nocerts -nodes \
+    -out "$work/dist.key" >/dev/null 2>&1 || true
+  openssl pkcs12 -in "$dist_p12" -passin "pass:${DIST_PASS}" -nokeys -clcerts \
+    -out "$work/dist.crt" >/dev/null 2>&1 || true
+  if [ ! -s "$work/dist.key" ] || [ ! -s "$work/dist.crt" ]; then
+    echo "[tizen-10] ERROR: could not read the public distributor key from $dist_p12" >&2
+    rm -rf "$work"
+    return 1
+  fi
+  openssl genrsa -out "$work/author.key" 2048 >/dev/null 2>&1
+  openssl req -new -key "$work/author.key" \
+    -subj "/C=US/ST=CA/L=SanFrancisco/O=EasyPlay/CN=EasyPlay CI/emailAddress=ci@easyplay.app" \
+    -out "$work/author.csr" >/dev/null 2>&1
+  cat > "$work/ext.cnf" <<'EXT'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,nonRepudiation
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid,issuer
+EXT
+  openssl x509 -req -in "$work/author.csr" -CA "$work/dist.crt" -CAkey "$work/dist.key" \
+    -CAcreateserial -days 3650 -sha256 -extfile "$work/ext.cnf" \
+    -out "$work/author.crt" >/dev/null 2>&1
+  if [ ! -s "$work/author.crt" ]; then
+    echo "[tizen-10] ERROR: could not sign the author certificate with the distributor CA" >&2
+    rm -rf "$work"
+    return 1
+  fi
+  cat "$work/author.crt" > "$work/chain.crt"
+  [ -f "$dist_ca" ] && cat "$dist_ca" >> "$work/chain.crt"
+  rm -f "${CERT_DIR}/EasyPlayCI.p12"
+  openssl pkcs12 -export -inkey "$work/author.key" -in "$work/author.crt" \
+    -certfile "$work/chain.crt" -name EasyPlayCI -passout "pass:${CERT_PASS}" \
+    -out "${CERT_DIR}/EasyPlayCI.p12" >/dev/null 2>&1
+  rm -rf "$work"
+  [ -s "${CERT_DIR}/EasyPlayCI.p12" ]
+}
+
+if [ -z "$AUTHOR_P12" ] && make_author_cert; then
+  echo "[tizen-10] Author certificate generated and signed by the public distributor CA"
+  AUTHOR_P12="${CERT_DIR}/EasyPlayCI.p12"
+fi
 if [ -z "$AUTHOR_P12" ]; then
-  # Last resort: a self-signed author certificate made with the bundled JDK.
-  # Tizen signs WGTs with the profile's author key and the public distributor
-  # certificate, so a keytool-generated PKCS12 with the same alias and password
-  # works when the Tizen certificate generator cannot run.
-  echo "[tizen-10] WARNING: tizen certificate produced no author certificate; generating one with keytool (self-signed, so a Tizen emulator may reject the signature chain)"
+  echo "[tizen-10] WARNING: no distributor-signed author certificate; falling back to a self-signed one (a Tizen emulator will reject the chain)"
   keytool_bin="${TIZEN_HOME}/jdk/bin/keytool"
   [ -x "$keytool_bin" ] || keytool_bin=keytool
   rm -f "${CERT_DIR}/EasyPlayCI.p12"
