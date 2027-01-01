@@ -212,11 +212,30 @@ EXT
   cat "$work/author.crt" > "$work/chain.crt"
   [ -f "$dist_ca" ] && cat "$dist_ca" >> "$work/chain.crt"
   rm -f "${CERT_DIR}/EasyPlayCI.p12"
-  openssl pkcs12 -export -inkey "$work/author.key" -in "$work/author.crt" \
+  # Tizen Studio runs its tools on the bundled Java 8, which cannot read the
+  # PBES2/AES PKCS12 OpenSSL 3 writes by default ("Invalid file or password"
+  # when the profile is added). Write the legacy RC2/3DES container instead,
+  # which is also what Tizen's own keystores use.
+  openssl pkcs12 -export -legacy -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1 \
+    -inkey "$work/author.key" -in "$work/author.crt" \
     -certfile "$work/chain.crt" -name EasyPlayCI -passout "pass:${CERT_PASS}" \
-    -out "${CERT_DIR}/EasyPlayCI.p12" >/dev/null 2>&1
+    -out "${CERT_DIR}/EasyPlayCI.p12" >/dev/null 2>&1 \
+    || openssl pkcs12 -export -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1 \
+      -inkey "$work/author.key" -in "$work/author.crt" \
+      -certfile "$work/chain.crt" -name EasyPlayCI -passout "pass:${CERT_PASS}" \
+      -out "${CERT_DIR}/EasyPlayCI.p12" >/dev/null 2>&1
   rm -rf "$work"
-  [ -s "${CERT_DIR}/EasyPlayCI.p12" ]
+  [ -s "${CERT_DIR}/EasyPlayCI.p12" ] || return 1
+  # Prove the bundled Java can open it before the Tizen tools are asked to.
+  local kt="${TIZEN_HOME}/jdk/bin/keytool"
+  [ -x "$kt" ] || kt=keytool
+  "$kt" -list -keystore "${CERT_DIR}/EasyPlayCI.p12" -storetype PKCS12 \
+    -storepass "$CERT_PASS" >/dev/null 2>&1 || {
+      echo "[tizen-10] ERROR: the generated author keystore cannot be read by the Tizen JDK" >&2
+      "$kt" -list -keystore "${CERT_DIR}/EasyPlayCI.p12" -storetype PKCS12 -storepass "$CERT_PASS" || true
+      return 1
+    }
+  return 0
 }
 
 if [ -z "$AUTHOR_P12" ] && make_author_cert; then
