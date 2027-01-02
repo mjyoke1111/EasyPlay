@@ -4,11 +4,11 @@ import {
   buildStremioSubUrl, buildSubdlSearchUrl, buildSubtitleDbSearchUrl, buildWyzieSearchUrl,
   cinemetaExtra, cleanAioUrl, cleanHost, defaultAutoPlayProfile, hostOf, isSiteVerified4k, languagesForCountry,
   isKidSafeTitle,
-  normalizeCatalog, normalizeHomeRows, normalizeSubLang, parseAniSkip, parseBrandTitle, parseCinemetaList,
-  parseCinemetaMeta, parseIntroDb, parseMdbRatings, parseScoredEvents, parseSourceIndex,
-  parseStremioSubResponse, parseSubdlResponse, parseSubtitleDbResponse, parseTmdbAddonList, parseWyzieResponse,
-  platformsForCountry, rankAndDedupeSubtitles, rankDeeplinks, rankPersonFallbackTitles, sanitizeDebridSettings, siteStem,
-  type SubtitleItem
+  normalizeCatalog, normalizeHomeRows, normalizeNavTabs, normalizeStartTab, normalizeSubLang, parseAniSkip, parseBrandTitle, parseCinemetaList,
+  parseCinemetaMeta, parseIntroDb, parseM3U, parseMdbBatchResponse, parseMdbRatings, parseScoredEvents, parseSourceIndex,
+  parseStremioSubResponse, parseSubdlResponse, parseSubtitleDbResponse, parseTmdbAddonList, parseWorkingSites, parseWyzieResponse,
+  platformsForCountry, rankAndDedupeSubtitles, rankDeeplinks, rankPersonFallbackTitles, sanitizeDebridSettings, siteStem, siteWorkingStatus,
+  type MdbBatchEntry, type SubtitleItem
 } from '@easyplay/core';
 import type {
   Brand, CalendarEpisode, CatalogTitle, ContinueEntry, DeeplinkSite, FavoriteEntry, IptvChannel,
@@ -127,7 +127,16 @@ async function addIndexInternal(url?: string, enableDefaults = false): Promise<S
     if (!parsed.validJson) throw new Error('This link does not point to a valid JSON source index');
     if (!parsed.sources.length) throw new Error('This index listed no valid sources');
     const now = new Date().toISOString();
-    existing = { id: uid('idx'), name: parsed.name || (!IS_BYO_SOURCES && target === EASYPLAY_INDEX_URL ? 'easyPLAY index' : hostOf(target, target)), url: target, addedAt: now, fetchedAt: now, lastTriedAt: now, sources: parsed.sources };
+    existing = {
+      id: uid('idx'),
+      name: parsed.name || (!IS_BYO_SOURCES && target === EASYPLAY_INDEX_URL ? 'easyPLAY index' : hostOf(target, target)),
+      url: target,
+      addedAt: now,
+      fetchedAt: now,
+      lastTriedAt: now,
+      sources: parsed.sources,
+      ...(parsed.workingUrl ? { workingUrl: parsed.workingUrl } : {})
+    };
     indexes.push(existing);
     writeJson(K.indexes, indexes);
   }
@@ -999,7 +1008,20 @@ async function catalogList(type: 'movie' | 'series' | 'anime', extra: string, _c
       if (sort === 'classics') return catalogKitsu(`kitsu-anime-popular/genre=${g}`, extra, 0, 2005);
       return catalogKitsu(`kitsu-anime-popular/genre=${g}`, extra);
     }
-    if (extra === 'new' || extra.startsWith('new&')) return catalogKitsu('kitsu-anime-airing', extra, new Date().getFullYear() - 1);
+    if (extra === 'new' || extra.startsWith('new&')) {
+      const skipNew = Number(/skip=(\d+)/.exec(extra)?.[1] ?? 0);
+      const curItems = await catalogKitsu('kitsu-anime-airing', extra, new Date().getFullYear() - 1);
+      if (skipNew === 0 && curItems.length < 20) {
+        const back = await catalogKitsu('kitsu-anime-airing', extra, 0, 0).catch(() => [] as CatalogTitle[]);
+        const seenIds = new Set(curItems.map((x) => x.id));
+        const merged = curItems.slice();
+        for (let i = 0; i < back.length && merged.length < 20; i++) {
+          if (back[i]?.id && !seenIds.has(back[i].id)) { seenIds.add(back[i].id); merged.push(back[i]); }
+        }
+        return merged;
+      }
+      return curItems;
+    }
     if (extra === 'rated' || extra.startsWith('rated&')) return catalogKitsu('kitsu-anime-rating', extra);
     if (extra === 'classics' || extra.startsWith('classics&')) {
       const skip = Number(/skip=(\d+)/.exec(extra)?.[1] ?? 0);
@@ -1459,7 +1481,8 @@ export async function catalogMeta(type: 'movie' | 'series', id: string): Promise
     if (type === 'movie' && out.genres.includes('Animation') && out.id.startsWith('tt')) {
       let armTimer = 0;
       let armSettled = false;
-      const armP = fetchExternalText(`${ARM}${out.id}`, { ttlMs: 3600_000, timeoutMs: 2500 }).then((v) => {
+      const armDay = Math.floor(Date.now() / 86_400_000);
+      const armP = fetchExternalText(`${ARM}${out.id}&again=${armDay}`, { ttlMs: 3600_000, timeoutMs: 2500 }).then((v) => {
         armSettled = true;
         return v;
       }).catch(() => {
@@ -1521,13 +1544,105 @@ async function getBrands(platform: string): Promise<Brand[]> {
   } catch { return []; }
 }
 
+let saWorkingAt = 0;
+let saWorkingMap: Record<string, Record<string, number>> = {};
+async function ensureSaWorkingSites(force = false): Promise<Record<string, Record<string, number>>> {
+  const now = Date.now();
+  if (!force && saWorkingAt > 0 && now - saWorkingAt < 6 * 3600_000) return saWorkingMap;
+  const urls: string[] = [];
+  for (const idx of readJson<SourceIndex[]>(K.indexes, [])) {
+    if (idx.workingUrl && /^https:\/\//i.test(idx.workingUrl) && urls.indexOf(idx.workingUrl) < 0) urls.push(idx.workingUrl);
+  }
+  if (!urls.length) return saWorkingMap;
+  const txt = await firstMirrorText(urls, { ttlMs: 6 * 3600_000, timeoutMs: 4000, force });
+  if (txt) {
+    saWorkingMap = parseWorkingSites(txt, Math.floor(now / 1000));
+    saWorkingAt = now;
+  }
+  return saWorkingMap;
+}
+
+const SA_MDB_BATCH_KEY = 'easyplay.mdbBatchSa.v1';
+const SA_MDB_BATCH_TTL = 7 * 24 * 3600_000;
+let saMdbQuietUntil = 0;
+async function saMdbBatch(rawIds: string[]): Promise<Record<string, MdbBatchEntry>> {
+  const key = (getSettings().mdblistKey ?? '').trim();
+  if (!key || Date.now() < saMdbQuietUntil) return {};
+  const uniq: string[] = [];
+  for (let i = 0; i < rawIds.length && uniq.length < 200; i++) {
+    const id = String(rawIds[i] ?? '').trim();
+    if (/^tt\d+$/i.test(id) && uniq.indexOf(id) < 0) uniq.push(id);
+  }
+  if (!uniq.length) return {};
+  const cache = readJson<Record<string, { at: number; v: MdbBatchEntry }>>(SA_MDB_BATCH_KEY, {});
+  const now = Date.now();
+  const out: Record<string, MdbBatchEntry> = {};
+  const need: string[] = [];
+  for (let i = 0; i < uniq.length; i++) {
+    const id = uniq[i];
+    const hit = cache[id];
+    if (hit && now - hit.at < SA_MDB_BATCH_TTL) {
+      if (hit.v && (hit.v.imdb || hit.v.rt || hit.v.rtUrl)) out[id] = hit.v;
+    } else {
+      need.push(id);
+    }
+  }
+  if (!need.length) return out;
+  try {
+    const resp = await fetch(`https://api.mdblist.com/imdb/any/?apikey=${encodeURIComponent(key)}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids: need })
+    });
+    if (resp.status === 401 || resp.status === 403 || resp.status === 429) {
+      saMdbQuietUntil = Date.now() + 3600_000;
+      return out;
+    }
+    if (!resp.ok) return out;
+    const body = await resp.json() as unknown;
+    const parsed = parseMdbBatchResponse(body);
+    const ts = Date.now();
+    for (let i = 0; i < need.length; i++) {
+      const id = need[i];
+      const val = parsed[id] ?? {};
+      cache[id] = { at: ts, v: val };
+      if (val.imdb || val.rt || val.rtUrl) out[id] = val;
+    }
+    const keys = Object.keys(cache);
+    if (keys.length > 4000) {
+      keys.sort((a, b) => (cache[a]?.at || 0) - (cache[b]?.at || 0));
+      for (let i = 0; i < keys.length - 4000; i++) delete cache[keys[i]];
+    }
+    writeJson(SA_MDB_BATCH_KEY, cache);
+  } catch { /* ignore transient network error */ }
+  return out;
+}
+
 async function getSitesDirectory(force: boolean): Promise<{ rows: Record<string, unknown[]>; languages?: Record<string, unknown[]> }> {
   await ensureBootstrapped();
   const sitesSource = readJson<SiteSource[]>(K.sources, []).find((s) => s.type === 'sites' && s.enabled !== false);
   if (!sitesSource) return { rows: {}, languages: {} };
-  const rawText = await fetchExternalText(sitesSource.url, { ttlMs: 600_000, force });
+  const [rawText, working] = await Promise.all([
+    fetchExternalText(sitesSource.url, { ttlMs: 600_000, force }),
+    ensureSaWorkingSites(force)
+  ]);
   if (!rawText) return { rows: {}, languages: {} };
-  try { return JSON.parse(rawText) as { rows: Record<string, unknown[]>; languages?: Record<string, unknown[]> }; } catch { return { rows: {}, languages: {} }; }
+  try {
+    const dir = JSON.parse(rawText) as { rows?: Record<string, Array<Record<string, unknown>>>; languages?: Record<string, Array<Record<string, unknown>>> };
+    const annotate = (rows?: Record<string, Array<Record<string, unknown>>>, isAnimeRow = false): Record<string, unknown[]> => {
+      const res: Record<string, unknown[]> = {};
+      for (const [k, list] of Object.entries(rows ?? {})) {
+        const kind: 'movie' | 'episode' | 'anime' = isAnimeRow || k === 'anime' ? 'anime' : k === 'tv' ? 'episode' : 'movie';
+        res[k] = (list ?? []).map((item) => {
+          const u = String(item?.url ?? '');
+          const w = u ? siteWorkingStatus(working, u, kind) : 0;
+          return w !== 0 ? { ...item, working: w } : item;
+        });
+      }
+      return res;
+    };
+    return { rows: annotate(dir.rows), languages: annotate(dir.languages) };
+  } catch { return { rows: {}, languages: {} }; }
 }
 
 async function getSportsEvents(cc: string, forceEv: boolean): Promise<{ events: SportEvent[]; updatedAt: string }> {
@@ -1788,6 +1903,7 @@ export async function handleCatalogRoutes(
       history, favorites: readJson<FavoriteEntry[]>(K.favorites, []), continueList: readJson<ContinueEntry[]>(K.continueList, []),
       myList: readJson<MyListItem[]>(K.mylist, []), watched: saListWatched(), profile: profilesState.active, profilesState,
       debridStatus: sanitizeDebridSettings(saSettings.debrid), homeRows: normalizeHomeRows(saSettings.homeRows),
+      navTabs: normalizeNavTabs(saSettings.navTabs), startTab: normalizeStartTab(saSettings.startTab, saSettings.navTabs),
       autoPlayProfile: saSettings.autoPlayProfile ?? defaultAutoPlayProfile(), platforms: platformsForCountry(cc),
       hero: movieNew.filter((t) => t.background).slice(0, 6),
       catalogs: { movieNew: movieNew.slice(0, 24), moviePopular: moviePopular.slice(0, 24), seriesNew: seriesNew.slice(0, 24) },
@@ -1835,6 +1951,7 @@ export async function handleCatalogRoutes(
     return eps.sort((a, b2) => Date.parse(a.released) - Date.parse(b2.released));
   }
   if (pathname === '/api/mdblist/status') return { configured: Boolean((getSettings().mdblistKey ?? '').trim()) };
+  if (pathname === '/api/mdblist/batch' && m === 'POST') return saMdbBatch(Array.isArray(b.ids) ? (b.ids as string[]) : []);
   if (pathname.startsWith('/api/mdblist/ratings/')) {
     const key = (getSettings().mdblistKey ?? '').trim();
     if (!key) return null;
@@ -2038,7 +2155,34 @@ export async function handleCatalogRoutes(
   }
   if (pathname === '/api/indexes') {
     if (m === 'GET') { await ensureBootstrapped(); return readJson<SourceIndex[]>(K.indexes, []); }
-    if (m === 'POST') return addIndexInternal(b.url ? String(b.url) : undefined, Boolean(b.enableDefaults));
+    if (m === 'POST') {
+      const rawUrl = String(b.url ?? '').trim();
+      const tryAddM3u = async (targetUrl: string): Promise<{ kind: 'playlist'; alreadyAdded: boolean; playlist: IptvPlaylist } | null> => {
+        if (!/^https?:\/\//i.test(targetUrl)) return null;
+        const playlists = readJson<IptvPlaylist[]>(K.playlists, []);
+        const existing = playlists.find((p) => p.url === targetUrl);
+        if (existing) return { kind: 'playlist', alreadyAdded: true, playlist: existing };
+        const txt = (await fetchExternalText(targetUrl, { timeoutMs: 15_000, force: true }))?.replace(/^\uFEFF/, '').trim() ?? '';
+        if (!txt || (!/^#EXTM3U\b/i.test(txt) && parseM3U(txt).length === 0)) return null;
+        const pl: IptvPlaylist = { id: uid('iptv'), name: hostOf(targetUrl, 'IPTV Playlist'), kind: 'm3u', url: targetUrl, enabled: true, updatedAt: new Date().toISOString() };
+        writeJson(K.playlists, [...playlists, pl]);
+        void refreshPlaylistById(pl).catch(() => undefined);
+        return { kind: 'playlist', alreadyAdded: false, playlist: pl };
+      };
+      if (rawUrl && /\.m3u8?(\?|$)/i.test(rawUrl)) {
+        const m3u = await tryAddM3u(rawUrl).catch(() => null);
+        if (m3u) return m3u;
+      }
+      try {
+        return await addIndexInternal(rawUrl || undefined, Boolean(b.enableDefaults));
+      } catch (err) {
+        if (rawUrl) {
+          const m3u = await tryAddM3u(rawUrl).catch(() => null);
+          if (m3u) return m3u;
+        }
+        throw err;
+      }
+    }
   }
   if (pathname.startsWith('/api/indexes/')) {
     const rest = pathname.slice('/api/indexes/'.length);
@@ -2052,6 +2196,7 @@ export async function handleCatalogRoutes(
         if (parsed.validJson && parsed.sources.length) {
           idx.sources = parsed.sources; idx.fetchedAt = new Date().toISOString(); idx.error = undefined;
           if (parsed.name) idx.name = parsed.name;
+          if (parsed.workingUrl) idx.workingUrl = parsed.workingUrl;
         }
       }
       idx.lastTriedAt = new Date().toISOString(); writeJson(K.indexes, indexes);
@@ -2199,16 +2344,21 @@ export async function handleCatalogRoutes(
     if (IS_BYO_SOURCES && dlUrls.length === 0) return [];
     const sitesSrc = sources.find((s) => s.type === 'sites' && s.enabled !== false);
     const customDlUrls = [...new Set(dlUrls.filter((u) => IS_BYO_SOURCES || !DEEPLINK_MIRRORS.includes(u)))];
-    const [mirrorText, customTexts, sText] = await Promise.all([
+    const [mirrorText, customTexts, sText, working] = await Promise.all([
       IS_BYO_SOURCES ? Promise.resolve(null) : firstMirrorText(DEEPLINK_MIRRORS, { ttlMs: 3600_000, timeoutMs: 4000 }),
       Promise.all(customDlUrls.map((u) => fetchExternalText(u, { ttlMs: 3600_000, timeoutMs: 4000 }).catch(() => null))),
-      sitesSrc ? fetchExternalText(sitesSrc.url, { ttlMs: 1800_000, timeoutMs: 4000 }).catch(() => null) : Promise.resolve(null)
+      sitesSrc ? fetchExternalText(sitesSrc.url, { ttlMs: 1800_000, timeoutMs: 4000 }).catch(() => null) : Promise.resolve(null),
+      ensureSaWorkingSites(false)
     ]);
     const table: Record<string, DeeplinkTemplateEntry> = { ...deeplinkBaseTable(mirrorText) };
     const mergeObj = (raw: Record<string, unknown>): void => { for (const [k, v] of Object.entries(raw)) if (!k.startsWith('@') && v && typeof v === 'object' && !Array.isArray(v)) table[k] = { ...(table[k] ?? {}), ...(v as Record<string, unknown>) }; };
     for (const text of customTexts) if (text) try { mergeObj(JSON.parse(text) as Record<string, unknown>); } catch { /* ignore */ }
     const sitesMeta = parseSitesMetaMemoized(sText);
-    const out = buildStandaloneDeeplinks(table, { tmdb, type, season, episode, anime, imdb, sitesMeta });
+    const kind: 'movie' | 'episode' | 'anime' = anime ? 'anime' : type === 'series' ? 'episode' : 'movie';
+    const out = buildStandaloneDeeplinks(table, { tmdb, type, season, episode, anime, imdb, sitesMeta }).map((item) => {
+      const w = siteWorkingStatus(working, item.host || item.url, kind);
+      return w !== 0 ? { ...item, working: w } : item;
+    });
     const settings = getSettings();
     const ranked = rankDeeplinks(out, settings.siteRules ?? {}, {
       sitePlays: settings.sitePlays,
@@ -2231,7 +2381,7 @@ export async function handleCatalogRoutes(
       if (parts.length) return parts;
     }
     if (!anime || !imdb) return [] as SkipPart[];
-    const armText = await fetchExternalText(`${ARM}${encodeURIComponent(imdb)}`, { ttlMs: 3600_000, timeoutMs: 4000 });
+    const armText = await fetchExternalText(`${ARM}${encodeURIComponent(imdb)}&again=${Math.floor(Date.now() / 86_400_000)}`, { ttlMs: 3600_000, timeoutMs: 4000 });
     if (!armText) return [] as SkipPart[];
     try {
       const tv = (JSON.parse(armText) as Array<Record<string, unknown>>).filter((o) => o.media !== 'OVA' && o.media !== 'SPECIAL');

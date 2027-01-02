@@ -620,9 +620,10 @@ public final class NativeSiteEngine {
       boolean enumerate = payload.optBoolean("enumerate", false);
       int maxResults = Math.max(1, Math.min(30, payload.optInt("maxResults", enumerate ? 16 : 4)));
       long enumerateBudgetMs = Math.max(4000L, Math.min(30_000L, payload.optLong("enumerateBudgetMs", 12_000L)));
-      long graceMs = Math.max(120L, payload.optLong("graceMs", 1_200L));
-      long hdSettleMs = Math.max(80L, payload.optLong("hdSettleMs", 2_200L));
+      long graceMs = Math.max(120L, payload.optLong("graceMs", 900L));
+      long hdSettleMs = Math.max(80L, payload.optLong("hdSettleMs", 1_800L));
       long perSiteTimeoutMs = Math.max(2000L, Math.min(20_000L, payload.optLong("perSiteTimeoutMs", 4_200L)));
+      boolean manualFirst = payload.optBoolean("manualFirst", false);
       String cacheKey = payload.optString("cacheKey", "");
       String mediaType = payload.optString("mediaType", "").trim().toLowerCase(Locale.US);
       int season = payload.optInt("season", 0);
@@ -661,7 +662,7 @@ public final class NativeSiteEngine {
         }
         if (oldestKey != null) cancelRace(oldestKey);
       }
-      ActiveRace race = new ActiveRace(reqId, cacheKey, sites, maxQuality, mediaType, season, episode, graceMs, hdSettleMs, perSiteTimeoutMs, enumerate, maxResults, enumerateBudgetMs);
+      ActiveRace race = new ActiveRace(reqId, cacheKey, sites, maxQuality, mediaType, season, episode, graceMs, hdSettleMs, perSiteTimeoutMs, enumerate, maxResults, enumerateBudgetMs, manualFirst);
       activeRaces.put(reqId, race);
       race.start();
     } catch (Exception e) {
@@ -760,6 +761,9 @@ public final class NativeSiteEngine {
 
       final List<JSONObject> capturedSubs = Collections.synchronizedList(new ArrayList<>());
       final Set<String> seenStreams = Collections.synchronizedSet(new HashSet<>());
+      final Set<String> triedStems = Collections.synchronizedSet(new HashSet<>());
+      String initStem = hostStem(LocalProxyServer.hostOf(cleanUrl));
+      if (!initStem.isEmpty()) triedStems.add(initStem);
 
       LinearLayout.LayoutParams nextLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
       nextLp.setMargins(0, 0, dp(6), 0);
@@ -767,15 +771,26 @@ public final class NativeSiteEngine {
         WebView curWv = browseWebView;
         if (curWv == null) return;
         int nextIdx = selectNextSiteIndex(queueUrls, browseSiteUrl, queueIdx[0]);
+        int attempts = 0;
+        while (nextIdx >= 0 && nextIdx < siteQueue.size() && attempts < siteQueue.size()) {
+          SiteSpec cand = siteQueue.get(nextIdx);
+          String candStem = hostStem(cand.host != null && !cand.host.isEmpty() ? cand.host : LocalProxyServer.hostOf(cand.url));
+          if (candStem.isEmpty() || !triedStems.contains(candStem)) break;
+          attempts++;
+          nextIdx = selectNextSiteIndex(queueUrls, cand.url, nextIdx);
+          if (attempts >= siteQueue.size()) { nextIdx = -1; break; }
+        }
         if (nextIdx >= 0 && nextIdx < siteQueue.size()) {
           SiteSpec next = siteQueue.get(nextIdx);
           queueIdx[0] = nextIdx;
+          String nextHost = (next.host != null && !next.host.isEmpty()) ? next.host : LocalProxyServer.hostOf(next.url);
+          String nextStem = hostStem(nextHost);
+          if (!nextStem.isEmpty()) triedStems.add(nextStem);
           browseSessionGen.incrementAndGet();
           browseCaptured.set(false);
           seenStreams.clear();
           capturedSubs.clear();
           browseSiteUrl = next.url;
-          String nextHost = (next.host != null && !next.host.isEmpty()) ? next.host : LocalProxyServer.hostOf(next.url);
           browseTitle = nextHost;
           if (browseTitleView != null) browseTitleView.setText(nextHost);
           if (browseStatusView != null) browseStatusView.setText("Switching to " + nextHost + "…");
@@ -1157,7 +1172,9 @@ public final class NativeSiteEngine {
     final String reqId, cacheKey, mediaType;
     final List<SiteSpec> sites;
     final int maxQuality, maxResults, season, episode;
-    final boolean enumerate;
+    final boolean enumerate, manualFirst;
+    final String manualStem;
+    final AtomicBoolean manualFallbacksLaunched = new AtomicBoolean(false);
     final long graceMs, hdSettleMs, perSiteTimeoutMs, enumerateBudgetMs;
     final long startedAt = System.currentTimeMillis();
     final AtomicBoolean settled = new AtomicBoolean(false);
@@ -1179,11 +1196,13 @@ public final class NativeSiteEngine {
 
     ActiveRace(String reqId, String cacheKey, List<SiteSpec> sites, int maxQuality, String mediaType, int season, int episode,
         long graceMs, long hdSettleMs, long perSiteTimeoutMs,
-        boolean enumerate, int maxResults, long enumerateBudgetMs) {
+        boolean enumerate, int maxResults, long enumerateBudgetMs, boolean manualFirst) {
       this.reqId = reqId; this.cacheKey = cacheKey; this.sites = sites; this.maxQuality = maxQuality;
       this.mediaType = mediaType; this.season = season; this.episode = episode;
       this.graceMs = graceMs; this.hdSettleMs = hdSettleMs; this.perSiteTimeoutMs = perSiteTimeoutMs;
       this.enumerate = enumerate; this.maxResults = maxResults; this.enumerateBudgetMs = enumerateBudgetMs;
+      this.manualFirst = manualFirst && !enumerate && !sites.isEmpty();
+      this.manualStem = this.manualFirst ? hostStem(sites.get(0).host) : "";
       for (int i = 0; i < sites.size(); i++) remainingSiteIndices.add(i);
       boolean any4k = false;
       if (maxQuality == 0 || maxQuality >= 2100) {
@@ -1203,11 +1222,38 @@ public final class NativeSiteEngine {
       }
     }
 
+    void launchManualFallbacks(AtomicInteger cursor) {
+      if (!manualFirst || !manualFallbacksLaunched.compareAndSet(false, true)) return;
+      if (settled.get() || destroyed.get() || sites.size() <= 1) return;
+      for (int i = 1; i < sites.size(); i++) {
+        SiteSpec s = sites.get(i);
+        if (!s.search && !SEARCH_PARAM_RE.matcher(s.url).find()) execOn(httpPool, () -> runTier1(s));
+      }
+      int perRaceCap = Math.max(1, maxConcurrentWebViews() / Math.max(1, activeRaces.size()));
+      int extraWorkers = Math.min(perRaceCap, sites.size() - 1);
+      for (int w = 0; w < extraWorkers; w++) mainHandler.post(() -> launchNextWebWorker(cursor));
+    }
+
     void start() {
       emitProgress();
       long overallBudgetMs = enumerate
           ? enumerateBudgetMs
           : Math.min(18_000L, Math.max(perSiteTimeoutMs * 2L + 2_000L, 12_000L));
+      if (manualFirst) {
+        SiteSpec chosen = sites.get(0);
+        if (!chosen.search && !SEARCH_PARAM_RE.matcher(chosen.url).find()) execOn(httpPool, () -> runTier1(chosen));
+        final AtomicInteger cursor = new AtomicInteger(0);
+        synchronized (this) {
+          if (settled.get() || destroyed.get()) return;
+          hardTimer = scheduleTask(this::finish, overallBudgetMs);
+          mainHandler.post(() -> launchNextWebWorker(cursor));
+          if (sites.size() > 1) {
+            ScheduledFuture<?> hedge = scheduleTask(() -> launchManualFallbacks(cursor), 1_800L);
+            if (hedge != null) siteTimers.add(hedge);
+          }
+        }
+        return;
+      }
       boolean anyHttpFast = false;
       for (SiteSpec s : sites) {
         if (s.httpFast) anyHttpFast = true;
@@ -1223,7 +1269,7 @@ public final class NativeSiteEngine {
           AtomicInteger cursor = new AtomicInteger(0);
           for (int w = 0; w < batchCap; w++) launchNextWebWorker(cursor);
         };
-        if (anyHttpFast) scheduleTask(() -> mainHandler.post(startWebWorkers), 90L);
+        if (anyHttpFast) scheduleTask(() -> mainHandler.post(startWebWorkers), 45L);
         else mainHandler.post(startWebWorkers);
       }
     }
@@ -1318,7 +1364,10 @@ public final class NativeSiteEngine {
           if (toDestroy != null && spawnedViews.remove(toDestroy)) mainHandler.post(() -> recycleOrDestroyWebView(toDestroy));
           if (!enumerate && !winners.isEmpty()) evaluateSettle();
           if (c >= sites.size()) finish();
-          else if (!settled.get() && !destroyed.get()) launchNextWebWorker(cursor);
+          else if (!settled.get() && !destroyed.get()) {
+            if (manualFirst && siteIdx == 0 && !hasManualWinner() && !manualFallbacksLaunched.get()) launchManualFallbacks(cursor);
+            else launchNextWebWorker(cursor);
+          }
         };
 
         WebView wv;
@@ -1372,10 +1421,10 @@ public final class NativeSiteEngine {
         }
 
         final Runnable onBrowserSiteWin = () -> {
-          if (site.has4k && (maxQuality == 0 || maxQuality >= 2100)) {
+          if (!(manualFirst && siteIdx == 0) && site.has4k && (maxQuality == 0 || maxQuality >= 2100)) {
             if (!has4kQualityWinner() && !settled.get() && !siteDone.get()) {
               if (fourkGraceScheduled.compareAndSet(false, true)) {
-                ScheduledFuture<?> fg = scheduleTask(markSiteDone, 1_800L);
+                ScheduledFuture<?> fg = scheduleTask(markSiteDone, 1_100L);
                 fourkGraceTimerRef.set(fg);
                 if (fg != null) {
                   if (settled.get() || destroyed.get() || siteDone.get()) fg.cancel(false);
@@ -1577,6 +1626,18 @@ public final class NativeSiteEngine {
       evaluateSettle();
     }
 
+    boolean hasManualWinner() {
+      if (!manualFirst) return false;
+      String chosenUrl = sites.get(0).url;
+      synchronized (winners) {
+        for (Candidate c : winners) {
+          if (chosenUrl.equals(c.siteUrl) || chosenUrl.equals(c.url)) return true;
+          if (!manualStem.isEmpty() && manualStem.equals(hostStem(c.host))) return true;
+        }
+      }
+      return false;
+    }
+
     synchronized void evaluateSettle() {
       if (settled.get() || destroyed.get() || winners.isEmpty()) return;
       long now = System.currentTimeMillis();
@@ -1586,6 +1647,16 @@ public final class NativeSiteEngine {
         if (winners.size() >= enumTarget && elapsed >= 1200L) {
           execOn(scheduler, this::finish);
         }
+        return;
+      }
+      if (manualFirst && hasManualWinner()) {
+        if (settleTimer != null) {
+          settleTimer.cancel(false);
+          settleTimer = null;
+          scheduledDeadlineMs = 0L;
+          scheduledForHeight = 0;
+        }
+        execOn(scheduler, this::finish);
         return;
       }
       int bestH = bestWinnerHeight();
@@ -1765,6 +1836,18 @@ public final class NativeSiteEngine {
     return !siteHas4k || (maxQuality > 0 && maxQuality < 2100) || tier1Height >= 2100;
   }
 
+  static String hostStem(String raw) {
+    if (raw == null) return "";
+    String h = raw.trim().toLowerCase(Locale.US);
+    if (h.startsWith("www.")) h = h.substring(4);
+    int slash = h.indexOf('/');
+    if (slash >= 0) h = h.substring(0, slash);
+    int colon = h.indexOf(':');
+    if (colon >= 0) h = h.substring(0, colon);
+    int dot = h.indexOf('.');
+    return dot > 0 ? h.substring(0, dot) : h;
+  }
+
   static long computeSettleDelayMs(
       int bestHeight,
       int maxQuality,
@@ -1777,14 +1860,12 @@ public final class NativeSiteEngine {
     if (bestHeight >= 2100 || (maxQuality > 0 && bestHeight >= maxQuality)) return 0L;
     if (bestHeight >= Math.min(1080, capQ)) {
       if (!hasPending4k || capQ < 2100) return 0L;
-      long remaining = Math.max(0L, 7_200L - elapsedMs);
-      return Math.min(Math.max(hdSettleMs, 2_400L), remaining);
+      long remaining = Math.max(0L, 5_500L - elapsedMs);
+      return Math.min(Math.max(hdSettleMs, 1_800L), remaining);
     }
     if (!hasPendingHigher) return 0L;
-    long remaining = Math.max(0L, 5_200L - elapsedMs);
-    // Never settle for SD while a potentially better site is still probing:
-    // a 1.8s window let a fast 480p result win before a 1080p site answered.
-    return Math.min(Math.max(graceMs, 2_600L), remaining);
+    long remaining = Math.max(0L, 4_200L - elapsedMs);
+    return Math.min(Math.max(graceMs, 1_600L), remaining);
   }
 
   static long scoreCandidateMetrics(String type, String via, int qualityHeight, long ttfbMs, int maxQuality) {

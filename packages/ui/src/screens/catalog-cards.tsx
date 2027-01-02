@@ -5,8 +5,9 @@ import { toast, ui, openMenu, openPlayer, navigate } from '../store';
 import { isLowMemoryTv } from '../nav';
 import { useLongPress } from '../menu';
 import { useBackClose } from './shared';
+import { peekMdbRating, subscribeMdbRating } from '../mdblist-batch';
 import { detectStreamType, isImageStreamUrl } from '@easyplay/core';
-import type { CatalogTitle, SportEvent, SportLink } from '@easyplay/core';
+import type { CatalogTitle, MdbBatchEntry, SportEvent, SportLink } from '@easyplay/core';
 
 const DIRECT_STREAM_RE = /\.(m3u8|mpd|mp4|mkv|webm|ts)(\?|#|$)/i;
 const predecodedBackdrops = new Set<string>();
@@ -27,6 +28,14 @@ function predecodeBackdrop(url: string): void {
 export const PosterCard = memo(function PosterCard({ t, rail, eager }: { t: CatalogTitle; rail?: boolean; eager?: boolean }): JSX.Element {
   const poster = t.poster || (t.id.startsWith('tt') ? `https://images.metahub.space/poster/medium/${t.id}/img` : '');
   const [imgErr, setImgErr] = useState(false);
+  const [mdb, setMdb] = useState<MdbBatchEntry | undefined>(() => (t.id.startsWith('tt') ? peekMdbRating(t.id) : undefined));
+  useEffect(() => {
+    if (!t.id.startsWith('tt')) { setMdb(undefined); return; }
+    setMdb(peekMdbRating(t.id));
+    return subscribeMdbRating(t.id, (entry) => setMdb(entry));
+  }, [t.id]);
+  const imdbScore = t.rating || mdb?.imdb || '';
+  const rtScore = t.rt || mdb?.rt || '';
   const openTitle = (): void => { seedTitlePreview(t); navigate(`/title/${t.type}/${t.id}`); };
   const instantPlay = (): void => { seedTitlePreview(t); navigate(`/title/${t.type}/${t.id}?autoplay=1`); };
   const warmBackdrop = (): void => {
@@ -75,7 +84,13 @@ export const PosterCard = memo(function PosterCard({ t, rail, eager }: { t: Cata
             decoding="async"
             onError={(e) => { setImgErr(true); e.currentTarget.style.opacity = '0'; }}
           />
-          {t.rating && <span className="poster-rating">★ {t.rating}</span>}
+          {(imdbScore || rtScore) && (
+            <span className="poster-rating">
+              {imdbScore && <span>★ {imdbScore}</span>}
+              {imdbScore && rtScore && <span className="poster-rating-sep"> · </span>}
+              {rtScore && <span>🍅 {rtScore}</span>}
+            </span>
+          )}
           {rail && <span className="poster-rail-overlay">{t.name}</span>}
         </div>
       ) : (
@@ -84,7 +99,8 @@ export const PosterCard = memo(function PosterCard({ t, rail, eager }: { t: Cata
       <div className="poster-name">{t.name}</div>
       <div className="poster-meta">
         <span>{(t.year || '').split('–')[0]}</span>
-        {t.rating && <span>★ {t.rating}</span>}
+        {imdbScore && <span>★ {imdbScore}</span>}
+        {rtScore && <span>🍅 {rtScore}</span>}
         {t.ageRating && <span className="age-badge">{t.ageRating}</span>}
       </div>
     </button>

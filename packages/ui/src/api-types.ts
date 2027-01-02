@@ -1,12 +1,12 @@
 import type {
   AppSettings, AutoPlayProfile, CatalogTitle, ContinueEntry, DebridProvider, EpgProgram, FavoriteEntry,
-  HomeRowConfig, IptvChannel, IptvPlaylist, MyListItem, PlatformService, RaceStreamCandidate,
+  HomeRowConfig, IptvChannel, IptvPlaylist, MdbBatchEntry, MyListItem, NavTabConfig, PlatformService, RaceStreamCandidate,
   ResumeEntry, SanitizedDebridAccount, SiteSource, SiteSubtitle, SourceIndex, SportEvent,
   StreamMetaTags, StreamType, UserProfile, WatchedEntry
 } from '@easyplay/core';
 import type { IosNativeBridge } from './tv-native';
 
-export type { StreamType };
+export type { StreamType, MdbBatchEntry, NavTabConfig };
 
 export type NativeIosBridge = IosNativeBridge;
 export interface WarpStatus extends Pick<AppSettings, 'warpRegion' | 'warpRoutes' | 'proxyUrl' | 'warpBrowser'> {
@@ -136,7 +136,7 @@ export interface HomeBootstrap {
   health: HealthInfo; sourceCount: number; history: ResumeEntry[]; favorites: FavoriteEntry[];
   continueList: ContinueEntry[]; myList: MyListItem[]; watched?: WatchedEntry[]; profile?: UserProfile;
   profilesState?: ProfilesState; warp?: WarpStatus; debridStatus?: DebridStatusMap;
-  homeRows?: HomeRowConfig[]; autoPlayProfile?: AutoPlayProfile; platforms: PlatformService[];
+  homeRows?: HomeRowConfig[]; navTabs?: NavTabConfig[]; startTab?: string; autoPlayProfile?: AutoPlayProfile; platforms: PlatformService[];
   hero: CatalogTitle[]; catalogs: { movieNew: CatalogTitle[]; moviePopular: CatalogTitle[]; seriesNew: CatalogTitle[] };
   aioRows: Array<{ type: string; id: string; name: string; extra: string }>;
   sportEvents: SportEvent[]; sportChannels: IptvChannel[];
@@ -209,7 +209,7 @@ export interface RaceSiteInput {
 export interface RaceRequestPayload {
   sites: RaceSiteInput[]; title?: string; year?: string; cacheKey?: string; titleKey?: string;
   imdb?: string; tmdb?: string; mediaType?: 'movie' | 'series'; season?: number; episode?: number;
-  streamAddons?: string[]; preferredHost?: string; preferredUrl?: string; skipSticky?: boolean;
+  streamAddons?: string[]; preferredHost?: string; preferredUrl?: string; skipSticky?: boolean; manualFirst?: boolean;
   forceFresh?: boolean; maxQuality?: number; meta?: DesktopSiteMeta; autoPlayProfile?: AutoPlayProfile;
   enumerate?: boolean; maxResults?: number; enumerateBudgetMs?: number;
 }

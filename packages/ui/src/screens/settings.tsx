@@ -4,8 +4,8 @@ import { toast, navigate } from '../store';
 import { WarpSection } from './warp-section';
 import { loadSubStyle, type SubStyle } from '../theme';
 import {
-  defaultHomeRows, normalizeHomeRows,
-  type HomeRowConfig, type NuvioPluginConfig, type SourceIndex
+  defaultHomeRows, defaultNavTabs, normalizeHomeRows, normalizeNavTabs, normalizeStartTab,
+  type HomeRowConfig, type NavTabConfig, type NuvioPluginConfig, type SourceIndex
 } from '@easyplay/core';
 import { LANGS, setLang as setUiLang, t, useLang, tt } from '../i18n';
 import { useTheme } from '../theme';
@@ -156,7 +156,11 @@ export function Settings(): JSX.Element {
       const index = await api.indexes.add(target || undefined, !target);
       setV('indexUrl', '');
       setIndexError('');
-      toast(index.enabledCount ? `${index.name}: ${index.enabledCount} default sources activated` : `${index.name}: ${index.sources.length} sources offered`, 'ok');
+      if (index.kind === 'playlist') {
+        toast(index.alreadyAdded ? 'IPTV playlist already added' : 'Added IPTV playlist', 'ok');
+      } else {
+        toast(index.enabledCount ? `${index.name}: ${index.enabledCount} default sources activated` : `${index.name}: ${index.sources.length} sources offered`, 'ok');
+      }
       load();
     } catch (err) {
       const msg = (err as Error).message || 'Could not add index';
@@ -193,6 +197,40 @@ export function Settings(): JSX.Element {
 
   const resetHomeRows = (): void => {
     void save({ homeRows: defaultHomeRows() });
+  };
+  const navTabs = useMemo(
+    () => normalizeNavTabs(Array.isArray(settings.navTabs) ? (settings.navTabs as NavTabConfig[]) : undefined),
+    [settings.navTabs]
+  );
+  const startTab = useMemo(
+    () => normalizeStartTab(typeof settings.startTab === 'string' ? settings.startTab : undefined, navTabs),
+    [settings.startTab, navTabs]
+  );
+  const moveNavTab = (idx: number, delta: -1 | 1): void => {
+    const target = idx + delta;
+    if (target < 0 || target >= navTabs.length) return;
+    const next = navTabs.slice();
+    const tmp = next[idx];
+    next[idx] = next[target];
+    next[target] = tmp;
+    void save({ navTabs: next });
+  };
+  const toggleNavTab = (id: string): void => {
+    const enabledCount = navTabs.filter((x) => x.enabled).length;
+    const cur = navTabs.find((x) => x.id === id);
+    if (cur?.enabled && enabledCount <= 1) {
+      toast('Keep at least one tab visible', 'info');
+      return;
+    }
+    const next = navTabs.map((x) => (x.id === id ? { ...x, enabled: !x.enabled } : x));
+    const nextStart = normalizeStartTab(startTab, next);
+    void save({ navTabs: next, startTab: nextStart });
+  };
+  const setStartTabPref = (id: string): void => {
+    void save({ startTab: normalizeStartTab(id, navTabs) });
+  };
+  const resetNavTabs = (): void => {
+    void save({ navTabs: defaultNavTabs(), startTab: '/home' });
   };
   const moveStreamAddon = (idx: number, delta: -1 | 1): void => {
     const target = idx + delta;
@@ -376,7 +414,7 @@ export function Settings(): JSX.Element {
           <InputRow
             value={v('indexUrl')}
             onChange={(val) => { setV('indexUrl', val); if (indexError) setIndexError(''); }}
-            placeholder={tt('Add an index by link (index.json)')}
+            placeholder={tt('Add an index or M3U playlist by link (index.json / .m3u)')}
             onSave={() => void importCatalog()}
             saveLabel="Add index"
             disabled={busy === 'index'}
@@ -415,6 +453,12 @@ export function Settings(): JSX.Element {
           moveHomeRow={moveHomeRow}
           toggleHomeRow={toggleHomeRow}
           resetHomeRows={resetHomeRows}
+          navTabs={navTabs}
+          startTab={startTab}
+          moveNavTab={moveNavTab}
+          toggleNavTab={toggleNavTab}
+          setStartTab={setStartTabPref}
+          resetNavTabs={resetNavTabs}
         />
 
         <button type="button" className="set-row" data-nav onClick={() => window.dispatchEvent(new CustomEvent('easyplay:open-profiles'))}>

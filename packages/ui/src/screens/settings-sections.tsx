@@ -20,7 +20,7 @@ import {
   THEMES, ACCENTS, applyThemeState, type ThemeState, SUB_COLOR_CHOICES, type SubStyle
 } from '../theme';
 import {
-  APP_VERSION, WARP_REGIONS, defaultAutoPlayProfile, normalizePlayerBarPins, qrSvg, type AppSettings, type AutoPlayProfile, type HomeRowConfig, type PlayerBarControlId
+  APP_VERSION, WARP_REGIONS, defaultAutoPlayProfile, normalizePlayerBarPins, qrSvg, type AppSettings, type AutoPlayProfile, type HomeRowConfig, type NavTabConfig, type PlayerBarControlId
 } from '@easyplay/core';
 import {
   PLAYER_BAR_PINS_KEY, getAvailablePlayerBarControls, getPlayerBarControlMeta, getVisiblePlayerBarPins,
@@ -169,7 +169,8 @@ function PairCodeHint({ pair }: { pair: PairCode | null }): JSX.Element | null {
 }
 
 export function SettingsAppearanceSection({
-  open, onToggle, activeTheme, save, homeRows, moveHomeRow, toggleHomeRow, resetHomeRows
+  open, onToggle, activeTheme, save, homeRows, moveHomeRow, toggleHomeRow, resetHomeRows,
+  navTabs, startTab, moveNavTab, toggleNavTab, setStartTab, resetNavTabs
 }: {
   open: boolean;
   onToggle: () => void;
@@ -179,6 +180,12 @@ export function SettingsAppearanceSection({
   moveHomeRow: (idx: number, delta: -1 | 1) => void;
   toggleHomeRow: (id: string) => void;
   resetHomeRows: () => void;
+  navTabs: NavTabConfig[];
+  startTab: string;
+  moveNavTab: (idx: number, delta: -1 | 1) => void;
+  toggleNavTab: (id: string) => void;
+  setStartTab: (id: string) => void;
+  resetNavTabs: () => void;
 }): JSX.Element {
   return (
     <SettingsRow
@@ -289,6 +296,75 @@ export function SettingsAppearanceSection({
                 onClick={() => toggleHomeRow(row.id)}
               >
                 {row.enabled ? 'Visible' : 'Hidden'}
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div id="nav-tab-customizer" style={{ marginTop: 18 }}>
+        <div className="row-head" style={{ marginBottom: 8 }}>
+          <div>
+            <h2 className="small" style={{ margin: 0 }}>Menu Tabs &amp; Start Tab</h2>
+            <p className="muted small" style={{ margin: '2px 0 0' }}>
+              Reorder or hide sidebar tabs and pick which tab opens at launch and on Back.
+            </p>
+          </div>
+          <button type="button" data-nav className="chipbtn" onClick={resetNavTabs}>
+            Reset Tabs
+          </button>
+        </div>
+        <div className="chip-row" style={{ marginBottom: 10, flexWrap: 'wrap' }}>
+          <span className="muted small" style={{ alignSelf: 'center', marginRight: 6 }}>Start tab:</span>
+          {navTabs.filter((x) => x.enabled).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              data-nav
+              className={`chipbtn ${startTab === tab.hash ? 'on' : ''}`}
+              onClick={() => setStartTab(tab.hash)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+        {navTabs.map((tab, idx) => (
+          <div key={tab.id} className={`home-row-item ${tab.enabled ? '' : 'is-hidden'}`}>
+            <span className="home-row-item-label">
+              <span className="muted small" style={{ marginRight: 8 }}>{idx + 1}.</span>
+              {tab.label}
+            </span>
+            <div className="home-row-item-actions">
+              <button
+                type="button"
+                data-nav
+                className="chipbtn"
+                disabled={idx === 0}
+                title={`Move ${tab.label} up`}
+                aria-label={`Move ${tab.label} up`}
+                onClick={() => moveNavTab(idx, -1)}
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                data-nav
+                className="chipbtn"
+                disabled={idx === navTabs.length - 1}
+                title={`Move ${tab.label} down`}
+                aria-label={`Move ${tab.label} down`}
+                onClick={() => moveNavTab(idx, 1)}
+              >
+                ↓
+              </button>
+              <button
+                type="button"
+                data-nav
+                className={`chipbtn ${tab.enabled ? 'on' : ''}`}
+                aria-pressed={tab.enabled}
+                onClick={() => toggleNavTab(tab.id)}
+              >
+                {tab.enabled ? 'Visible' : 'Hidden'}
               </button>
             </div>
           </div>

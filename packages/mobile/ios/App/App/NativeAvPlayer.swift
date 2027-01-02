@@ -994,7 +994,7 @@ final class NativeAvPlayer: NSObject, WKScriptMessageHandler, AVPictureInPicture
         if #available(iOS 14.0, *) {
             item.startsOnFirstEligibleVariant = true
         }
-        item.preferredForwardBufferDuration = live ? 2.0 : 4.0
+        item.preferredForwardBufferDuration = 2.0
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = !live
         localProxy?.prewarm(url: rawUrl, headers: headers)
         currentItem = item

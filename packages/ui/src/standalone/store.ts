@@ -1,5 +1,5 @@
 import {
-  APP_NAME, APP_VERSION, DEFAULT_SETTINGS, hostOf
+  APP_NAME, APP_VERSION, DEFAULT_SETTINGS, hostOf, normalizeNavTabs, normalizeStartTab
 } from '@easyplay/core';
 import type { AppSettings, UserProfile, WatchedEntry } from '@easyplay/core';
 import type { NativeAndroidBridge } from '../api';
@@ -64,7 +64,9 @@ export const getSettings = (): AppSettings => {
 };
 
 export const setSettings = (patch: Partial<AppSettings>): AppSettings => {
-  const next = { ...getSettings(), ...patch };
+  const next = { ...getSettings(), ...patch } as AppSettings;
+  if (patch.navTabs !== undefined) next.navTabs = normalizeNavTabs(patch.navTabs);
+  if (patch.startTab !== undefined || patch.navTabs !== undefined) next.startTab = normalizeStartTab(next.startTab, next.navTabs);
   writeJsonLs(K.settings, next);
   return next;
 };

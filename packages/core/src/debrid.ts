@@ -8,6 +8,7 @@ import type {
   DebridProvider,
   DebridSettings,
   HomeRowConfig,
+  NavTabConfig,
   StreamMetaTags
 } from './types';
 
@@ -79,6 +80,21 @@ const CANONICAL_HOME_ROWS: readonly HomeRowConfig[] = [
 const CANONICAL_HOME_ROW_MAP: Map<string, HomeRowConfig> = new Map<string, HomeRowConfig>();
 for (let i = 0; i < CANONICAL_HOME_ROWS.length; i++) {
   CANONICAL_HOME_ROW_MAP.set(CANONICAL_HOME_ROWS[i].id, CANONICAL_HOME_ROWS[i]);
+}
+
+export const CANONICAL_NAV_TABS: readonly NavTabConfig[] = [
+  { id: 'home', label: 'Home', hash: '/home', enabled: true },
+  { id: 'movies', label: 'Movies', hash: '/movies', enabled: true },
+  { id: 'tvshows', label: 'TV Shows', hash: '/tvshows', enabled: true },
+  { id: 'sports', label: 'Sports', hash: '/sports', enabled: true },
+  { id: 'anime', label: 'Anime', hash: '/anime', enabled: true },
+  { id: 'kids', label: 'Kids', hash: '/kids', enabled: true },
+  { id: 'iptv', label: 'IPTV', hash: '/iptv', enabled: true }
+];
+
+const CANONICAL_NAV_TAB_MAP: Map<string, NavTabConfig> = new Map<string, NavTabConfig>();
+for (let i = 0; i < CANONICAL_NAV_TABS.length; i++) {
+  CANONICAL_NAV_TAB_MAP.set(CANONICAL_NAV_TABS[i].id, CANONICAL_NAV_TABS[i]);
 }
 
 export const DEFAULT_AUTO_PLAY_PROFILE: Readonly<AutoPlayProfile> = Object.freeze({
@@ -215,6 +231,82 @@ export function normalizeHomeRows(rows?: HomeRowConfig[]): HomeRowConfig[] {
     }
   }
   return out;
+}
+
+/** Canonical default sidebar/mobile navigation tab order and visibility. */
+export function defaultNavTabs(): NavTabConfig[] {
+  const out: NavTabConfig[] = [];
+  for (let i = 0; i < CANONICAL_NAV_TABS.length; i++) {
+    const tab = CANONICAL_NAV_TABS[i];
+    out.push({ id: tab.id, label: tab.label, hash: tab.hash, enabled: tab.enabled });
+  }
+  return out;
+}
+
+/** Normalize persisted nav tabs: preserve user order/enabled flags, append missing canonical tabs after predecessor, guarantee at least 1 enabled tab. */
+export function normalizeNavTabs(tabs?: NavTabConfig[]): NavTabConfig[] {
+  if (!Array.isArray(tabs) || tabs.length === 0) return defaultNavTabs();
+  const seen = new Set<string>();
+  const out: NavTabConfig[] = [];
+  for (let i = 0; i < tabs.length; i++) {
+    const item = tabs[i];
+    if (!item || typeof item !== 'object') continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    const canonical = CANONICAL_NAV_TAB_MAP.get(id);
+    if (!canonical || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id: canonical.id,
+      label: canonical.label,
+      hash: canonical.hash,
+      enabled: typeof item.enabled === 'boolean' ? item.enabled : canonical.enabled
+    });
+  }
+  for (let i = 0; i < CANONICAL_NAV_TABS.length; i++) {
+    const tab = CANONICAL_NAV_TABS[i];
+    if (seen.has(tab.id)) continue;
+    let insertAt = out.length;
+    if (i === 0) {
+      insertAt = 0;
+    } else {
+      const prevId = CANONICAL_NAV_TABS[i - 1].id;
+      for (let j = 0; j < out.length; j++) {
+        if (out[j].id === prevId) { insertAt = j + 1; break; }
+      }
+    }
+    out.splice(insertAt, 0, { id: tab.id, label: tab.label, hash: tab.hash, enabled: tab.enabled });
+    seen.add(tab.id);
+  }
+  let anyEnabled = false;
+  for (let i = 0; i < out.length; i++) {
+    if (out[i].enabled) { anyEnabled = true; break; }
+  }
+  if (!anyEnabled) {
+    for (let i = 0; i < out.length; i++) {
+      if (out[i].id === 'home') { out[i].enabled = true; anyEnabled = true; break; }
+    }
+    if (!anyEnabled && out.length > 0) out[0].enabled = true;
+  }
+  return out;
+}
+
+/** Resolve the configured start tab hash to an enabled nav tab hash, falling back to first enabled tab or '/home'. */
+export function normalizeStartTab(tab?: string, tabs?: NavTabConfig[]): string {
+  const list = normalizeNavTabs(tabs);
+  const raw = typeof tab === 'string' ? tab.trim().toLowerCase() : '';
+  const want = raw ? (raw.charAt(0) === '/' ? raw : `/${raw}`) : '';
+  if (want) {
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].enabled && list[i].hash === want) return list[i].hash;
+    }
+  }
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].enabled && list[i].hash === '/home') return '/home';
+  }
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].enabled) return list[i].hash;
+  }
+  return '/home';
 }
 
 /** Default Auto-Play stream ranking profile. */

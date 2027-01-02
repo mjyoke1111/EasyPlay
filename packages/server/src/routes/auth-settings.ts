@@ -7,13 +7,16 @@ import {
   WARP_REGIONS,
   defaultAutoPlayProfile,
   normalizeHomeRows,
+  normalizeNavTabs,
   normalizePlayerBarPins,
+  normalizeStartTab,
   sanitizeDebridSettings,
   type AppSettings,
   type AutoPlayProfile,
   type DebridProvider,
   type DebridSettings,
   type HomeRowConfig,
+  type NavTabConfig,
   type SanitizedDebridAccount
 } from '@easyplay/core';
 import { pairRoutes } from '../pair';
@@ -56,7 +59,7 @@ const ALLOWED_SETTINGS_KEYS = new Set<string>([
   'cursorMode', 'cursorLook', 'cursorSize', 'swipeControls', 'autoPip', 'audioLanguage',
   'defaultVolumeBoost', 'defaultDialogBoost', 'defaultNightMode', 'defaultMonoAudio', 'defaultEqPreset', 'defaultVideoPreset', 'sitePlays', 'siteOrder', 'smartAutoPlay',
   'raceConcurrency', 'titleSources', 'theme', 'accent', 'uiDensity', 'reducedMotion',
-  'debrid', 'autoPlayProfile', 'homeRows', 'playerBarPins'
+  'debrid', 'autoPlayProfile', 'homeRows', 'navTabs', 'startTab', 'playerBarPins'
 ]);
 
 function restoreMaskedProxyUrl(incoming: string, current?: string): string {
@@ -296,6 +299,12 @@ export function mountAuthSettingsRoutes(r: Router, deps: RouteDeps): void {
     if (patch.autoPlayProfile !== undefined) next.autoPlayProfile = normalizeAutoPlayProfile(cur.autoPlayProfile, patch.autoPlayProfile);
     if (patch.homeRows !== undefined) {
       next.homeRows = normalizeHomeRows(Array.isArray(patch.homeRows) ? (patch.homeRows as HomeRowConfig[]) : undefined);
+    }
+    if (patch.navTabs !== undefined) {
+      next.navTabs = normalizeNavTabs(Array.isArray(patch.navTabs) ? (patch.navTabs as NavTabConfig[]) : undefined);
+    }
+    if (patch.startTab !== undefined || patch.navTabs !== undefined) {
+      next.startTab = normalizeStartTab(next.startTab, next.navTabs);
     }
     if (patch.playerBarPins !== undefined) {
       next.playerBarPins = normalizePlayerBarPins(patch.playerBarPins);

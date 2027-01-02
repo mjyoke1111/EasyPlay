@@ -103,7 +103,7 @@ export const Rail = memo(function Rail({
         </button>
       </div>
       <ScrollRow className="poster-rail">
-        {near && loading && !items.length &&
+        {!items.length && !done && !stalled &&
           Array.from({ length: 6 }, (_, i) => <div key={i} className="skel skel-poster" />)}
         {cards}
         {near && (hasHiddenLocal || stalled || (!done && !loading)) && (

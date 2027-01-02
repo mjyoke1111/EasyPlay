@@ -226,26 +226,30 @@ public class NativeSiteEngineTest {
     assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(720, 720, true, true, 100L, 2_000L, 2_200L));
     assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 1440, true, true, 100L, 2_000L, 2_200L));
 
-    // 1080p/1440p waits for pending 4K sites up to 2400ms (or larger hdSettleMs), capped at 7.2s total elapsed
-    assertEquals(2_400L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 400L, 1_200L, 160L));
-    assertEquals(2_400L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 400L, 1_200L, 2_200L));
-    assertEquals(2_500L, NativeSiteEngine.computeSettleDelayMs(1440, 2160, true, true, 500L, 1_200L, 2_500L));
-    assertEquals(2_200L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 5_000L, 1_200L, 2_200L));
+    // 1080p/1440p waits for pending 4K sites up to 1800ms (or larger hdSettleMs), capped at 5.5s total elapsed
+    assertEquals(1_800L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 400L, 900L, 160L));
+    assertEquals(1_800L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 400L, 900L, 1_800L));
+    assertEquals(2_500L, NativeSiteEngine.computeSettleDelayMs(1440, 2160, true, true, 500L, 900L, 2_500L));
+    assertEquals(1_500L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 4_000L, 900L, 1_800L));
     // Once all pending 4K sites finish or fail, 1080p settles immediately even if non-4K sites are pending
-    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 0, false, true, 400L, 1_200L, 2_200L));
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 0, false, true, 400L, 900L, 1_800L));
 
-    // Lower qualities (< 1080p) wait for pending higher sites up to 1800ms (or larger graceMs), capped at 5.2s
-    assertEquals(2_600L, NativeSiteEngine.computeSettleDelayMs(720, 0, false, true, 300L, 280L, 2_200L));
-    assertEquals(2_600L, NativeSiteEngine.computeSettleDelayMs(480, 0, false, true, 300L, 1_200L, 2_200L));
-    assertEquals(2_600L, NativeSiteEngine.computeSettleDelayMs(0, 0, true, true, 500L, 1_800L, 2_200L));
-    assertEquals(1_800L, NativeSiteEngine.computeSettleDelayMs(720, 0, false, true, 3_400L, 1_200L, 2_200L));
-    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(720, 0, false, false, 300L, 1_200L, 2_200L));
+    // Lower qualities (< 1080p) wait for pending higher sites up to 1600ms (or larger graceMs), capped at 4.2s
+    assertEquals(1_600L, NativeSiteEngine.computeSettleDelayMs(720, 0, false, true, 300L, 280L, 1_800L));
+    assertEquals(1_600L, NativeSiteEngine.computeSettleDelayMs(480, 0, false, true, 300L, 900L, 1_800L));
+    assertEquals(1_600L, NativeSiteEngine.computeSettleDelayMs(0, 0, true, true, 500L, 1_600L, 1_800L));
+    assertEquals(800L, NativeSiteEngine.computeSettleDelayMs(720, 0, false, true, 3_400L, 900L, 1_800L));
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(720, 0, false, false, 300L, 900L, 1_800L));
 
-    // Elapsed at or past the 7.2s / 5.2s caps always clamps cleanly to 0ms
-    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 7_200L, 1_200L, 2_200L));
-    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 7_500L, 1_200L, 2_200L));
-    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(720, 0, true, true, 5_200L, 1_200L, 2_200L));
-    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(720, 0, true, true, 6_000L, 1_200L, 2_200L));
+    // Elapsed at or past the 5.5s / 4.2s caps always clamps cleanly to 0ms
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 5_500L, 900L, 1_800L));
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(1080, 0, true, true, 6_000L, 900L, 1_800L));
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(720, 0, true, true, 4_200L, 900L, 1_800L));
+    assertEquals(0L, NativeSiteEngine.computeSettleDelayMs(720, 0, true, true, 5_000L, 900L, 1_800L));
+
+    // hostStem normalizes domains for stem-based manualFirst matching & Next dedupe
+    assertEquals("example", NativeSiteEngine.hostStem("www.Example.org:8080/watch"));
+    assertEquals("vidsrc", NativeSiteEngine.hostStem("vidsrc.xyz"));
 
     // Auto/unknown height (0) must rank below verified 720p
     assertTrue(NativeSiteEngine.scoreCandidateMetrics("hls", "browser", 720, 2000L, 0)

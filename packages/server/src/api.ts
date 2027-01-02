@@ -290,6 +290,18 @@ export function buildRouter(ctx: ServerCtx): Router {
       if (!rawText) throw new Error('failed to load sites catalog');
       const parsed = JSON.parse(rawText) as HomeShared['sites'];
       ctx.catalog.setSitesCatalog(parsed.rows ?? {});
+      if (parsed.rows && typeof parsed.rows === 'object') {
+        void ctx.catalog.ensureWorkingSites().catch(() => undefined);
+        for (const [rowKey, items] of Object.entries(parsed.rows)) {
+          if (!Array.isArray(items)) continue;
+          const kind = rowKey === 'anime' ? 'anime' : rowKey === 'tv' ? 'episode' : 'movie';
+          for (const item of items) {
+            if (item && typeof item === 'object' && typeof item.url === 'string' && item.url) {
+              (item as { working?: 1 | 0 | -1 }).working = ctx.catalog.computeWorkingStatus(item.url, kind);
+            }
+          }
+        }
+      }
       return parsed;
     },
     readSportsChannels: (countryRaw = '') => {

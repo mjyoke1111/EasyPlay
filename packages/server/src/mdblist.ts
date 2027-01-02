@@ -1,12 +1,16 @@
-import { APP_VERSION, parseMdbRatings, type AppSettings, type CatalogTitle, type MdbRatings } from '@easyplay/core';
+import { APP_VERSION, parseMdbBatchResponse, parseMdbRatings, type AppSettings, type CatalogTitle, type MdbBatchEntry, type MdbRatings } from '@easyplay/core';
 import { fetchBuffer, setBoundedMap, type Dispatcher, type Logger } from './util';
 import type { JsonStore } from './storage';
 
-export { parseMdbRatings };
+export { parseMdbBatchResponse, parseMdbRatings };
 
 const API = 'https://api.mdblist.com';
-const RATINGS_TTL_MS = 12 * 3600 * 1000;
+const RATINGS_TTL_MS = 7 * 24 * 3600 * 1000;
 const LIST_TTL_MS = 30 * 60 * 1000;
+const QUIET_MS = 3600 * 1000;
+const MAX_BATCH_IDS = 200;
+const MAX_BATCH_CACHE = 4000;
+const IMDB_ID_RE = /^tt\d{5,10}$/i;
 
 interface CacheEntry<T> {
   at: number;
@@ -20,10 +24,12 @@ export interface MdbUserList {
   items: number;
 }
 
-/** MDBList integration: multi-source ratings (IMDb/RT/Metacritic/Trakt/Letterboxd/MAL) and custom lists. */
+/** MDBList integration: multi-source ratings (IMDb/RT/Metacritic/Trakt/Letterboxd/MAL), batch poster ratings, and custom lists. */
 export class MdbListService {
   private readonly ratingsCache = new Map<string, CacheEntry<MdbRatings | null>>();
+  private readonly batchCache = new Map<string, CacheEntry<MdbBatchEntry>>();
   private readonly listsCache = new Map<string, CacheEntry<CatalogTitle[]>>();
+  private quietUntil = 0;
 
   constructor(
     private readonly settings: JsonStore<AppSettings>,
@@ -41,7 +47,56 @@ export class MdbListService {
 
   clearCache(): void {
     this.ratingsCache.clear();
+    this.batchCache.clear();
     this.listsCache.clear();
+    this.quietUntil = 0;
+  }
+
+  async batchRatings(rawIds: string[]): Promise<{ configured: boolean; ratings: Record<string, MdbBatchEntry> }> {
+    const apiKey = this.key();
+    if (!apiKey) return { configured: false, ratings: {} };
+    const now = Date.now();
+    const out: Record<string, MdbBatchEntry> = {};
+    const missing: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawIds) {
+      const id = String(raw ?? '').trim();
+      if (!IMDB_ID_RE.test(id) || seen.has(id)) continue;
+      seen.add(id);
+      const hit = this.batchCache.get(id);
+      if (hit && now - hit.at < RATINGS_TTL_MS) {
+        if (hit.data.imdb || hit.data.rt || hit.data.rtUrl) out[id] = hit.data;
+      } else {
+        missing.push(id);
+      }
+      if (seen.size >= MAX_BATCH_IDS) break;
+    }
+    if (!missing.length || now < this.quietUntil) return { configured: true, ratings: out };
+    try {
+      const res = await fetchBuffer(`${API}/imdb/any/?apikey=${encodeURIComponent(apiKey)}`, {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json', 'user-agent': `EasyPlay/${APP_VERSION}` },
+        body: JSON.stringify({ ids: missing }),
+        dispatcher: this.dispatcher,
+        timeoutMs: 10000
+      });
+      if (res.status === 401 || res.status === 403 || res.status === 429) {
+        this.quietUntil = Date.now() + QUIET_MS;
+        return { configured: true, ratings: out };
+      }
+      if (res.status !== 200) return { configured: true, ratings: out };
+      const parsed = parseMdbBatchResponse(JSON.parse(res.body.toString('utf8')) as unknown);
+      if (this.batchCache.size + missing.length > MAX_BATCH_CACHE) this.batchCache.clear();
+      const stamp = Date.now();
+      for (const id of missing) {
+        const entry = parsed[id] ?? {};
+        this.batchCache.set(id, { at: stamp, data: entry });
+        if (entry.imdb || entry.rt || entry.rtUrl) out[id] = entry;
+      }
+    } catch {
+      this.log.debug({ count: missing.length }, 'mdblist batch ratings fetch failed');
+    }
+    return { configured: true, ratings: out };
   }
 
   async ratings(imdb?: string, type: 'movie' | 'series' = 'movie', tmdb?: string): Promise<MdbRatings | null> {

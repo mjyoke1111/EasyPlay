@@ -196,22 +196,30 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
   const dispatcher = new MutableDispatcher(await warp.dispatcher(settings.get()));
   let reloadId = 0;
   const iptv = new IptvService(dispatcher, log, iptvState.get());
+  // Pre-index persisted IPTV channels synchronously so the channel list opens instantly at boot.
+  for (const plId of Object.keys(iptvState.get().channels ?? {})) iptv.indexPlaylist(plId);
   const downloads = new DownloadManager(path.join(dataDir, 'downloads'), dispatcher, log, () => broadcast('downloads', downloads.list()));
   downloads.connections = Number(settings.get().downloadConnections ?? 4);
   downloads.downloadsFolder = settings.get().downloadsFolder ?? '';
 
+  const indexService = new IndexService(indexes, dispatcher, log);
+  let racerRef: StreamRacer | undefined;
   const catalog = new CatalogService(
     dataDir, dispatcher, log,
     () => settings.get().omdbKey,
     () => settings.get().aioUrl,
     () => sources.get().filter((s) => s.enabled !== false && s.type === 'deeplinks').map((s) => s.url),
-    () => sources.get().filter((s) => s.enabled !== false && s.type === 'sites').map((s) => s.url)
+    () => sources.get().filter((s) => s.enabled !== false && s.type === 'sites').map((s) => s.url),
+    {
+      workingUrls: () => indexService.workingUrls(),
+      hostStats: () => racerRef?.getHostStats() ?? {},
+      siteRules: () => settings.get().siteRules
+    }
   );
   const recs = new RecsService(catalog, catalog.aio, dataDir, dispatcher, log);
   const tracking = new TrackingService(settings, dispatcher, log);
   const punchplay = new PunchPlayService(settings, dispatcher, log);
   const blocklist = new Blocklist(dataDir, dispatcher, log);
-  const indexService = new IndexService(indexes, dispatcher, log);
   const events = new EventsService(sources, settings, dispatcher, log);
   const pair = new PairStore();
   const simkl = new SimklService(settings, dispatcher, log);
@@ -277,6 +285,7 @@ export async function createEasyPlayServer(opts: ServerOptions = {}): Promise<Ea
     raceStats,
     () => settings.get().streamAddons ?? []
   );
+  racerRef = racer;
   const dispatcherFor = (h: string) => (warpOff(h, settings.get().siteRules) ? direct : dispatcher);
   const proxy = proxyHandler(log, dispatcherFor);
   const debrid = new DebridService(() => settings.get(), log, { dispatcher });

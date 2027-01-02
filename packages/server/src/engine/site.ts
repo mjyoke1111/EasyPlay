@@ -182,7 +182,7 @@ export class SiteSession {
       await Promise.race([nav, new Promise<void>((r) => setTimeout(r, 60))]);
       return this.snapshot();
     }
-    await Promise.race([nav, new Promise<void>((r) => setTimeout(r, 500))]);
+    await Promise.race([nav, new Promise<void>((r) => setTimeout(r, 150))]);
     if (this.step !== 'failed' && wantAuto) {
       this.autoFlow();
     } else if (this.step !== 'failed') {
@@ -236,7 +236,7 @@ export class SiteSession {
       this.emit();
       this.later(() => this.runAutosearch(), 250);
     }
-    const playTimes = slow ? [1500, 3800, 7000] : this.lightweight ? [50, 350, 1000, 2200, 4000] : [250, 1000, 2400, 4800, 7200];
+    const playTimes = slow ? [1000, 2800, 5500] : this.lightweight ? [50, 350, 1000, 2200, 4000] : [100, 600, 1600, 3200, 5500];
     playTimes.forEach((ms, i) => {
       this.later(() => {
         if (this.step === 'failed' || this.readySent || this.challenged) return;

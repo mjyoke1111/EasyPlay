@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { hostOf as coreHostOf } from '@easyplay/core';
+import { hostOf as coreHostOf, cleanHost, siteStem } from '@easyplay/core';
 import { api, serverBase, isStandaloneMode, nativeAndroidBridge, type SiteSnapshot } from '../api';
 import { openPlayer, toast, navigate, ui, useStoreSelector } from '../store';
 import { IconHome, IconPlay, IconRefresh, IconSearch } from '../icons';
@@ -55,6 +55,8 @@ export function Browse(): JSX.Element {
   const [addr, setAddr] = useState(params.url ?? '');
   const [opening, setOpening] = useState(true);
   const [fatal, setFatal] = useState('');
+  const [nativeOverlayActive, setNativeOverlayActive] = useState(false);
+  const [realMouse, setRealMouse] = useState(false);
   const [typing, setTyping] = useState(false);
   const [cursorMode, setCursorMode] = useState(() => lsGet('easyplay.cursor', '1') !== '0');
   const [cursor, setCursor] = useState({ x: PAGE_W / 2, y: PAGE_H / 2 });
@@ -83,6 +85,8 @@ export function Browse(): JSX.Element {
   const fastUntil = useRef(0);
   const frameTimer = useRef<number | undefined>(undefined);
   const epTimer = useRef<number | undefined>(undefined);
+  const epBackupTimer = useRef<number | undefined>(undefined);
+  const triedStemsRef = useRef<Set<string>>(new Set());
   const stageRef = useRef<HTMLDivElement | null>(null);
   const closedRef = useRef(false);
   const hasFrameRef = useRef(false);
@@ -98,7 +102,7 @@ export function Browse(): JSX.Element {
 
   const host = site ? hostOf(site.url) : params.url ? hostOf(params.url) : '';
   const stream = pickHighestResStream(site?.streams ?? []);
-  const showCurtain = !stepsHidden && !fatal && !playerOff && (opening || (site !== null && site.step !== 'idle'));
+  const showCurtain = !stepsHidden && !fatal && !nativeOverlayActive && !playerOff && (opening || (site !== null && site.step !== 'idle'));
   toolsOpenRef.current = toolsOpen;
   typingRef.current = typing;
   curtainRef.current = showCurtain;
@@ -116,11 +120,14 @@ export function Browse(): JSX.Element {
   const scheduleEpisode = useCallback((sessionId: string, season: number, episode: number): void => {
     if (season <= 0 || episode <= 0) return;
     window.clearTimeout(epTimer.current);
-    epTimer.current = window.setTimeout(() => {
+    window.clearTimeout(epBackupTimer.current);
+    const sendEp = (): void => {
       if (!closedRef.current && idRef.current === sessionId) {
         void api.site.episode(sessionId, season, episode).catch(() => undefined);
       }
-    }, 3000);
+    };
+    epTimer.current = window.setTimeout(sendEp, 800);
+    epBackupTimer.current = window.setTimeout(sendEp, 2800);
   }, []);
 
   useEffect(() => {
@@ -166,7 +173,7 @@ export function Browse(): JSX.Element {
         })
       );
       setOpening(false);
-      setFatal('Native browser opened on top. Tap Go back if you closed it without selecting a stream.');
+      setNativeOverlayActive(true);
       return () => { nat.closeSite?.(); };
     }
     void (async () => {
@@ -203,6 +210,7 @@ export function Browse(): JSX.Element {
     return () => {
       closedRef.current = true;
       window.clearTimeout(epTimer.current);
+      window.clearTimeout(epBackupTimer.current);
       const id = idRef.current;
       if (id && ui.get().player?.siteSession !== id) void api.site.close(id).catch(() => undefined);
     };
@@ -318,9 +326,18 @@ export function Browse(): JSX.Element {
     async (ok: boolean, manual = false): Promise<void> => {
       const curChain = ui.get().browseChain;
       const curHost = hostOf(site?.url ?? addr);
-      if (curHost) void api.siteRules.outcome(curHost, ok).catch(() => undefined);
+      if (curHost) {
+        triedStemsRef.current.add(siteStem(cleanHost(curHost)) || cleanHost(curHost));
+        void api.siteRules.outcome(curHost, ok).catch(() => undefined);
+      }
       if (!curChain || params.chain !== '1') return;
-      const nextIdx = curChain.idx + 1;
+      let nextIdx = curChain.idx + 1;
+      while (nextIdx < curChain.sites.length) {
+        const cand = curChain.sites[nextIdx];
+        const stem = siteStem(cleanHost(cand.host || cand.url)) || cleanHost(cand.host || cand.url);
+        if (!stem || !triedStemsRef.current.has(stem)) break;
+        nextIdx += 1;
+      }
       if (nextIdx >= curChain.sites.length) { toast('No working source found in the list — try picking one manually', 'error'); return; }
       if (!manual && autoHopsRef.current >= 6) { toast('Auto-failover paused — tap Next source or pick another site', 'info'); return; }
       if (advancingRef.current) return;
@@ -337,6 +354,8 @@ export function Browse(): JSX.Element {
       setOpening(true);
       if (oldId) void api.site.close(oldId).catch(() => undefined);
       const nextItem = curChain.sites[nextIdx];
+      const nextStem = siteStem(cleanHost(nextItem.host || nextItem.url)) || cleanHost(nextItem.host || nextItem.url);
+      if (nextStem) triedStemsRef.current.add(nextStem);
       ui.set({ browseChain: { ...curChain, idx: nextIdx } });
       try {
         const created = await api.site.open({
@@ -480,6 +499,7 @@ export function Browse(): JSX.Element {
         const moves: Record<string, [number, number]> = { ArrowUp: [0, -44], ArrowDown: [0, 44], ArrowLeft: [-44, 0], ArrowRight: [44, 0] };
         const move = moves[ev.key];
         if (move) {
+          setRealMouse(false);
           ev.preventDefault();
           ev.stopPropagation();
           const next = { x: Math.max(4, Math.min(PAGE_W - 4, cursorRef.current.x + move[0])), y: Math.max(4, Math.min(PAGE_H - 4, cursorRef.current.y + move[1])) };
@@ -500,9 +520,22 @@ export function Browse(): JSX.Element {
       ev.stopPropagation();
       send({ kind: 'key', key: mapped });
     };
+    const onMouseMove = (): void => setRealMouse(true);
+    window.addEventListener('mousemove', onMouseMove, { passive: true });
     window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('keydown', onKey, true);
+    };
   }, [send, typing, cursorMode]);
+
+  useEffect(() => {
+    if (!showCurtain) return;
+    const t = window.setTimeout(() => {
+      document.querySelector<HTMLElement>('.launch-curtain .curtain-actions button.primary[data-nav]')?.focus();
+    }, 30);
+    return () => window.clearTimeout(t);
+  }, [showCurtain, browseChain?.idx]);
 
   const updateSiteRule = (patch: { adblock?: boolean; nativePlayer?: boolean; warp?: boolean }, msg: string): void => {
     const h = hostOf(site?.url ?? params.url ?? '');
@@ -633,6 +666,28 @@ export function Browse(): JSX.Element {
         )}
       </div>
 
+      {nativeOverlayActive && !fatal && (
+        <div className="browse-fatal" role="status">
+          <p>Site opened — close it when done or return here to try another source.</p>
+          <button data-nav onClick={() => goBack()}>Go back</button>
+          {params.url && (
+            <button data-nav className="primary" onClick={() => {
+              const nat = nativeAndroidBridge();
+              nat?.openSite?.(
+                params.url!,
+                params.title || hostOf(params.url!),
+                JSON.stringify({
+                  imdb: params.imdb, tmdb: params.tmdb, name: params.name, poster: params.poster, backdrop: params.backdrop,
+                  season: params.season ? Number(params.season) : undefined,
+                  episode: params.episode ? Number(params.episode) : undefined,
+                  anime: params.anime === '1'
+                })
+              );
+            }}>Re-open site</button>
+          )}
+        </div>
+      )}
+
       {fatal && (
         <div className="browse-fatal">
           <p>{fatal}</p>
@@ -657,7 +712,7 @@ export function Browse(): JSX.Element {
               <span>{opening ? 'Opening the site…' : 'Waiting for the picture…'}</span>
             </div>
           )}
-          {cursorMode && !/(^|\.)(x|twitter)\.com$/.test(host) && (
+          {cursorMode && !realMouse && !/(^|\.)(x|twitter)\.com$/.test(host) && (
             <span
               className={`browse-cursor ${look.glyph ? 'emoji' : look.className ?? ''}`}
               style={{

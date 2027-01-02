@@ -16,7 +16,11 @@
   display: inline-flex; align-items: center; gap: 5px;
   background: #F5C518; color: #000;
   border-radius: 6px; padding: 3px 9px; font-size: 0.8rem; font-weight: 700;
+  border: none;
 }
+.imdb-badge.is-link, .t-pill.is-link { cursor: pointer; }
+.imdb-badge.is-link:hover { filter: brightness(1.08); }
+.t-pill.is-link:hover { background: var(--bg3); border-color: var(--border-strong); }
 .imdb-badge b { font-weight: 900; letter-spacing: -0.02em; }
 .t-listbtn {
   display: inline-flex; align-items: center; gap: 7px;

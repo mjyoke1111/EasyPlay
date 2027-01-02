@@ -6,7 +6,7 @@ import {
   siteStem, cleanHost, MOVIE_GENRES, TV_GENRES, ANIME_GENRES, cinemetaExtra,
   languagesForCountry, platformsForCountry, parseCinemetaMeta, parseCinemetaList,
   parseTmdbAddonList, parseBrandTitle, parseIntroDb, parseAniSkip, rankDeeplinks, rankPersonFallbackTitles,
-  isKidSafeTitle,
+  isKidSafeTitle, parseWorkingSites, siteWorkingStatus,
   BUNDLED_FALLBACK_DEEPLINKS, DEEPLINK_MIRRORS, COLLECTION_MIRRORS, FILM_SERIES_MIRRORS,
   LANGUAGE_BASE_MIRRORS, BRAND_BASE_MIRRORS, isSiteVerified4k
 } from '@easyplay/core';
@@ -166,6 +166,9 @@ export class CatalogService {
   private sitesMetaCache = new Map<string, { stable?: boolean; has4k?: boolean; directExtract?: boolean; score?: number; avgMs?: number; maxHeight?: number; dead?: boolean }>();
   private sitesMetaAt = 0;
   private sitesMetaInflight: Promise<void> | null = null;
+  private workingSites: Record<string, Record<string, number>> = {};
+  private workingSitesAt = 0;
+  private workingSitesInflight: Promise<Record<string, Record<string, number>>> | null = null;
   private eventEmitter: ((event: string, data: unknown) => void) | null = null;
   public readonly aio: AioService;
 
@@ -177,7 +180,12 @@ export class CatalogService {
     private readonly aioUrl: () => string | undefined = () => undefined,
     private readonly deeplinkUrls: () => string[] = () => [],
     private readonly siteListUrls: () => string[] = () => [],
-    private readonly serviceOpts?: { allowLoopback?: boolean }
+    private readonly serviceOpts?: {
+      allowLoopback?: boolean;
+      workingUrls?: () => string[];
+      hostStats?: () => Record<string, { wins?: number; fails?: number; lastSeenAt?: number }>;
+      siteRules?: () => Record<string, { challenged?: boolean; wins?: number; fails?: number }> | undefined;
+    }
   ) {
     this.cacheDir = path.join(dataDir, 'catalog');
     fs.mkdirSync(this.cacheDir, { recursive: true });
@@ -240,7 +248,7 @@ export class CatalogService {
   }
   clearMemo(): void { this.memo.clear(); this.parsedCache.clear(); this.searchCache.clear(); this.freshCache.clear(); this.pagedFilteredCache.clear(); this.kidsPagedCache.clear(); }
   clearFailedCache(): void { this.failedAt.clear(); }
-  clearDeeplinks(): void { this.deeplinks = null; this.deeplinksAt = 0; }
+  clearDeeplinks(): void { this.deeplinks = null; this.deeplinksAt = 0; this.workingSitesAt = 0; }
   searchTitles(titles: CatalogTitle[], query: string, limit = 50): CatalogTitle[] { return searchCatalogTitles(titles, query, limit); }
 
   /** Evict expired entries from in-memory memo, parsed cache, and failure cooldown caches. */
@@ -1626,7 +1634,27 @@ export class CatalogService {
   }
 
   animeTrending(extra = ''): Promise<CatalogTitle[]> { return this.animePaged('kitsu-anime-trending', animeSkipOf(extra)); }
-  animeNew(extra = ''): Promise<CatalogTitle[]> { return this.animePaged('kitsu-anime-airing', animeSkipOf(extra), new Date().getFullYear() - 1); }
+  async animeNew(extra = ''): Promise<CatalogTitle[]> {
+    const skip = animeSkipOf(extra);
+    const curYear = new Date().getFullYear();
+    const list = await this.animePaged('kitsu-anime-airing', skip, curYear - 1);
+    if (skip === 0 && list.length < 20) {
+      // Early in a new anime season (or right after an update), backfill with recent airing season entries.
+      const backYear = new Date(Date.now() - 120 * 86_400_000).getUTCFullYear();
+      try {
+        const more = await this.kitsu('kitsu-anime-airing', [0, 40, 60, 80, 100], backYear);
+        const seen = new Set<string>(list.map((t) => t.id));
+        const merged = list.slice();
+        for (const t of more) {
+          if (t.id && !seen.has(t.id)) { seen.add(t.id); merged.push(t); }
+        }
+        return merged;
+      } catch {
+        return list;
+      }
+    }
+    return list;
+  }
   animePopular(extra = ''): Promise<CatalogTitle[]> { return this.animePaged('kitsu-anime-popular', animeSkipOf(extra)); }
   animeRated(extra = ''): Promise<CatalogTitle[]> { return this.animePaged('kitsu-anime-rating', animeSkipOf(extra)); }
   async animeClassics(extra = ''): Promise<CatalogTitle[]> {
@@ -1655,14 +1683,25 @@ export class CatalogService {
     return entry.items.slice(skip, skip + 50);
   }
 
+  /** Fetch ARM IMDb->anime id mapping, retrying once with a daily cache-busting param if ARM cached an error/empty response. */
+  private async armLookup(imdb: string): Promise<string | null> {
+    if (!imdb || !imdb.startsWith('tt')) return null;
+    const base = `${ARM}${encodeURIComponent(imdb)}`;
+    const first = await this.get(base, true);
+    if (first && first.trim().startsWith('[{')) return first;
+    const day = Math.floor(Date.now() / 86_400_000);
+    const retry = await this.get(`${base}&again=${day}`, true);
+    return retry ?? first;
+  }
+
   async isAnime(imdb: string): Promise<boolean> {
-    const text = await this.get(`${ARM}${imdb}`, true);
+    const text = await this.armLookup(imdb);
     return text !== null && text.trim().startsWith('[{');
   }
 
   async animeIds(imdb: string, season: number, episode: number, totalEpisodesBefore = 0): Promise<{ mal?: string; anilist?: string; episode: number }> {
     const out: { mal?: string; anilist?: string; episode: number } = { episode };
-    const text = await this.get(`${ARM}${imdb}`);
+    const text = await this.armLookup(imdb);
     if (!text) return out;
     try {
       const tv = (JSON.parse(text) as Array<Record<string, unknown>>).filter((o) => o.media !== 'OVA' && o.media !== 'SPECIAL');
@@ -1776,6 +1815,54 @@ export class CatalogService {
     return Object.keys(await this.ensureDeeplinks());
   }
 
+  async ensureWorkingSites(): Promise<Record<string, Record<string, number>>> {
+    if (this.workingSitesAt > 0 && Date.now() - this.workingSitesAt < 6 * 3600_000) return this.workingSites;
+    if (this.workingSitesInflight) return this.workingSitesInflight;
+    const urls = (this.serviceOpts?.workingUrls?.() ?? []).filter((u) => /^https:\/\//i.test(u));
+    if (!urls.length) { this.workingSitesAt = Date.now(); return this.workingSites; }
+    const job = (async () => {
+      const merged: Record<string, Record<string, number>> = {};
+      const results = await Promise.allSettled(urls.map((u) => this.get(u, true)));
+      for (const r of results) {
+        if (r.status !== 'fulfilled' || !r.value) continue;
+        const parsed = parseWorkingSites(r.value);
+        for (const [stem, rec] of Object.entries(parsed)) {
+          merged[stem] = { ...(merged[stem] ?? {}), ...rec };
+        }
+      }
+      this.workingSites = merged;
+      this.workingSitesAt = Date.now();
+      return merged;
+    })().finally(() => {
+      if (this.workingSitesInflight === job) this.workingSitesInflight = null;
+    });
+    this.workingSitesInflight = job;
+    return job;
+  }
+
+  computeWorkingStatus(hostOrUrl: string, kind: 'movie' | 'episode' | 'anime'): 1 | 0 | -1 {
+    const fromDaily = siteWorkingStatus(this.workingSites, hostOrUrl, kind);
+    if (fromDaily !== 0) return fromDaily;
+    const ch = cleanHost(hostOrUrl);
+    const stem = siteStem(ch);
+    const rules = this.serviceOpts?.siteRules?.() ?? {};
+    const rule = rules[ch] ?? (stem ? rules[stem] : undefined);
+    if (rule?.challenged) return -1;
+    const statsMap = this.serviceOpts?.hostStats?.() ?? {};
+    const st = statsMap[ch] ?? (stem ? statsMap[stem] : undefined);
+    if (st) {
+      const w = Number(st.wins ?? 0) || 0;
+      const f = Number(st.fails ?? 0) || 0;
+      if (w >= 1 && f === 0) return 1;
+      if (w === 0 && f >= 2) return -1;
+      if (w > 0 && w / (w + f) >= 0.7) return 1;
+    }
+    const meta = this.sitesMetaCache.get(ch) ?? (stem ? this.sitesMetaCache.get(stem) : undefined);
+    if (meta?.dead) return -1;
+    if (meta?.stable || (typeof meta?.score === 'number' && meta.score >= 600)) return 1;
+    return 0;
+  }
+
   async resolveDeeplinks(
     tmdb: string,
     type: 'movie' | 'series',
@@ -1789,7 +1876,8 @@ export class CatalogService {
     if (!cleanTmdb && !cleanImdb) return [];
     const safeSeason = Number.isFinite(season) && season > 0 ? Math.floor(season) : 1;
     const safeEpisode = Number.isFinite(episode) && episode > 0 ? Math.floor(episode) : 1;
-    const [table] = await Promise.all([this.ensureDeeplinks(), this.ensureSitesMeta()]);
+    const [table] = await Promise.all([this.ensureDeeplinks(), this.ensureSitesMeta(), this.ensureWorkingSites()]);
+    const workingKind: 'movie' | 'episode' | 'anime' = anime ? 'anime' : type === 'series' ? 'episode' : 'movie';
     const kinds: Array<'movie' | 'tv' | 'episode' | 'anime'> =
       type === 'series' ? (anime ? ['anime', 'episode', 'tv'] : ['episode', 'tv']) : ['movie'];
     const out: DeeplinkSite[] = [];
@@ -1824,10 +1912,12 @@ export class CatalogService {
       const score = typeof tpl.score === 'number' ? tpl.score : meta?.score;
       const avgMs = typeof tpl.avgMs === 'number' ? tpl.avgMs : meta?.avgMs;
       const dead = Boolean(tpl.dead ?? meta?.dead);
+      const working = dead ? -1 : this.computeWorkingStatus(host, workingKind);
       out.push({
         host,
         url: 'https://' + host + resolvedPath,
         support,
+        working,
         ...(stable ? { stable: true } : {}),
         ...(has4k ? { has4k: true } : {}),
         ...(typeof maxHeight === 'number' ? { maxHeight } : {}),

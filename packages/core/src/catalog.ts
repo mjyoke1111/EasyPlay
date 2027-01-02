@@ -604,13 +604,15 @@ function normaliseIndexType(t: string): string {
   return INDEX_SITE_RE.test(lower) ? 'sites' : lower || 'sites';
 }
 
-export function parseSourceIndex(text: string): { validJson: boolean; name?: string; sources: CatalogSourceEntry[] } {
+export function parseSourceIndex(text: string): { validJson: boolean; name?: string; sources: CatalogSourceEntry[]; workingUrl?: string } {
   let raw: unknown;
   try { raw = JSON.parse(text); } catch { return { validJson: false, sources: [] }; }
   if (!isObj(raw)) return { validJson: true, sources: [] };
   const named = !Array.isArray(raw) && typeof raw.name === 'string' ? raw.name : undefined;
+  const rawWorking = !Array.isArray(raw) && typeof raw.working === 'string' ? raw.working.trim() : '';
+  const workingUrl = /^https:\/\//i.test(rawWorking) ? rawWorking : undefined;
   const list = Array.isArray(raw) ? raw : Array.isArray(raw.sources) ? raw.sources : null;
-  if (!list) return { validJson: true, name: named, sources: [] };
+  if (!list) return { validJson: true, name: named, sources: [], ...(workingUrl ? { workingUrl } : {}) };
   const out: CatalogSourceEntry[] = [];
   for (let i = 0; i < list.length; i++) {
     const o = list[i];
@@ -627,7 +629,112 @@ export function parseSourceIndex(text: string): { validJson: boolean; name?: str
       ...(o.default === true || o.isDefault === true ? { default: true } : {})
     });
   }
-  return { validJson: true, name: named, sources: out };
+  return { validJson: true, name: named, sources: out, ...(workingUrl ? { workingUrl } : {}) };
+}
+
+const SEVEN_DAYS_SEC = 7 * 86400;
+
+/**
+ * Parse daily site working check JSON (`{ at: epochSec, sites: { "<stem>": { movie: 0, episode: 2, anime: 0 } } }`).
+ * Returns `{}` when stale (>= 7 days old) or malformed.
+ */
+export function parseWorkingSites(text: string, nowSec = Math.floor(Date.now() / 1000)): Record<string, Record<string, number>> {
+  const parsed = parseJsonObj(text);
+  if (!parsed) return {};
+  const atRaw = Number(parsed.at ?? 0);
+  const at = Number.isFinite(atRaw) ? (atRaw > 1e12 ? Math.floor(atRaw / 1000) : atRaw) : 0;
+  if (!at || nowSec - at >= SEVEN_DAYS_SEC) return {};
+  const sites = parsed.sites;
+  if (!isObj(sites)) return {};
+  const out: Record<string, Record<string, number>> = {};
+  const keys = Object.keys(sites);
+  for (let i = 0; i < keys.length; i++) {
+    const rawKey = keys[i];
+    if (!rawKey || rawKey === '__proto__' || rawKey === 'constructor' || rawKey === 'prototype') continue;
+    const entry = sites[rawKey];
+    if (!isObj(entry)) continue;
+    const stem = siteStem(rawKey) || rawKey.toLowerCase();
+    const rec: Record<string, number> = {};
+    const kinds = ['movie', 'episode', 'anime'];
+    for (let j = 0; j < kinds.length; j++) {
+      const k = kinds[j];
+      const n = Number(entry[k]);
+      if (Number.isFinite(n) && n >= 0) rec[k] = Math.floor(n);
+    }
+    out[stem] = rec;
+  }
+  return out;
+}
+
+/** 1 = played on last daily check, -1 = failed >= 2 checks in a row, 0 = unknown. */
+export function siteWorkingStatus(
+  working: Record<string, Record<string, number>>,
+  hostOrUrl: string,
+  kind: 'movie' | 'episode' | 'anime'
+): 1 | 0 | -1 {
+  if (!working || !hostOrUrl) return 0;
+  const h = cleanHost(hostOf(hostOrUrl, hostOrUrl));
+  const stem = siteStem(h) || h.toLowerCase();
+  const rec = (HAS_OWN.call(working, stem) ? working[stem] : undefined)
+    ?? (HAS_OWN.call(working, h) ? working[h] : undefined);
+  if (!rec) return 0;
+  const missed = HAS_OWN.call(rec, kind) ? rec[kind] : 1;
+  return missed === 0 ? 1 : missed >= 2 ? -1 : 0;
+}
+
+/**
+ * Merge favorited sites ahead of catalog entries, deduplicating moved domains by site stem.
+ * If a favorite matches a catalog entry by stem at a new address, keep the catalog's new address;
+ * if it matches one of the catalog entry's mirrors, keep the user's saved mirror URL.
+ */
+export function mergeFavoriteSites<T extends { url: string; mirrors?: string[] }>(
+  favs: readonly T[],
+  catalog: readonly T[]
+): T[] {
+  const out: T[] = [];
+  const rest: T[] = catalog.slice();
+  const seen = new Set<string>();
+  const keyOf = (url: string): string => {
+    const h = cleanHost(hostOf(url, url));
+    return siteStem(h) || h || url.toLowerCase();
+  };
+  for (let i = 0; i < favs.length; i++) {
+    const f = favs[i];
+    if (!f || !f.url) continue;
+    const fKey = keyOf(f.url);
+    let matchIdx = -1;
+    let exact = false;
+    let isMirror = false;
+    for (let j = 0; j < rest.length; j++) {
+      if (rest[j] && rest[j].url === f.url) { matchIdx = j; exact = true; break; }
+    }
+    if (matchIdx < 0) {
+      for (let j = 0; j < rest.length; j++) {
+        const mirrors = rest[j]?.mirrors;
+        if (Array.isArray(mirrors) && mirrors.indexOf(f.url) >= 0) { matchIdx = j; isMirror = true; break; }
+      }
+    }
+    if (matchIdx < 0) {
+      for (let j = 0; j < rest.length; j++) {
+        if (rest[j] && keyOf(rest[j].url) === fKey) { matchIdx = j; break; }
+      }
+    }
+    if (seen.has(fKey) && !exact) continue;
+    seen.add(fKey);
+    let chosen = f;
+    if (matchIdx >= 0) {
+      const catEntry = rest[matchIdx];
+      seen.add(keyOf(catEntry.url));
+      rest.splice(matchIdx, 1);
+      chosen = (exact || isMirror) ? f : catEntry;
+    }
+    out.push(chosen);
+  }
+  for (let i = 0; i < rest.length; i++) {
+    const item = rest[i];
+    if (item && item.url) out.push(item);
+  }
+  return out;
 }
 
 function toEpochSec(v: unknown): number {

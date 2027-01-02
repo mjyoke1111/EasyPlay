@@ -8,6 +8,7 @@ import {
   inferHeightFromTextLoose,
   normalizeCatalog,
   parseHlsMaster,
+  parseM3U,
   pickBestHlsVariant,
   type IptvPlaylist,
   type SiteSource,
@@ -387,12 +388,42 @@ export function mountSourcesRoutes(r: Router, deps: RouteDeps): void {
   r.post('/api/indexes', wrap(async (req, res) => {
     const body = bodyObj<{ url?: string; enableDefaults?: boolean }>(req);
     const rawIdxUrl = String(body.url ?? '').trim();
+    const allowLoopback = allowLoopbackProxy(req);
     if (rawIdxUrl) assertAllowedProxyTarget(req, rawIdxUrl);
+    const tryAddM3uAsPlaylist = async (targetUrl: string): Promise<{ kind: 'playlist'; alreadyAdded: boolean; playlist: IptvPlaylist } | null> => {
+      if (!/^https?:\/\//i.test(targetUrl)) return null;
+      const existing = ctx.playlists.get().find((p) => p.url === targetUrl);
+      if (existing) return { kind: 'playlist', alreadyAdded: true, playlist: existing };
+      const fetched = await fetchBuffer(targetUrl, { dispatcher: ctx.dispatcher, timeoutMs: 15000, allowLoopback });
+      if (fetched.status >= 400 || !fetched.body.length) return null;
+      const text = fetched.body.toString('utf8').replace(/^\uFEFF/, '').trimStart();
+      if (!/^#EXTM3U\b/i.test(text) && parseM3U(text).length === 0) return null;
+      const pl: IptvPlaylist = {
+        id: `iptv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: hostOf(targetUrl, 'IPTV Playlist'),
+        kind: 'm3u',
+        url: targetUrl,
+        enabled: true,
+        updatedAt: new Date().toISOString()
+      };
+      ctx.playlists.update((list) => list.push(pl));
+      ctx.broadcast('iptv', ctx.playlists.get());
+      void deps.refreshOnePlaylist(pl, allowLoopback).then(() => ctx.broadcast('iptv', ctx.playlists.get())).catch(() => undefined);
+      return { kind: 'playlist', alreadyAdded: false, playlist: pl };
+    };
+    if (rawIdxUrl && /\.m3u8?(\?|$)/i.test(rawIdxUrl)) {
+      const m3u = await tryAddM3uAsPlaylist(rawIdxUrl).catch(() => null);
+      if (m3u) { res.status(m3u.alreadyAdded ? 200 : 201).json(m3u); return; }
+    }
     let added: SourceIndex;
     try {
-      added = await ctx.indexes.add(rawIdxUrl, { allowLoopback: allowLoopbackProxy(req) });
+      added = await ctx.indexes.add(rawIdxUrl, { allowLoopback });
     } catch (err) {
       if (err instanceof SsrfError) throw err;
+      if (rawIdxUrl) {
+        const m3u = await tryAddM3uAsPlaylist(rawIdxUrl).catch(() => null);
+        if (m3u) { res.status(m3u.alreadyAdded ? 200 : 201).json(m3u); return; }
+      }
       fail(400, (err as Error).message);
     }
     let enabledCount = 0;
@@ -402,7 +433,7 @@ export function mountSourcesRoutes(r: Router, deps: RouteDeps): void {
         ctx.events.clear();
         ctx.catalog.clearDeeplinks();
         void ctx.catalog.ensureSitesMeta().catch(() => undefined);
-        void ctx.events.refresh(true, { allowLoopback: allowLoopbackProxy(req) }).catch(() => undefined);
+        void ctx.events.refresh(true, { allowLoopback }).catch(() => undefined);
       }
     }
     ctx.offerEvents?.();

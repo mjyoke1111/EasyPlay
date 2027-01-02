@@ -5,7 +5,7 @@ import {
   type Brand, type CalendarEpisode, type CatalogTitle, type ContinueEntry, type DebridCloudItem,
   type DebridProvider, type DeeplinkSite, type DownloadJob,
   type EpgProgram, type ExtractionResult, type FavoriteEntry, type IptvChannel, type IptvHistoryEntry, type IptvPin,
-  type IptvPlaylist, type MdbRatings, type MyListItem, type PlatformService, type ResumeEntry,
+  type IptvPlaylist, type MdbBatchEntry, type MdbRatings, type MyListItem, type PlatformService, type ResumeEntry,
   type SiteSource, type SkipPart, type SourceIndex, type SportEvent,
   type SubtitleCandidate, type TitleSourcePref, type UserProfile, type WatchedEntry
 } from '@easyplay/core';
@@ -741,6 +741,7 @@ export const api = {
     status: () => get<{ configured: boolean }>('/api/mdblist/status'),
     ratings: (type: 'movie' | 'series', id: string, tmdb?: string) =>
       cachedReq<MdbRatings | null>(`/api/mdblist/ratings/${type}/${enc(id)}${tmdb ? `?tmdb=${enc(tmdb)}` : ''}`, 600_000, { persist: true }),
+    batch: (ids: string[]) => post<Record<string, MdbBatchEntry>>('/api/mdblist/batch', { ids }),
     lists: () => cachedReq<Array<{ id: string; name: string; items?: number; mediatype?: string }>>('/api/mdblist/lists', 300_000),
     listItems: (id: string) => cachedReq<CatalogTitle[]>(`/api/mdblist/lists/${enc(id)}`, 300_000, { persist: true })
   },
@@ -864,7 +865,8 @@ export const api = {
   },
   indexes: {
     list: () => get<SourceIndex[]>('/api/indexes'),
-    add: (url?: string, enableDefaults = false) => mut<SourceIndex & { enabledCount?: number }>('POST', '/api/indexes', { url, enableDefaults }),
+    add: (url?: string, enableDefaults = false) =>
+      mut<SourceIndex & { enabledCount?: number; kind?: 'playlist'; alreadyAdded?: boolean; playlist?: IptvPlaylist }>('POST', '/api/indexes', { url, enableDefaults }),
     refresh: (id: string) => mut<SourceIndex>('POST', `/api/indexes/${id}/refresh`, {}),
     remove: (id: string) => mut<void>('DELETE', `/api/indexes/${id}`),
     addSource: (id: string, sourceId: string) => mut<{ added: boolean }>('POST', `/api/indexes/${id}/add`, { sourceId }),

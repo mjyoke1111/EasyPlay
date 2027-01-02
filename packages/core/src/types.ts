@@ -146,6 +146,8 @@ export interface AppSettings {
   debrid?: DebridSettings;
   autoPlayProfile?: AutoPlayProfile;
   homeRows?: HomeRowConfig[];
+  navTabs?: NavTabConfig[];
+  startTab?: string;
   playerBarPins?: PlayerBarControlId[];
 }
 
@@ -254,6 +256,13 @@ export interface AutoPlayProfile {
   preferDebrid?: boolean;
 }
 
+export interface NavTabConfig {
+  id: string;
+  label: string;
+  hash: string;
+  enabled: boolean;
+}
+
 export interface HomeRowConfig {
   id: string;
   label: string;
@@ -290,12 +299,20 @@ export interface MdbRatings {
   imdb?: string;
   tmdb?: string;
   rt?: string;
+  rtUrl?: string;
+  imdbUrl?: string;
   popcorn?: string;
   metacritic?: string;
   trakt?: string;
   letterboxd?: string;
   mal?: string;
   items: MdbRatingItem[];
+}
+
+export interface MdbBatchEntry {
+  imdb?: string;
+  rt?: string;
+  rtUrl?: string;
 }
 
 export interface CalendarEpisode {
@@ -351,6 +368,7 @@ export interface SkipPart { kind: 'intro' | 'recap' | 'credits' | 'preview'; sta
 export interface DeeplinkSite {
   host: string; url: string; stable?: boolean; has4k?: boolean; maxHeight?: number; support?: number; challenged?: boolean;
   directExtract?: boolean; score?: number; avgMs?: number; catalogCoverage?: number; dead?: boolean;
+  working?: 1 | 0 | -1;
 }
 
 export interface PlatformService { id: string; name: string; color: string; }
@@ -382,6 +400,7 @@ export interface ContinueEntry {
 export interface SourceIndex {
   id: string; name: string; url: string; addedAt: string;
   fetchedAt?: string; lastTriedAt?: string; error?: string; sources: CatalogSourceEntry[];
+  workingUrl?: string;
 }
 
 export interface LocalMediaSubtitle {

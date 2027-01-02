@@ -688,9 +688,9 @@ public final class NativeExoPlayer {
     // Allocate a fresh PCM DSP processor per ExoPlayer instance so a slow old.release() cannot reset the new audio sink.
     final ExoPcmDspProcessor freshDsp = new ExoPcmDspProcessor();
     pcmDspProcessor = freshDsp;
-    // High initial bitrate estimate (60 Mbps) + fast upward ABR (2.5s vs 10s default) + no viewport cap starts 4K on Frame 1
+    // High initial bitrate estimate (60 Mbps) + fast upward ABR (1.5s vs 10s default) + no viewport cap starts 4K on Frame 1
     bandwidthMeter = new ResettableBandwidthMeter(activity);
-    AdaptiveTrackSelection.Factory adaptiveFactory = new AdaptiveTrackSelection.Factory(2_500, 15_000, 15_000, 0.85f);
+    AdaptiveTrackSelection.Factory adaptiveFactory = new AdaptiveTrackSelection.Factory(1_500, 15_000, 15_000, 0.85f);
     trackSelector = new DefaultTrackSelector(activity, adaptiveFactory);
     trackSelector.setParameters(trackSelector.buildUponParameters()
         .clearViewportSizeConstraints()
@@ -701,10 +701,10 @@ public final class NativeExoPlayer {
     warmCacheAsync(activity);
     DefaultRenderersFactory renderersFactory = createRenderersFactory();
     AudioAttributes attrs = buildMovieAudioAttributes();
-    // Fast-start playback thresholds (250ms start / 1.0s rebuffer); scale buffers down on <= 2.2 GB low-RAM devices.
+    // Fast-start playback thresholds (200ms start / 800ms rebuffer); scale buffers down on <= 2.2 GB low-RAM devices.
     boolean lowRam = NativeAdBlocker.detectLowRam(activity);
     DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-        .setBufferDurationsMs(lowRam ? 12_000 : 20_000, lowRam ? 25_000 : 50_000, 250, 1_000)
+        .setBufferDurationsMs(lowRam ? 10_000 : 15_000, lowRam ? 25_000 : 45_000, 200, 800)
         .setBackBuffer(lowRam ? 4_000 : 12_000, true)
         .setPrioritizeTimeOverSizeThresholds(true)
         .build();

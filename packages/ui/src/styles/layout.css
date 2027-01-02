@@ -22,6 +22,7 @@
   top: 0;
   height: 100vh;
   height: 100dvh;
+  flex-shrink: 0;
   overflow-y: auto;
   scrollbar-width: none;
   z-index: 10;

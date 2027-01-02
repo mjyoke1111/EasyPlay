@@ -1,6 +1,6 @@
 /** Shared cross-platform formatting, metadata, SemVer & safety helpers (ES2017 / Chrome 63 safe). */
 
-import type { DebridProvider, MdbRatingItem, MdbRatings, StreamMetaNative, StreamMetaTags } from './types';
+import type { DebridProvider, MdbBatchEntry, MdbRatingItem, MdbRatings, StreamMetaNative, StreamMetaTags } from './types';
 
 export const LOCAL_MEDIA_MIME_BY_EXT: ReadonlyArray<readonly [string, string]> = [
   ['.mp4', 'video/mp4'],
@@ -251,17 +251,39 @@ const MDB_LABEL_MAP: Record<string, { label: string; field: keyof Omit<MdbRating
   mal: { label: 'MAL', field: 'mal', outOf10: true }
 };
 
+const IMDB_ID_RE = /^tt\d{5,10}$/i;
+const RT_URL_RE = /^https?:\/\/(?:www\.)?rottentomatoes\.com\/[^\s"<>]+$/i;
+
+function normalizeRtUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const candidate = trimmed.charAt(0) === '/' ? `https://www.rottentomatoes.com${trimmed}` : trimmed;
+  if (!RT_URL_RE.test(candidate)) return undefined;
+  return candidate.replace(/^http:\/\//i, 'https://');
+}
+
 export function parseMdbRatings(raw: unknown): MdbRatings | null {
   if (!raw || typeof raw !== 'object') return null;
-  const list = (raw as { ratings?: unknown }).ratings;
+  const obj = raw as Record<string, unknown>;
+  const list = obj.ratings;
   if (!Array.isArray(list)) return null;
   const items: MdbRatingItem[] = [];
   const out: MdbRatings = { items };
+  const idsObj = obj.ids && typeof obj.ids === 'object' ? (obj.ids as Record<string, unknown>) : null;
+  const imdbRaw = String(obj.imdbid ?? obj.imdb_id ?? idsObj?.imdb ?? '').trim();
+  if (IMDB_ID_RE.test(imdbRaw)) out.imdbUrl = `https://www.imdb.com/title/${imdbRaw}/`;
+  const topRtUrl = normalizeRtUrl(obj.tomatoes_url ?? obj.rt_url ?? idsObj?.tomatoes);
+  if (topRtUrl) out.rtUrl = topRtUrl;
   for (let i = 0; i < list.length; i++) {
     const entry = list[i];
     if (!entry || typeof entry !== 'object') continue;
     const r = entry as Record<string, unknown>;
     const src = String(r.source ?? '').toLowerCase();
+    if (src === 'tomatoes' && !out.rtUrl) {
+      const u = normalizeRtUrl(r.url);
+      if (u) out.rtUrl = u;
+    }
     const val = r.value;
     const score = Number(r.score ?? 0) || 0;
     const hasVal = val !== null && val !== undefined && val !== '';
@@ -285,4 +307,38 @@ export function parseMdbRatings(raw: unknown): MdbRatings | null {
     }
   }
   return items.length ? out : null;
+}
+
+/** Parse MDBList POST /imdb/any/ batch response (array or id-keyed object) into `{ [imdbId]: { imdb?, rt?, rtUrl? } }`. */
+export function parseMdbBatchResponse(raw: unknown): Record<string, MdbBatchEntry> {
+  const out: Record<string, MdbBatchEntry> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  const applyOne = (fallbackId: string, item: unknown): void => {
+    if (!item || typeof item !== 'object') return;
+    const obj = item as Record<string, unknown>;
+    const idsObj = obj.ids && typeof obj.ids === 'object' ? (obj.ids as Record<string, unknown>) : null;
+    const imdbId = String(obj.imdb_id ?? obj.imdbid ?? idsObj?.imdb ?? fallbackId ?? '').trim();
+    if (!IMDB_ID_RE.test(imdbId)) return;
+    const parsed = parseMdbRatings(obj);
+    const entry: MdbBatchEntry = {};
+    if (parsed?.imdb) entry.imdb = parsed.imdb;
+    if (parsed?.rt) entry.rt = parsed.rt;
+    if (parsed?.rtUrl) entry.rtUrl = parsed.rtUrl;
+    if (!entry.imdb && (typeof obj.imdb_rating === 'number' || typeof obj.imdb_rating === 'string')) {
+      const n = Number(obj.imdb_rating);
+      if (Number.isFinite(n) && n > 0) entry.imdb = String(obj.imdb_rating);
+    }
+    if (!entry.rtUrl) {
+      const u = normalizeRtUrl(obj.tomatoes_url ?? obj.rt_url ?? idsObj?.tomatoes);
+      if (u) entry.rtUrl = u;
+    }
+    out[imdbId] = entry;
+  };
+  if (Array.isArray(raw)) {
+    for (let i = 0; i < raw.length; i++) applyOne('', raw[i]);
+  } else {
+    const keys = Object.keys(raw as Record<string, unknown>);
+    for (let i = 0; i < keys.length; i++) applyOne(keys[i], (raw as Record<string, unknown>)[keys[i]]);
+  }
+  return out;
 }

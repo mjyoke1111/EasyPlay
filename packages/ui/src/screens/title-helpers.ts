@@ -83,9 +83,17 @@ export function rankEntries<T>(
   isChallenged: (x: T) => boolean,
   activeOrder: string[],
   favHosts: Map<string, string>,
-  _plays: Record<string, number>
+  _plays: Record<string, number>,
+  getWorking?: (x: T) => number
 ): T[] {
   const idxMap = new Map(activeOrder.map((s, i) => [s.toLowerCase(), i]));
+  const workingOf = (x: T): number => {
+    if (getWorking) return getWorking(x);
+    const w = (x as { working?: unknown })?.working;
+    return typeof w === 'number' ? w : 0;
+  };
+  const isFav = (u: string, h: string, s: string): boolean =>
+    favHosts.has(u) || favHosts.has(h) || Boolean(s && favHosts.has(`~${s}`));
   const sorted = list
     .map((item, origIdx) => ({ item, origIdx }))
     .sort((a, b) => {
@@ -101,7 +109,9 @@ export function rankEntries<T>(
       const chA = isChallenged(a.item);
       const chB = isChallenged(b.item);
       if (chA !== chB) return chA ? 1 : -1;
-      const favDiff = (favHosts.has(getUrl(b.item)) || favHosts.has(hB) ? 1 : 0) - (favHosts.has(getUrl(a.item)) || favHosts.has(hA) ? 1 : 0);
+      const wDiff = workingOf(b.item) - workingOf(a.item);
+      if (wDiff) return wDiff;
+      const favDiff = (isFav(getUrl(b.item), hB, sB) ? 1 : 0) - (isFav(getUrl(a.item), hA, sA) ? 1 : 0);
       if (favDiff) return favDiff;
       return a.origIdx - b.origIdx;
     })
@@ -112,7 +122,7 @@ export function rankEntries<T>(
       const rec = x as { has4k?: boolean; maxHeight?: number };
       return Boolean(rec?.has4k || (typeof rec?.maxHeight === 'number' && rec.maxHeight >= 2100));
     },
-    isHealthy: (x) => !isChallenged(x),
+    isHealthy: (x) => !isChallenged(x) && workingOf(x) >= 0,
     maxPromoted: 4
   });
 }

@@ -261,6 +261,11 @@ export function mountCatalogRoutes(r: Router, deps: RouteDeps): void {
   r.get('/api/deeplinks/hosts', catalogCache, wrap(async (_req, res) => res.json(await ctx.catalog.deeplinkHosts())));
 
   r.get('/api/mdblist/status', (_req, res) => res.json(ctx.mdblist?.status() ?? { configured: false }));
+  r.post('/api/mdblist/batch', wrap(async (req, res) => {
+    const rawIds = bodyObj<{ ids?: unknown }>(req).ids;
+    const ids = Array.isArray(rawIds) ? rawIds.map((x) => String(x ?? '')).slice(0, 200) : [];
+    res.json(await (ctx.mdblist?.batchRatings(ids) ?? Promise.resolve({ configured: false, ratings: {} })));
+  }));
   r.get('/api/mdblist/ratings/:type/:id', catalogCache, wrap(async (req, res) => {
     const type = asType(req.params.type) ?? 'movie';
     const tmdb = req.query.tmdb ? String(req.query.tmdb) : undefined;

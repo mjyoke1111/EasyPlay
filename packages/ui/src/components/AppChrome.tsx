@@ -1,6 +1,6 @@
-import { memo, useEffect, useState, type CSSProperties } from 'react';
-import { api, desktopBridge, getStoredPin, sendToServer, setStoredPin, type CastStream, type ProfilesState } from '../api';
-import type { UserProfile } from '@easyplay/core';
+import { memo, useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { api, desktopBridge, getStoredPin, sendToServer, setStoredPin, type CastStream, type NavTabConfig, type ProfilesState } from '../api';
+import { normalizeNavTabs, type UserProfile } from '@easyplay/core';
 import { ACCENTS, THEMES, applyThemeState, useTheme } from '../theme';
 import { t, useLang } from '../i18n';
 import { IconCheck, IconDownload, IconGear, IconHome, IconIptv, IconKids, IconMovies, IconPalette, IconSearch, IconShield, IconShieldCheck, IconSliders, IconSparkles, IconTrophy, IconTV, Logo } from '../icons';
@@ -235,6 +235,29 @@ export function AppNavChrome({
   onToggleWarp: () => void;
 }): JSX.Element {
   useLang();
+  const [navTabs, setNavTabs] = useState<NavTabConfig[]>(() => normalizeNavTabs(undefined));
+  useEffect(() => {
+    let alive = true;
+    void api.settings.get().then((s) => {
+      if (alive && Array.isArray(s.navTabs)) setNavTabs(normalizeNavTabs(s.navTabs as NavTabConfig[]));
+    }).catch(() => undefined);
+    const onSettings = (ev: Event): void => {
+      const detail = (ev as CustomEvent<{ navTabs?: NavTabConfig[] }> | null)?.detail;
+      if (detail && Array.isArray(detail.navTabs)) setNavTabs(normalizeNavTabs(detail.navTabs));
+    };
+    window.addEventListener('easyplay:settings', onSettings);
+    return () => { alive = false; window.removeEventListener('easyplay:settings', onSettings); };
+  }, []);
+  const visibleNav = useMemo(() => {
+    const out: Array<typeof NAV[number]> = [];
+    for (let i = 0; i < navTabs.length; i++) {
+      const tab = navTabs[i];
+      if (!tab.enabled) continue;
+      const meta = NAV.find((n) => n.hash === tab.hash);
+      if (meta) out.push(meta);
+    }
+    return out.length ? out : NAV.slice();
+  }, [navTabs]);
   const updateNotice = useStoreSelector(ui, (s) => s.updateNotice);
   const hasUpdate = Boolean(updateNotice?.available);
   const updateVer = updateNotice?.latest ? `v${updateNotice.latest.replace(/^v/i, '')}` : '';
@@ -250,7 +273,7 @@ export function AppNavChrome({
       <button className="rail-search" data-nav title={t('nav.search')} aria-label={t('nav.search')} onClick={() => navigate('/search')}>
         <IconSearch size={20} />
       </button>
-      {NAV.map((n) => (
+      {visibleNav.map((n) => (
         <button
           key={n.hash}
           className={`rail-item ${route.startsWith(n.hash) ? 'on' : ''}`}

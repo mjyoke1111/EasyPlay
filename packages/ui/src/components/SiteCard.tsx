@@ -33,6 +33,7 @@ export interface SiteItem {
   score?: number;
   avgMs?: number;
   maxHeight?: number;
+  working?: 1 | 0 | -1;
 }
 
 /** Normalized host without `www.`. */
@@ -223,6 +224,8 @@ export const SiteCard = memo(function SiteCard({
         <span className="sn">
           {favorited && <span className="site-fav-heart">♥ </span>}
           <span className="site-name-text">{s.name}</span>
+          {s.working === 1 && <span className="site-dot ok" title="Playing reliably" aria-hidden="true" />}
+          {s.working === -1 && <span className="site-dot bad" title="Recently offline" aria-hidden="true" />}
           {s.badge && <span className="site-badge">{s.badge}</span>}
         </span>
         <span className="st">{sub}</span>

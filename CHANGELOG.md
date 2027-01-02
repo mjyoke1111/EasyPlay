@@ -2,6 +2,14 @@
 
 All notable changes to **easyPLAY** are documented in this file. See [docs/STATUS.md](docs/STATUS.md) and [docs/TESTING.md](docs/TESTING.md) for current platform verification matrices, and [docs/PARITY.md](docs/PARITY.md) for historical feature parity records.
 
+## v3.16.0
+
+**Instant manual provider launch, AnantPlay v2.39.0–2.39.1 parity, and faster quality-first (4K → 1080p → gradual) startup:**
+
+- **Manual provider taps start immediately:** selecting a source or mirror card on a title page now races the chosen provider first (`manualFirst: true`) via parallel HTTP + browser extraction with `0ms` settle on chosen win and host-matched cache lookup, falling back only if the chosen provider fails, challenges, or stalls past `1.8s` — instead of opening a slow heavy non-lightweight browser window. Preserves the last tapped/focused episode on series.
+- **Best-provider ranking & AnantPlay v2.39.0–2.39.1 parity:** daily `working.json` index status (`workingUrl` with 7-day staleness guard) ranks reliable providers first; `rankEntries()` now honors `working` status and moved-favorite stem deduplication (`mergeFavoriteSites`) while keeping 4K-first catalog order ahead of raw play counts. Added MDBList batch poster ratings (`POST /api/mdblist/batch`, 7-day cache, zero calls when unconfigured) with clickable IMDb & Rotten Tomatoes links on title pages, customizable **Menu Tabs & Start Tab** (sidebar order, visibility, Back-to-start-tab), M3U playlist auto-detection when pasting into **Add index**, reserved poster skeletons with zero layout shift, title-meta single retry + initial Play focus, TV real-mouse pointer auto-hide on Browse, single-line focus marquee, early-season `animeNew` Kitsu backfill + daily ARM `&again=<day>` retry, and boot-time IPTV index pre-warming. (Intentionally omitted AnantPlay's bi-weekly Donate popup.)
+- **Faster 4K → 1080p → gradual startup:** promoted up to 4 healthy 4K/1440p sources into opening slots, stopped unlaunched low-tier tail entries from stalling settle, tightened settle windows (`1.8s / 1.6s` server & Android, `1.8s / 1.5s` standalone), raised `>=8 GB` race concurrency to `5` and desktop pool to `4`, set `hls.nextLoadLevel = bestIdx` alongside `firstLevel`/`startLevel` (60 Mbps default estimate, keeping Auto ABR active for smooth 4K → 1080p → gradual step-down), tightened ExoPlayer fast-start (`200ms` / `800ms`, `1.5s` quality-increase window), and cut initial AVPlayer forward buffer from `4.0s` to `2.0s`.
+
 ## v3.15.0
 
 **Multi-platform performance wave — faster hot paths on every layer with all features preserved:**

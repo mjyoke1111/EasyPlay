@@ -225,7 +225,7 @@
   .poster-in-rail:hover .poster-rail-overlay { opacity: 1; }
 }
 .poster-ph { width: 100%; aspect-ratio: 2/3; border-radius: 13px; background: var(--bg2); border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; font-size: 2rem; color: var(--muted); }
-.poster-name { font-weight: 600; font-size: 0.92rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.poster-name { font-weight: 600; font-size: 0.92rem; line-height: 1.25; height: 1.25em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .poster-meta { color: var(--muted); font-size: 0.82rem; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .poster-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); grid-gap: 18px 14px; gap: 18px 14px; margin: 12px 0; }
 [data-density="compact"] .poster-grid { grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); grid-gap: 12px 10px; gap: 12px 10px; }
@@ -315,6 +315,20 @@
 .row-more { padding: 6px 14px; font-size: 0.85rem; }
 .poster:focus { z-index: 2; } /* frame stays fixed; the focus ring draws the state */
 .poster:focus .poster-name { color: var(--fg); }
+@media (prefers-reduced-motion: no-preference) {
+  .poster:focus .poster-name { text-overflow: clip; animation: ep-marquee 6s linear 0.6s infinite alternate; }
+  .site-card:focus .site-name-text { text-overflow: clip; animation: ep-marquee 5s linear 0.6s infinite alternate; }
+}
+@keyframes ep-marquee {
+  0%, 15% { transform: translateX(0); }
+  85%, 100% { transform: translateX(-18%); }
+}
+.site-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; display: inline-block;
+}
+.site-dot.ok { background: #34d399; }
+.site-dot.bad { background: #f87171; }
+.poster-rating-sep { opacity: 0.6; }
 @media (hover: hover) and (pointer: fine) {
   .poster:hover { transform: translateY(-2px); background: none; filter: none; }
 }

@@ -1,5 +1,5 @@
 import type { Router } from 'express';
-import { defaultAutoPlayProfile, normalizeHomeRows, platformsForCountry, type CatalogTitle } from '@easyplay/core';
+import { defaultAutoPlayProfile, normalizeHomeRows, normalizeNavTabs, normalizeStartTab, platformsForCountry, type CatalogTitle } from '@easyplay/core';
 import { sendPrecompressed } from '../compress';
 import { isDirectLoopbackRequest } from '../ssrf';
 import { compactCard, compactHero, fail, getAccessPin, pinMatches, warpStatusPayload, wrap, type HomeShared, type RouteDeps } from './shared';
@@ -138,6 +138,8 @@ export function mountHomeRoutes(r: Router, deps: RouteDeps): void {
       warp: warpStatusPayload(ctx),
       debridStatus: debrid.status(),
       homeRows: normalizeHomeRows(currentSettings.homeRows),
+      navTabs: normalizeNavTabs(currentSettings.navTabs),
+      startTab: normalizeStartTab(currentSettings.startTab, currentSettings.navTabs),
       autoPlayProfile: currentSettings.autoPlayProfile ?? defaultAutoPlayProfile(),
       platforms: platformsForCountry(country),
       hero: shared.hero,

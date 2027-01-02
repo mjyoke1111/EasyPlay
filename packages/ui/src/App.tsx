@@ -15,12 +15,15 @@ import {
   isAudioLabel,
   localMediaStreamType,
   normalizeAndConvertSubtitleToVtt,
+  normalizeNavTabs,
   normalizePlayerBarPins,
+  normalizeStartTab,
   parseStreamMetaTags,
   parseSubtitleCues,
   PLAYER_BAR_CONTROL_IDS,
   qrSvg,
   subLangMatches,
+  type NavTabConfig,
   type SiteSubtitle
 } from '@easyplay/core';
 import * as ApiHostNs from './api';
@@ -427,6 +430,7 @@ export function App(): JSX.Element {
   const baseRoute = route.split('?')[0];
   const routeRef = useRef(route);
   routeRef.current = route;
+  const startRouteRef = useRef('/home');
   const mainRef = useRef<HTMLElement | null>(null);
   const [themeOpen, setThemeOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
@@ -557,6 +561,13 @@ export function App(): JSX.Element {
     initThemeFromStorage();
     initTvNative();
     void api.settings.get().then((s) => {
+      if (Array.isArray(s.navTabs) || typeof s.startTab === 'string') {
+        const tabs = normalizeNavTabs(Array.isArray(s.navTabs) ? (s.navTabs as NavTabConfig[]) : undefined);
+        const target = normalizeStartTab(typeof s.startTab === 'string' ? s.startTab : undefined, tabs);
+        startRouteRef.current = target;
+        const h = window.location.hash;
+        if ((!h || h === '#' || h === '#/') && target !== '/home') navigate(target);
+      }
       if (!hasLocalThemeOverrides()) {
         applyThemeState({
           theme: typeof s.theme === 'string' ? s.theme : undefined,
@@ -637,6 +648,13 @@ export function App(): JSX.Element {
       setProfileOpen(true);
     };
     const onPinReq = (): void => setPinPrompt(true);
+    const onSettingsEv = (ev: Event): void => {
+      const detail = (ev as CustomEvent<{ navTabs?: NavTabConfig[]; startTab?: string }> | null)?.detail;
+      if (detail && (Array.isArray(detail.navTabs) || typeof detail.startTab === 'string')) {
+        const tabs = normalizeNavTabs(Array.isArray(detail.navTabs) ? detail.navTabs : undefined);
+        startRouteRef.current = normalizeStartTab(typeof detail.startTab === 'string' ? detail.startTab : undefined, tabs);
+      }
+    };
     const onBack = (ev: Event): void => {
       if (ev.defaultPrevented) return;
       const m = modalRefs.current;
@@ -647,7 +665,8 @@ export function App(): JSX.Element {
       if (m.warpOffAsk) { setWarpOffAsk(false); ev.preventDefault(); return; }
       if (ui.get().menu) { closeMenu(); ev.preventDefault(); return; }
       if (ui.get().player) { closePlayer(); ev.preventDefault(); return; }
-      if (routeRef.current !== '/home') { navigate('/home'); ev.preventDefault(); return; }
+      const startTarget = startRouteRef.current || '/home';
+      if (routeRef.current !== startTarget) { navigate(startTarget); ev.preventDefault(); return; }
       if (exitTvAppIfSupported()) ev.preventDefault();
     };
     const onKeySearch = (ev: KeyboardEvent): void => {
@@ -682,6 +701,7 @@ export function App(): JSX.Element {
     window.addEventListener('easyplay:profiles', onProfilesEv);
     window.addEventListener('easyplay:open-profiles', onOpenProfiles);
     window.addEventListener('easyplay:pin-required', onPinReq);
+    window.addEventListener('easyplay:settings', onSettingsEv);
     window.addEventListener('easyplay:back', onBack);
     window.addEventListener('keydown', onKeySearch);
     window.addEventListener('easyplay:playnext', onNext);
@@ -968,6 +988,7 @@ export function App(): JSX.Element {
       window.removeEventListener('easyplay:open-profiles', onOpenProfiles);
       window.removeEventListener('easyplay:pin-required', onPinReq);
       window.removeEventListener('easyplay:back', onBack);
+      window.removeEventListener('easyplay:settings', onSettingsEv);
       window.removeEventListener('keydown', onKeySearch);
       window.removeEventListener('easyplay:playnext', onNext);
       window.removeEventListener('easyplay:deeplink', onDeepLinkEv);

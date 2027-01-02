@@ -30,7 +30,7 @@ export class IndexService {
   private async fetchIndexWithFallback(
     target: string,
     allowLoopback = false
-  ): Promise<{ validJson: boolean; name?: string; sources: CatalogSourceEntry[] }> {
+  ): Promise<{ validJson: boolean; name?: string; workingUrl?: string; sources: CatalogSourceEntry[] }> {
     const isDefault = isDefaultIndexUrl(target);
     const candidates = isDefault ? [...new Set([target, ...INDEX_MIRRORS])] : [target];
     let lastErr: Error | null = null;
@@ -61,7 +61,7 @@ export class IndexService {
       return this.store.get().find((i) => i.id === existing.id) as SourceIndex;
     }
 
-    let parsed: { validJson: boolean; name?: string; sources: CatalogSourceEntry[] };
+    let parsed: { validJson: boolean; name?: string; workingUrl?: string; sources: CatalogSourceEntry[] };
     try {
       parsed = await this.fetchIndexWithFallback(target, allowLoopback);
     } catch (err) {
@@ -78,11 +78,22 @@ export class IndexService {
       addedAt: now,
       fetchedAt: now,
       lastTriedAt: now,
-      sources: parsed.sources
+      sources: parsed.sources,
+      ...(parsed.workingUrl ? { workingUrl: parsed.workingUrl } : {})
     };
     this.store.update((list) => list.push(index));
     this.log.info({ index: index.id, sources: index.sources.length }, 'source index added');
     return this.store.get().find((i) => i.id === index.id) as SourceIndex;
+  }
+
+  workingUrls(): string[] {
+    const out: string[] = [];
+    for (const idx of this.store.get()) {
+      if (idx.workingUrl && /^https:\/\//i.test(idx.workingUrl) && !out.includes(idx.workingUrl)) {
+        out.push(idx.workingUrl);
+      }
+    }
+    return out;
   }
 
   remove(id: string): boolean {
@@ -113,6 +124,7 @@ export class IndexService {
           target.fetchedAt = triedAt;
           target.error = undefined;
           if (parsed.name) target.name = parsed.name;
+          if (parsed.workingUrl) target.workingUrl = parsed.workingUrl;
         } else {
           target.error = 'this index listed no sources';
         }

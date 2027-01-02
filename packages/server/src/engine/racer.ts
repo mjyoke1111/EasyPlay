@@ -106,6 +106,7 @@ export interface RaceRequest {
   preferredHost?: string;
   preferredUrl?: string;
   skipSticky?: boolean;
+  manualFirst?: boolean;
   forceFresh?: boolean;
   maxQuality?: number;
   concurrency?: number;
@@ -1549,23 +1550,35 @@ export class StreamRacer {
       if (cacheKey && this.inflight.get(cacheKey)?.raceId === raceId) this.inflight.delete(cacheKey);
       return { ok: false, raceId, backups: [], tried: 0, elapsedMs: Date.now() - t0, error: ac.signal.aborted ? 'Race canceled' : 'Server busy: too many concurrent races' };
     }
-    const maxQuality = raceQualityCap(req);
-    const allow4k = maxQuality === 0 || maxQuality >= 2160;
-    const deduped: RaceSiteInput[] = [];
-    const sitePotentials = new Map<RaceSiteInput, number>();
-    const seenSite = new Set<string>();
-    for (const s of req.sites ?? []) {
-      if (!s || !HTTP_RE.test(s.url) || isBlockedUrlTarget(s.url, { allowLoopback })) continue;
-      const item = { ...s, host: s.host || cleanHost(s.url) };
-      const potential = this.sitePotential(item);
-      item.has4k = allow4k && potential >= 2160;
-      const k = siteKey(item);
-      if (!seenSite.has(k)) {
-        seenSite.add(k);
-        sitePotentials.set(item, potential);
-        deduped.push(item);
+      const maxQuality = raceQualityCap(req);
+      const allow4k = maxQuality === 0 || maxQuality >= 2160;
+      const deduped: RaceSiteInput[] = [];
+      const sitePotentials = new Map<RaceSiteInput, number>();
+      const seenSite = new Set<string>();
+      for (const s of req.sites ?? []) {
+        if (!s || !HTTP_RE.test(s.url) || isBlockedUrlTarget(s.url, { allowLoopback })) continue;
+        const item = { ...s, host: s.host || cleanHost(s.url) };
+        const potential = this.sitePotential(item);
+        item.has4k = allow4k && potential >= 2160;
+        const k = siteKey(item);
+        if (!seenSite.has(k)) {
+          seenSite.add(k);
+          sitePotentials.set(item, potential);
+          deduped.push(item);
+        }
       }
-    }
+      const manualFirst = Boolean(req.manualFirst && !req.enumerate && deduped.length > 0);
+      const manualChosen = manualFirst ? deduped[0] : undefined;
+      const manualHostClean = manualChosen ? cleanHost(manualChosen.host) : '';
+      const manualStem = manualHostClean ? siteStem(manualHostClean) : '';
+      const isManualMatch = (cand: { host?: string; siteUrl?: string; url?: string }): boolean => {
+        if (!manualChosen) return false;
+        if (cand.siteUrl && cand.siteUrl === manualChosen.url) return true;
+        if (cand.url && cand.url === manualChosen.url) return true;
+        const ch = cleanHost(cand.host || '');
+        if (!ch) return false;
+        return ch === manualHostClean || Boolean(manualStem && siteStem(ch) === manualStem);
+      };
     const targetH = maxQuality > 0 ? Math.min(maxQuality, 1080) : 1080;
     const peakH = maxQuality > 0 ? Math.min(maxQuality, 2160) : 2160;
     const sitePotentialOf = (site: RaceSiteInput): number => sitePotentials.get(site) ?? this.sitePotential(site);
@@ -1670,7 +1683,7 @@ export class StreamRacer {
           return hb - ha || a - b;
         });
         const win = Math.min(winSize, list.length);
-        const wantReserve = reserveTop ?? (win >= 4 && healthyIndices.length >= 3 ? 3 : 2);
+        const wantReserve = reserveTop ?? (win >= 4 && healthyIndices.length >= 4 ? 4 : win >= 4 && healthyIndices.length >= 3 ? 3 : 2);
         const target = Math.min(wantReserve, healthyIndices.length);
         if (target === 0) return list;
         const pickedFourk = new Set<number>(healthyIndices.slice(0, target));
@@ -1681,20 +1694,32 @@ export class StreamRacer {
 
       if (!req.enumerate && cacheKey && !req.forceFresh && !ac.signal.aborted) {
         const cachedMatch = this.cachedEligible(cacheKey, maxQuality, req.autoPlayProfile);
-        const upgradePotential = cachedMatch
-          ? this.canUpgrade(deduped, cachedMatch.eligible[0].qualityHeight, maxQuality, sitePotentialOf)
-          : false;
-        const hit = await this.checkCache(cacheKey, maxQuality, t0, ac.signal, allowLoopback, req.autoPlayProfile, currentHad4kSites, upgradePotential);
-        if (hit) {
-          return {
-            ok: true,
-            raceId,
-            winner: hit.winner,
-            backups: hit.backups,
-            tried: Math.max(tried, 1),
-            elapsedMs: hit.winner.elapsedMs,
-            fromCache: true
-          };
+        if (manualChosen) {
+          if (cachedMatch) {
+            const hitManual = cachedMatch.eligible.find((c) => isManualMatch(c));
+            if (hitManual) {
+              const backups = cachedMatch.eligible.filter((c) => c.url !== hitManual.url).slice(0, 4);
+              const winner = { ...hitManual, elapsedMs: Math.max(1, Date.now() - t0), via: 'cache' as const };
+              this.triggerPrewarm(winner, backups, allowLoopback);
+              return { ok: true, raceId, winner, backups, tried: 1, elapsedMs: winner.elapsedMs, fromCache: true };
+            }
+          }
+        } else {
+          const upgradePotential = cachedMatch
+            ? this.canUpgrade(deduped, cachedMatch.eligible[0].qualityHeight, maxQuality, sitePotentialOf)
+            : false;
+          const hit = await this.checkCache(cacheKey, maxQuality, t0, ac.signal, allowLoopback, req.autoPlayProfile, currentHad4kSites, upgradePotential);
+          if (hit) {
+            return {
+              ok: true,
+              raceId,
+              winner: hit.winner,
+              backups: hit.backups,
+              tried: Math.max(tried, 1),
+              elapsedMs: hit.winner.elapsedMs,
+              fromCache: true
+            };
+          }
         }
       }
 
@@ -1716,6 +1741,106 @@ export class StreamRacer {
       const minQ = Number(req.minQuality ?? 0) || 0;
       const onlyQ = Array.isArray(req.onlyQualities) && req.onlyQualities.length ? req.onlyQualities : null;
       const hasQualityFilter = Boolean(minQ || onlyQ);
+      const siteMediaType = req.mediaType ?? (req.season || req.episode ? 'series' : 'movie');
+
+      // Manual provider tap: launch chosen provider IMMEDIATELY (HTTP + browser in parallel with 0ms wait).
+      // Fall back to the remaining ranked chain only if the chosen provider fails/challenges or stalls past 1.8s.
+      if (manualChosen && !ac.signal.aborted) {
+        const browserCapableManual = this.isBrowserAvailable();
+        const manualFallbacks = deduped.slice(1);
+        const manualAc = new AbortController();
+        const unlinkManual = linkAbort(ac.signal, manualAc);
+        let manualWinner: RaceStreamCandidate | null = null;
+        let manualFailed = false;
+        let manualChallenged = false;
+        let manualSettled = false;
+        let manualResolve!: () => void;
+        const manualDoneP = new Promise<void>((r) => { manualResolve = r; });
+        const settleManual = (): void => {
+          if (manualSettled) return;
+          manualSettled = true;
+          manualResolve();
+        };
+        const recordManualCand = (cand: RaceStreamCandidate | null): void => {
+          if (!cand || ac.signal.aborted) return;
+          addVerified(cand);
+          if (cand.qualityHeight >= targetH) this.triggerPrewarm(cand, [], allowLoopback);
+          if (isManualMatch(cand)) {
+            if (!manualWinner || cand.score > manualWinner.score) manualWinner = cand;
+            settleManual();
+          }
+        };
+        emitProgress([manualChosen.host], verified, Math.max(1, deduped.length));
+        const manualJobs: Array<Promise<void>> = [];
+        let manualHttpDone = manualChosen.search ? true : false;
+        let manualBrowserDone = !browserCapableManual || manualChosen.directExtract === true;
+        const checkManualExhausted = (): void => {
+          if (manualHttpDone && manualBrowserDone && !manualWinner) {
+            manualFailed = true;
+            settleManual();
+          }
+        };
+        if (!manualChosen.search) {
+          tried += 1;
+          manualJobs.push(
+            this.tryHttpSite(
+              manualChosen, t0, maxQuality, manualAc.signal,
+              () => { manualChallenged = true; },
+              req.autoPlayProfile, allowLoopback,
+              { mediaType: siteMediaType, expectedRuntimeMin: req.expectedRuntimeMin, titleHint: req.title, rawHeights: rawHeightByUrl }
+            )
+              .then((cand) => {
+                if (cand) {
+                  this.recordHostOutcome(cand.host, 'win', cand.elapsedMs, cand.qualityHeight, cand.ttfbMs);
+                  recordManualCand(cand);
+                }
+              }, () => undefined)
+              .finally(() => { manualHttpDone = true; checkManualExhausted(); })
+          );
+        }
+        if (browserCapableManual && manualChosen.directExtract !== true) {
+          tried += 1;
+          manualJobs.push(
+            this.tryBrowserSite(manualChosen, {
+              title: req.title, year: req.year, t0, maxQuality, autoPlayProfile: req.autoPlayProfile,
+              timeoutMs: req.perSiteTimeoutMs ?? (manualChosen.search ? 7_500 : 5_500),
+              via: 'browser', signal: manualAc.signal, createdSessions, allowLoopback,
+              mediaType: siteMediaType, expectedRuntimeMin: req.expectedRuntimeMin, rawHeights: rawHeightByUrl,
+              onCandidate: (cand) => recordManualCand(cand)
+            })
+              .then((cand) => { if (cand) recordManualCand(cand); }, () => undefined)
+              .finally(() => { manualBrowserDone = true; checkManualExhausted(); })
+          );
+        }
+        const manualHedge = abortableDelay(manualChallenged ? 0 : 1800, ac.signal);
+        try {
+          if (manualJobs.length > 0 && !manualChallenged) {
+            await Promise.race([manualDoneP, manualHedge.promise]);
+          }
+        } finally {
+          manualHedge.cancel();
+        }
+        if (manualWinner && !ac.signal.aborted) {
+          manualAc.abort();
+          unlinkManual();
+          const finalManual = promoteWinnerSession(manualWinner);
+          this.triggerPrewarm(finalManual, [], allowLoopback);
+          return { ok: true, raceId, winner: finalManual, backups: [], tried, elapsedMs: Date.now() - t0 };
+        }
+        if (manualFailed || manualFallbacks.length === 0) {
+          manualAc.abort();
+          unlinkManual();
+          if (manualFallbacks.length === 0 && !hasAddonTargets && !hasDebridTargets && !hasDebridResolver) {
+            return {
+              ok: false, raceId, backups: [], tried, elapsedMs: Date.now() - t0,
+              error: ac.signal.aborted ? 'Race canceled' : `${manualChosen.host} did not return a playable stream`
+            };
+          }
+        } else {
+          // Chosen provider is still running past hedge window; keep it alive in background while fallbacks start.
+          bgPromises.push(...manualJobs.map((p) => p.finally(() => unlinkManual())));
+        }
+      }
 
       if (hasDebridResolver && !ac.signal.aborted) {
         const debridResolver = req.resolveDebridStreams!;
@@ -1778,7 +1903,8 @@ export class StreamRacer {
         return { ok: true, raceId, winner: instant, backups, tried, elapsedMs: Date.now() - t0 };
       };
 
-      if (hasDebridTargets && !ac.signal.aborted) {
+      // Manual provider tap was already launched and handled above; skip duplicate site-level addons/debrid waits when manualFirst is active.
+      if (hasDebridTargets && !ac.signal.aborted && !manualChosen) {
         tried += debridBatch.candidates.length;
         for (const cand of debridBatch.candidates) addVerified(cand);
         emitProgress(
@@ -1790,7 +1916,6 @@ export class StreamRacer {
         if (fastDebrid) return fastDebrid;
       }
 
-      const siteMediaType = req.mediaType ?? (req.season || req.episode ? 'series' : 'movie');
       const stickyPrefMatch = (() => {
         if (enumerate || req.skipSticky || (!safePreferredUrl && !req.preferredHost)) return undefined;
         const prefClean = cleanHost(req.preferredHost ?? '');
@@ -1855,7 +1980,7 @@ export class StreamRacer {
         bgPromises.push(...started);
       };
 
-      if (hasAddonTargets && !ac.signal.aborted) {
+      if (hasAddonTargets && !ac.signal.aborted && !manualChosen) {
         if (deduped.length > 0) {
           const stickySkipKey = willRunSticky && stickyPrefMatch ? siteKey(stickyPrefMatch) : '';
           earlyHttpTargets = interleave4kSlots(
@@ -2043,7 +2168,7 @@ export class StreamRacer {
       }
 
       const sortedRemaining = deduped
-        .filter((s) => !skippedKeys.has(siteKey(s)))
+        .filter((s) => !skippedKeys.has(siteKey(s)) && (!manualChosen || siteKey(s) !== siteKey(manualChosen)))
         .map((s, idx) => ({ s, idx, prio: this.hostPriority(s.host, s) }))
         .sort((a, b) => b.prio - a.prio || a.idx - b.idx)
         .map((x) => x.s);
@@ -2090,12 +2215,17 @@ export class StreamRacer {
           }).slice(0, browserCap)
         : [];
 
+      const launchableHigherSites = new Set<RaceSiteInput>();
+      for (const s of httpTargets) launchableHigherSites.add(s);
+      for (const s of browserQueue) launchableHigherSites.add(s);
+      for (const s of pendingSites) launchableHigherSites.add(s);
+
       if ((browserCapable && (browserQueue.length > 0 || httpPs.length > 0)) || (!enumerate && bgPromises.length > 0)) {
         const raceT0 = Date.now();
         const memGb = Math.max(1, Math.floor(os.totalmem() / 1024 ** 3));
-        const safeConc = memGb >= 8 ? 4 : memGb >= 4 ? 3 : 2;
-        const fgConcurrency = Math.max(1, Math.min(4, req.concurrency && !state.warm ? req.concurrency : safeConc));
-        const initialConcurrency = Math.max(1, Math.min(4, state.warm ? (req.concurrency ?? 2) : (req.concurrency ?? fgConcurrency)));
+        const safeConc = memGb >= 8 ? 5 : memGb >= 4 ? 3 : 2;
+        const fgConcurrency = Math.max(1, Math.min(5, req.concurrency && !state.warm ? req.concurrency : safeConc));
+        const initialConcurrency = Math.max(1, Math.min(5, state.warm ? (req.concurrency ?? 3) : (req.concurrency ?? fgConcurrency)));
         const graceMs = req.graceMs ?? 220;
         const raceAc = new AbortController();
         const unlinkRace = linkAbort(ac.signal, raceAc);
@@ -2140,12 +2270,19 @@ export class StreamRacer {
             if (httpHitHosts.has(ch) || httpChallengedHosts.has(ch)) continue;
             if (sitePotentialOf(bItem) >= minRes) return true;
           }
-          // Unlaunched tail sites cut off by the HTTP/browser queue caps can still supply a higher tier.
-          for (const site of remaining) {
+          // Check actually-launched/queued sites so unlaunched low-tier tail entries never stall settle.
+          for (const site of launchableHigherSites) {
             if (finishedSites.has(site)) continue;
             const ch = cleanHost(site.host);
             if (httpHitHosts.has(ch) || httpChallengedHosts.has(ch)) continue;
             if (Math.min(sitePotentialOf(site), peakH) >= minRes) return true;
+          }
+          // Unlaunched healthy >=1440p tail sites keep a bounded grace window active.
+          for (const site of remaining) {
+            if (finishedSites.has(site)) continue;
+            const ch = cleanHost(site.host);
+            if (httpHitHosts.has(ch) || httpChallengedHosts.has(ch)) continue;
+            if (this.hostPriority(site.host, site) > -500 && Math.min(sitePotentialOf(site), peakH) >= Math.max(minRes, 1440)) return true;
           }
           return false;
         };
@@ -2192,6 +2329,7 @@ export class StreamRacer {
           // Any still-pending source could deliver a tier above the current top (bounded by maxQuality)?
           const pendingHigher = hasPending4kOrHd(topH + 1);
           if (!topViolatesProfile && topH >= peakH) {
+            this.triggerPrewarm(top, [], allowLoopback);
             finishRace();
             return;
           }
@@ -2199,6 +2337,7 @@ export class StreamRacer {
             top.via === 'http' || top.via === 'cache' || top.via === 'sticky' || this.stats.isDirectPlay(top.host);
           if (!topViolatesProfile && topH >= targetH && (isInstantFast || top.ttfbMs <= 2500)) {
             if (!pendingHigher && req.hdSettleMs === undefined) {
+              this.triggerPrewarm(top, [], allowLoopback);
               finishRace();
               return;
             }
@@ -2208,7 +2347,7 @@ export class StreamRacer {
               graceForHeight = topH;
               this.triggerPrewarm(top, [], allowLoopback);
               const elapsed = Date.now() - t0;
-              const waitMs = req.hdSettleMs !== undefined ? req.hdSettleMs : Math.min(3500, Math.max(1200, 7500 - elapsed));
+              const waitMs = req.hdSettleMs !== undefined ? req.hdSettleMs : Math.min(1800, Math.max(700, 4500 - elapsed));
               if (waitMs <= 0) finishRace();
               else {
                 graceTimer = setTimeout(finishRace, waitMs);
@@ -2219,14 +2358,16 @@ export class StreamRacer {
           }
           if (!topViolatesProfile && topH >= 720 && req.graceMs === undefined) {
             if (!pendingHigher) {
+              this.triggerPrewarm(top, [], allowLoopback);
               finishRace();
               return;
             }
             if (settleMode === 'none') {
               settleMode = 'grace';
               graceForHeight = topH;
+              this.triggerPrewarm(top, [], allowLoopback);
               const elapsed = Date.now() - t0;
-              const waitMs = Math.min(2800, Math.max(1000, 6500 - elapsed));
+              const waitMs = Math.min(1600, Math.max(600, 4000 - elapsed));
               if (waitMs <= 0) finishRace();
               else {
                 graceTimer = setTimeout(finishRace, waitMs);

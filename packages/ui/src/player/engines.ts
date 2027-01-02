@@ -296,8 +296,9 @@ export function createEngineController(ctx: EngineCtx): EngineController {
           capLevelOnFPSDrop: false, startFragPrefetch: true, testBandwidth: false, progressive: true,
           fragLoadingTimeOut: 20000, manifestLoadingTimeOut: 15000, fragLoadingMaxRetry: 4, levelLoadingMaxRetry: 4,
           fragLoadingRetryDelay: 200, levelLoadingRetryDelay: 200, nudgeMaxRetry: 5, maxBufferHole: 0.5,
-          startLevel: -1, abrEwmaDefaultEstimate: strictLowRam ? 24_000_000 : 50_000_000,
+          startLevel: -1, abrEwmaDefaultEstimate: strictLowRam ? 24_000_000 : 60_000_000,
           abrBandWidthFactor: 0.95, abrBandWidthUpFactor: 0.85,
+          maxStarvationDelay: 2, maxLoadingDelay: 2,
           abrEwmaFastVoD: 4.0, abrEwmaSlowVoD: 9.0, abrEwmaFastLive: 2.0, abrEwmaSlowLive: 6.0,
           capLevelToPlayerSize: false, startPosition: startPos
         });
@@ -320,6 +321,7 @@ export function createEngineController(ctx: EngineCtx): EngineController {
           if (bestIdx >= 0) {
             hls.firstLevel = bestIdx;
             hls.startLevel = bestIdx;
+            hls.nextLoadLevel = bestIdx;
           }
           hls.startLoad(startPos);
           ctx.tryStartPlay();

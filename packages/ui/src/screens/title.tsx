@@ -24,7 +24,7 @@ import { loadHls, loadTvPlayer } from '../tv-vendor';
 import { iosNativeBridge } from '../tv-native';
 import { isLowMemoryTv } from '../nav';
 import {
-  DEBRID_PROVIDERS, defaultAutoPlayProfile, isSiteVerified4k, nextEpisodeAfter, sanitizeDebridSettings, siteStem,
+  DEBRID_PROVIDERS, defaultAutoPlayProfile, isSiteVerified4k, mergeFavoriteSites, nextEpisodeAfter, sanitizeDebridSettings, siteStem,
   type AutoPlayProfile, type CatalogTitle, type ContinueEntry, type DebridSettings, type DeeplinkSite, type FavoriteEntry,
   type MdbRatings, type MyListItem, type RaceStreamCandidate, type TitleSourcePref, type WatchedEntry
 } from '@easyplay/core';
@@ -97,6 +97,9 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   const [draftOrder, setDraftOrder] = useState<string[] | null>(null);
   const [titleSources, setTitleSources] = useState<Record<string, TitleSourcePref>>(() => peekCache<Record<string, TitleSourcePref>>('/api/title-sources', true) ?? {});
   const [smartAutoPlay, setSmartAutoPlay] = useState(() => initSettings?.smartAutoPlay !== false);
+  const [sitePlayerMode, setSitePlayerMode] = useState<'auto' | 'manual' | 'off'>(() =>
+    initSettings?.sitePlayerMode === 'manual' || initSettings?.sitePlayerMode === 'off' ? initSettings.sitePlayerMode : 'auto'
+  );
   const [autoPlayProfile, setAutoPlayProfile] = useState<AutoPlayProfile>(() => ({
     ...defaultAutoPlayProfile(),
     ...(initSettings?.autoPlayProfile && typeof initSettings.autoPlayProfile === 'object' ? (initSettings.autoPlayProfile as AutoPlayProfile) : {})
@@ -127,6 +130,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   const activeRaceIdRef = useRef('');
   const activeCacheKeyRef = useRef('');
   const warmKeyRef = useRef('');
+  const lastPickedEpRef = useRef<{ season: number; episode: number; at: number } | null>(null);
   const linksScopeRef = useRef(initLinks && initialMeta ? `${initialMeta.id}:${initSeason}:1` : '');
   const desktop = useMemo(() => (isDesktop() ? desktopBridge() : null), []);
   const targetEp = t ? (episode ?? (t.type === 'series' ? (t.episodes.find((e) => e.season === season)?.number ?? 1) : 1)) : 1;
@@ -185,21 +189,36 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     setContinueEntry(cachedCont?.find((c) => c.id === id || c.key === id || (cached?.tmdb && c.tmdb === cached.tmdb)) ?? null);
     setMovingStem(null);
     setDraftOrder(null);
-    void api.catalog.meta(normType, id)
-      .then((meta) => {
-        if (!alive) return;
-        setT(meta);
-        setMetaLoaded(true);
-        if (meta?.episodes.length) setSeason(meta.episodes[0].season);
-        setEpLimit(50);
-      })
-      .catch((err) => {
-        if (!alive) return;
-        setMetaLoaded(true);
-        if (!cached) toast((err as Error).message, 'error');
-      });
+    let retryTimer = 0;
+    const loadMeta = (retried: boolean): void => {
+      void api.catalog.meta(normType, id)
+        .then((meta) => {
+          if (!alive) return;
+          setT(meta);
+          setMetaLoaded(true);
+          if (meta?.episodes.length) setSeason(meta.episodes[0].season);
+          setEpLimit(50);
+          window.requestAnimationFrame(() => {
+            if (!alive) return;
+            if (document.activeElement === document.body || !document.activeElement) {
+              document.querySelector<HTMLElement>('.t-play-btn')?.focus();
+            }
+          });
+        })
+        .catch((err) => {
+          if (!alive) return;
+          if (!retried && !cached) {
+            retryTimer = window.setTimeout(() => { if (alive) loadMeta(true); }, 1200);
+            return;
+          }
+          setMetaLoaded(true);
+          if (!cached) toast((err as Error).message, 'error');
+        });
+    };
+    loadMeta(false);
     return () => {
       alive = false;
+      if (retryTimer) window.clearTimeout(retryTimer);
       raceCancelRef.current?.();
       raceCancelRef.current = null;
     };
@@ -330,6 +349,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     void api.titleSources.list().then(setTitleSources).catch(() => undefined);
     void api.settings.get().then((s) => {
       setSmartAutoPlay(s.smartAutoPlay !== false);
+      setSitePlayerMode(s.sitePlayerMode === 'manual' || s.sitePlayerMode === 'off' ? s.sitePlayerMode : 'auto');
       lsSet('easyplay.maxQuality', String(s.maxQuality || 0));
       setStreamAddons(Array.isArray(s.streamAddons) ? (s.streamAddons as string[]).filter(Boolean) : []);
       const rawProfile = s.autoPlayProfile && typeof s.autoPlayProfile === 'object'
@@ -350,9 +370,12 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
 
   useEffect(() => {
     const onSettings = (ev: Event): void => {
-      const detail = (ev as CustomEvent<{ autoPlayProfile?: AutoPlayProfile }> | null)?.detail;
+      const detail = (ev as CustomEvent<{ autoPlayProfile?: AutoPlayProfile; sitePlayerMode?: string }> | null)?.detail;
       if (detail && detail.autoPlayProfile && typeof detail.autoPlayProfile === 'object') {
         setAutoPlayProfile({ ...defaultAutoPlayProfile(), ...detail.autoPlayProfile });
+      }
+      if (detail && (detail.sitePlayerMode === 'auto' || detail.sitePlayerMode === 'manual' || detail.sitePlayerMode === 'off')) {
+        setSitePlayerMode(detail.sitePlayerMode);
       }
     };
     window.addEventListener('easyplay:settings', onSettings);
@@ -549,7 +572,11 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     const map = new Map<string, string>();
     for (const f of favorites) {
       const h = hostOfSite(f.url);
-      if (h) map.set(h, f.key);
+      if (h) {
+        map.set(h, f.key);
+        const st = siteStem(h);
+        if (st) map.set(`~${st}`, f.key);
+      }
       map.set(f.url, f.key);
     }
     return map;
@@ -560,7 +587,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   const activeOrder = draftOrder ?? savedOrder;
 
   const rankedLinks = useMemo(
-    () => rankEntries(links, (l) => l.host, (l) => l.url, (l) => Boolean(l.challenged), activeOrder, favHosts, sitePrefs.plays),
+    () => rankEntries(links, (l) => l.host, (l) => l.url, (l) => Boolean(l.challenged), activeOrder, favHosts, sitePrefs.plays, (l) => l.working ?? 0),
     [links, activeOrder, favHosts, sitePrefs.plays]
   );
 
@@ -570,8 +597,22 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     const raw = (t.anime ? catalogSites.anime : catalogSites[t.type === 'movie' ? 'movies' : 'tv']) ?? [];
     const nonIndex = raw.filter((s) => !s.index && !linked.has(hostOfSite(s.url)));
     const filtered = nonIndex.some((s) => s.health !== 'dead') ? nonIndex.filter((s) => s.health !== 'dead') : nonIndex;
-    return rankEntries(filtered, (s) => hostOfSite(s.url), (s) => s.url, (s) => s.health === 'challenged', activeOrder, favHosts, sitePrefs.plays);
-  }, [t, links, catalogSites, activeOrder, favHosts, sitePrefs.plays]);
+    const favMatches: SiteItem[] = [];
+    for (const f of favorites) {
+      if (!f.url) continue;
+      const fHost = hostOfSite(f.url);
+      const fStem = fHost ? siteStem(fHost) : '';
+      const hit = filtered.find((s) => {
+        if (s.url === f.url) return true;
+        if (Array.isArray(s.mirrors) && s.mirrors.indexOf(f.url) >= 0) return true;
+        const sh = hostOfSite(s.url);
+        return Boolean(fStem && sh && siteStem(sh) === fStem);
+      });
+      if (hit) favMatches.push(hit);
+    }
+    const deduped = favMatches.length ? mergeFavoriteSites(favMatches, filtered) : filtered;
+    return rankEntries(deduped, (s) => hostOfSite(s.url), (s) => s.url, (s) => s.health === 'challenged', activeOrder, favHosts, sitePrefs.plays, (s) => s.working ?? 0);
+  }, [t, links, catalogSites, favorites, activeOrder, favHosts, sitePrefs.plays]);
 
   type SourceCardEntry = {
     key: string; host: string; url: string; group?: string; direct: boolean; favorited: boolean;
@@ -827,13 +868,17 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     sites: RaceSiteInput[],
     useSeason: number,
     useEp: number,
-    opts?: { skipSticky?: boolean; preferredHost?: string; preferredUrl?: string }
+    opts?: { skipSticky?: boolean; preferredHost?: string; preferredUrl?: string; manualFirst?: boolean }
   ) => {
     const exactKey = t!.type === 'series' ? `${t!.id}:s${useSeason}:e${useEp}` : t!.id;
     const exactSticky = titleSources[exactKey];
     const seriesSticky = exactSticky || titleSources[t!.id] || (t!.tmdb ? titleSources[t!.tmdb] : undefined);
-    const preferredHost = !opts?.skipSticky ? (opts?.preferredHost || seriesSticky?.host) : undefined;
-    const preferredUrl = !opts?.skipSticky ? (opts?.preferredUrl || (exactSticky ? exactSticky.pageUrl || exactSticky.siteUrl : undefined)) : undefined;
+    const preferredHost = opts?.manualFirst
+      ? opts.preferredHost
+      : (!opts?.skipSticky ? (opts?.preferredHost || seriesSticky?.host) : undefined);
+    const preferredUrl = opts?.manualFirst
+      ? opts.preferredUrl
+      : (!opts?.skipSticky ? (opts?.preferredUrl || (exactSticky ? exactSticky.pageUrl || exactSticky.siteUrl : undefined)) : undefined);
     const settingMaxQ = Number(lsGet('easyplay.maxQuality', '0')) || 0;
     const profileMaxRes = autoPlayProfile.enabled !== false && typeof autoPlayProfile.maxResolution === 'number' && autoPlayProfile.maxResolution > 0
       ? autoPlayProfile.maxResolution
@@ -851,6 +896,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
         season: t!.type === 'series' ? useSeason : undefined,
         episode: t!.type === 'series' ? useEp : undefined,
         preferredHost, preferredUrl, skipSticky: opts?.skipSticky,
+        ...(opts?.manualFirst ? { manualFirst: true } : {}),
         streamAddons: streamAddons.length ? streamAddons : undefined,
         maxQuality: maxQuality || undefined,
         autoPlayProfile,
@@ -860,14 +906,14 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   };
 
   const runSmartAutoPlay = async (opts: {
-    linksList?: DeeplinkSite[]; seasonNum?: number; epNum?: number; fromStart?: boolean;
-    skipSticky?: boolean; preferredHost?: string; preferredUrl?: string; fallbackFn: () => void;
+    linksList?: DeeplinkSite[]; sitesOverride?: RaceSiteInput[]; seasonNum?: number; epNum?: number; fromStart?: boolean;
+    skipSticky?: boolean; manualFirst?: boolean; preferredHost?: string; preferredUrl?: string; fallbackFn: () => void;
   }): Promise<void> => {
     if (!t) return;
     const useSeason = opts.seasonNum ?? season;
     const useEp = opts.epNum ?? episode ?? 1;
-    const candidateSites = buildRaceSites(opts.linksList ?? rankedLinks, t.name);
-    const hasAddons = streamAddons.length > 0 || hasDebrid;
+    const candidateSites = opts.sitesOverride ?? buildRaceSites(opts.linksList ?? rankedLinks, t.name);
+    const hasAddons = !opts.manualFirst && (streamAddons.length > 0 || hasDebrid);
     if (!candidateSites.length && !hasAddons) {
       opts.fallbackFn();
       return;
@@ -899,12 +945,23 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
         const rankedPool = rawPool.length > 1
           ? sortStreamCandidatesBest(rawPool, autoPlayProfile, Number(lsGet('easyplay.maxQuality', '0')) || 0)
           : rawPool;
-        const w = rankedPool[0];
+        const prefClean = cleanHost(opts.preferredHost ?? '');
+        const prefStem = prefClean ? siteStem(prefClean) : '';
+        const winClean = cleanHost(result.winner.host || '');
+        const winnerMatchesManual = Boolean(
+          opts.manualFirst && (
+            (opts.preferredUrl && (result.winner.siteUrl === opts.preferredUrl || result.winner.url === opts.preferredUrl)) ||
+            (prefClean && winClean === prefClean) ||
+            (prefStem && winClean && siteStem(winClean) === prefStem)
+          )
+        );
+        const w = winnerMatchesManual ? result.winner : rankedPool[0];
+        const backups = winnerMatchesManual ? rankedPool.filter((c) => c.url !== w.url) : rankedPool.slice(1);
         toast(`${w.host} · ${w.qualityLabel || 'Auto'} · ${(w.ttfbMs / 1000).toFixed(2)}s${result.stickyHit && w.url === result.winner.url ? ' · remembered' : result.fromCache ? ' · instant' : ''}`, 'ok');
         ui.set({ browseChain: null });
         prewarmStreamUrl(w.url, w.headers);
         openPlayer(buildPlayerReqFromCandidate({
-          t, chosen: w, backups: rankedPool.slice(1), titleLabel: label(w.host, useEp, useSeason),
+          t, chosen: w, backups, titleLabel: label(w.host, useEp, useSeason),
           useSeason, useEp, fromStart: opts.fromStart, candidateSites,
           year: built.year, cacheKey: built.cacheKey, exactKey: built.exactKey, streamAddons, autoPlayProfile
         }));
@@ -1245,17 +1302,68 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
 
   const startChainFrom = (
     i: number,
-    override?: Array<{ url: string; host: string; search?: boolean; query?: string }>
+    override?: Array<{ url: string; host: string; search?: boolean; query?: string }>,
+    seasonOverride?: number,
+    epOverride?: number
   ): void => {
     if (!t || !desktop) return;
     // Manual picks pass the already-ordered list; automatic Play keeps the
     // ranked chain from index 0.
     const list = override ?? chainSites;
     if (!list.length) { toast(tt('No supported sites in your catalog for this title — add sources'), 'info'); return; }
-    desktop.openSiteChain(list, t.name, (t.year || '').split('–')[0], buildMeta(season, episode ?? 1));
+    desktop.openSiteChain(list, t.name, (t.year || '').split('–')[0], buildMeta(seasonOverride ?? season, epOverride ?? episode ?? 1));
     toast(list.length === 1
       ? 'Opening the selected site — add a mirror or more sites as fallback'
       : `Opening the selected site first, then ${list.length - 1} fallback${list.length === 2 ? '' : 's'}`, 'info');
+  };
+
+  const playManualProvider = (
+    chosen: { url: string; host: string; search?: boolean },
+    manualFull: Array<{ url: string; host: string; search?: boolean; query?: string }>
+  ): void => {
+    if (!t) return;
+    const picked = lastPickedEpRef.current;
+    const useSeason = t.type === 'series'
+      ? (episode !== null ? season : (picked?.season ?? continueEntry?.season ?? season))
+      : season;
+    const useEp = t.type === 'series'
+      ? (episode ?? picked?.episode ?? continueEntry?.episode ?? eps[0]?.number ?? 1)
+      : 1;
+    const fallbackFn = (): void => {
+      if (desktop) startChainFrom(0, manualFull, useSeason, useEp);
+      else void startWebChain(0, useEp, undefined, false, useSeason, manualFull);
+    };
+    if (sitePlayerMode !== 'auto') {
+      fallbackFn();
+      return;
+    }
+    const baseRaceSites = buildRaceSites(rankedLinks, t.name);
+    const metaByUrl = new Map<string, RaceSiteInput>();
+    const metaByHost = new Map<string, RaceSiteInput>();
+    for (let i = 0; i < baseRaceSites.length; i++) {
+      const rs = baseRaceSites[i];
+      metaByUrl.set(rs.url, rs);
+      metaByHost.set(cleanHost(rs.host), rs);
+    }
+    const manualRaceSites: RaceSiteInput[] = manualFull.map((item) => {
+      const hit = metaByUrl.get(item.url) ?? metaByHost.get(cleanHost(item.host));
+      return {
+        ...(hit ?? {}),
+        url: item.url,
+        host: item.host,
+        ...(item.search ? { search: true, query: item.query ?? t.name } : {})
+      };
+    });
+    void runSmartAutoPlay({
+      sitesOverride: manualRaceSites,
+      seasonNum: useSeason,
+      epNum: useEp,
+      manualFirst: true,
+      skipSticky: true,
+      preferredHost: chosen.host,
+      preferredUrl: chosen.url,
+      fallbackFn
+    });
   };
 
   const startWebChain = async (
@@ -1305,6 +1413,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     const targetSeason = seasonOverride ?? season;
     if (seasonOverride !== undefined && seasonOverride !== season) setSeason(seasonOverride);
     setEpisode(n);
+    lastPickedEpRef.current = { season: targetSeason, episode: n, at: Date.now() };
     void (async () => {
       if (!t) return;
       const wantedScope = `${t.id}:${targetSeason}:${n}`;
@@ -1532,10 +1641,32 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
             )}
             <div className="t-pills">
               {t.year && <span className="t-pill">{t.year}</span>}
-              {t.rating && (t.id.startsWith('tt') ? <span className="imdb-badge"><b>IMDb</b> {t.rating}</span> : <span className="t-pill star">★ {t.rating}</span>)}
+              {(t.rating || mdbRatings?.imdb) && (t.id.startsWith('tt') ? (
+                <button
+                  type="button"
+                  data-nav
+                  className="imdb-badge is-link"
+                  title="Open on IMDb"
+                  onClick={() => openSafeExternalUrl(mdbRatings?.imdbUrl || `https://www.imdb.com/title/${encodeURIComponent(t.id)}/`)}
+                >
+                  <b>IMDb</b> {t.rating || mdbRatings?.imdb}
+                </button>
+              ) : (
+                <span className="t-pill star">★ {t.rating || mdbRatings?.imdb}</span>
+              ))}
               {t.ageRating && <span className="age-badge">{t.ageRating}</span>}
               {t.runtime && <span className="t-pill">{t.runtime}</span>}
-              {t.rt && <span className="t-pill">🍅 {t.rt}</span>}
+              {(t.rt || mdbRatings?.rt) && (
+                <button
+                  type="button"
+                  data-nav
+                  className="t-pill is-link"
+                  title="Open on Rotten Tomatoes"
+                  onClick={() => openSafeExternalUrl(mdbRatings?.rtUrl || `https://www.rottentomatoes.com/search?search=${encodeURIComponent(t.name)}`)}
+                >
+                  🍅 {t.rt || mdbRatings?.rt}
+                </button>
+              )}
               {t.metascore && <span className="t-pill">MC {t.metascore}</span>}
               {t.anime && <span className="t-pill">Anime</span>}
             </div>
@@ -1755,7 +1886,8 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                         name: meta?.name ?? l.host, url: l.url,
                         tags: meta?.tags?.length ? meta.tags : l.challenged ? ['Human check'] : undefined,
                         mirrors: meta?.mirrors, pick: meta?.pick ?? l.stable,
-                        badge: l.has4k ? '4K' : l.stable ? 'Direct' : undefined
+                        badge: l.has4k ? '4K' : l.stable ? 'Direct' : undefined,
+                        working: l.working
                       }}
                       picked={isPicked && !movingStem}
                       moving={movingStem === stem}
@@ -1781,7 +1913,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                         // Manual tap: this exact source opens first. The race list
                         // starts from that provider's entry, then falls back to the rest.
                         setPickedSource(entry.key);
-                        // Manual tap: the chosen link opens first, then the rest of the
+                        // Manual tap: the chosen link races first (instant HTTP + browser), then the rest of the
                         // ranked direct links, then the search-only sites.
                         const manualFull = manualChainOrder({
                           chosen: { url: l.url, host: l.host },
@@ -1789,13 +1921,9 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                           searchOnly: rankedMore.map((s) => ({ url: s.url, host: s.name, name: s.name })),
                           titleName: t.name
                         });
-                        if (desktop) startChainFrom(0, manualFull);
-                        else void startWebChain(0, undefined, undefined, false, undefined, manualFull);
+                        playManualProvider({ url: l.url, host: l.host }, manualFull);
                       }}
                       onOpenMirror={(mUrl) => {
-                        // Mirror tap: the mirror opens first, then the remaining
-                        // ranked direct links (original + chosen excluded), then
-                        // the search-only providers.
                         setPickedSource(entry.key);
                         const manualFull = manualChainOrder({
                           chosen: { url: mUrl, host: l.host },
@@ -1803,8 +1931,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                           searchOnly: rankedMore.map((s) => ({ url: s.url, host: s.name, name: s.name })),
                           titleName: t.name
                         });
-                        if (desktop) startChainFrom(0, manualFull);
-                        else void startWebChain(0, undefined, undefined, false, undefined, manualFull);
+                        playManualProvider({ url: mUrl, host: l.host }, manualFull);
                       }}
                     />
                   );
@@ -1829,12 +1956,9 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                         searchOnly: rankedMore.filter((x) => x !== sm).map((s) => ({ url: s.url, host: s.name, name: s.name })),
                         titleName: t.name
                       });
-                      if (desktop) startChainFrom(0, manualFull);
-                      else void startWebChain(0, undefined, undefined, false, undefined, manualFull);
+                      playManualProvider({ url: sm.url, host: sm.name, search: true }, manualFull);
                     }}
                     onOpenMirror={(mUrl, mName) => {
-                      // Search-card mirror: keep the search query for this title,
-                      // with the mirror URL first.
                       setPickedSource(entry.key);
                       const manualFull = manualChainOrder({
                         chosen: { url: mUrl, host: mName, search: true },
@@ -1842,8 +1966,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                         searchOnly: rankedMore.filter((x) => x !== sm && x.url !== mUrl).map((s) => ({ url: s.url, host: s.name, name: s.name })),
                         titleName: t.name
                       });
-                      if (desktop) startChainFrom(0, manualFull);
-                      else void startWebChain(0, undefined, undefined, false, undefined, manualFull);
+                      playManualProvider({ url: mUrl, host: mName, search: true }, manualFull);
                     }}
                   />
                 );
@@ -1903,8 +2026,14 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
                     <button
                       className={`ep ${episode === e.number ? 'on' : ''}`}
                       data-nav
-                      onFocus={() => setFocusedEp((prev) => (prev && prev.season === e.season && prev.episode === e.number ? prev : { season: e.season, episode: e.number }))}
-                      onMouseEnter={() => setFocusedEp((prev) => (prev && prev.season === e.season && prev.episode === e.number ? prev : { season: e.season, episode: e.number }))}
+                      onFocus={() => {
+                        setFocusedEp((prev) => (prev && prev.season === e.season && prev.episode === e.number ? prev : { season: e.season, episode: e.number }));
+                        lastPickedEpRef.current = { season: e.season, episode: e.number, at: Date.now() };
+                      }}
+                      onMouseEnter={() => {
+                        setFocusedEp((prev) => (prev && prev.season === e.season && prev.episode === e.number ? prev : { season: e.season, episode: e.number }));
+                        lastPickedEpRef.current = { season: e.season, episode: e.number, at: Date.now() };
+                      }}
                       onClick={() => playEpisode(e.number)}
                     >
                       <span className="ep-thumb-box">

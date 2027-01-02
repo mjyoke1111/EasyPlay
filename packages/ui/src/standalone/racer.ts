@@ -657,7 +657,7 @@ async function queryStandaloneStreamAddons(
           if (onProgressBatch) onProgressBatch(rankOut());
           if (!enumerate && unique.length > 1) {
             if (hitPeak) finish();
-            else if (!graceTimer) graceTimer = setTimeout(finish, 2200);
+            else if (!graceTimer) graceTimer = setTimeout(finish, 1200);
           }
         }
       }).catch(() => undefined).finally(() => {
@@ -740,8 +740,15 @@ function prepareStandaloneRace(payload: Record<string, unknown>) {
   const sites = Array.isArray(payload.sites) ? (payload.sites as Array<{ url: string; host: string; search?: boolean; query?: string; has4k?: boolean; maxHeight?: number; dead?: boolean }>) : [];
   const t0 = Date.now();
   const stats = getRaceStats(t0);
-  const prefHost = !payload.skipSticky ? String(payload.preferredHost ?? '') : '';
-  const ordered = rankStandaloneSites(sites, stats, prefHost, t0, maxQuality);
+  const manualFirst = Boolean(payload.manualFirst && !payload.enumerate && sites.length > 0);
+  const manualChosen = manualFirst ? sites[0] : undefined;
+  const prefHost = manualFirst ? String(manualChosen?.host ?? '') : (!payload.skipSticky ? String(payload.preferredHost ?? '') : '');
+  const ordered = manualFirst
+    ? [
+        ...rankStandaloneSites([sites[0]], stats, '', t0, maxQuality),
+        ...rankStandaloneSites(sites.slice(1), stats, '', t0, maxQuality)
+      ]
+    : rankStandaloneSites(sites, stats, prefHost, t0, maxQuality);
   const couldBeat = (s: typeof ordered[number], height: number): boolean => {
     if (s.dead || height >= 2160 || (maxQuality > 0 && height >= maxQuality)) return false;
     const st = stats[cleanHost(s.host || s.url)];
@@ -761,14 +768,22 @@ function prepareStandaloneRace(payload: Record<string, unknown>) {
   const has4kSiteContender = siteCouldBeatHeight(1080);
   const cacheKey = String(payload.cacheKey ?? '');
   const hit = cacheKey && !payload.forceFresh && !payload.enumerate ? raceCache.get(cacheKey) : undefined;
+  const cachedWinner = hit?.result?.winner as { host?: string; siteUrl?: string; url?: string } | undefined;
+  const manualCacheMatch = (() => {
+    if (!manualFirst || !manualChosen || !cachedWinner) return true;
+    if (cachedWinner.siteUrl === manualChosen.url || cachedWinner.url === manualChosen.url) return true;
+    const ch = cleanHost(cachedWinner.host || '');
+    const mh = cleanHost(manualChosen.host || manualChosen.url);
+    return Boolean(ch && mh && (ch === mh || ch.split('.')[0] === mh.split('.')[0]));
+  })();
   const cachedH = hit ? winnerHeightOf(hit.result) : 0;
-  const upgrade = Boolean(hit) && siteCouldBeatHeight(cachedH);
-  const cached = hit && t0 - hit.at < 300_000 && !upgrade && (!maxQuality || cachedH <= maxQuality) ? hit.result : null;
-  return { cacheKey, cached, t0, maxQuality, raceProfile, stats, ordered, couldBeat, siteCouldBeatHeight, has4kSiteContender };
+  const upgrade = Boolean(hit) && !manualFirst && siteCouldBeatHeight(cachedH);
+  const cached = hit && t0 - hit.at < 300_000 && manualCacheMatch && !upgrade && (!maxQuality || cachedH <= maxQuality) ? hit.result : null;
+  return { cacheKey, cached, t0, maxQuality, raceProfile, stats, ordered, manualFirst, manualChosen, couldBeat, siteCouldBeatHeight, has4kSiteContender };
 }
 
 async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?: string, prepared = prepareStandaloneRace(payload)): Promise<Record<string, unknown>> {
-  const { cacheKey, cached, t0, maxQuality, raceProfile, stats, ordered, couldBeat, siteCouldBeatHeight, has4kSiteContender } = prepared;
+  const { cacheKey, cached, t0, maxQuality, raceProfile, stats, ordered, manualFirst, manualChosen, couldBeat, siteCouldBeatHeight, has4kSiteContender } = prepared;
   const enumerate = Boolean(payload.enumerate);
   const maxResults = Math.max(1, Math.min(30, Number(payload.maxResults ?? (enumerate ? 16 : 4)) || (enumerate ? 16 : 4)));
   if (!enumerate && cacheKey && !payload.forceFresh) {
@@ -808,7 +823,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
   );
   // Yield one microtask so empty/cached addon queries short-circuit before spawning WebViews
   await Promise.race([trackedAddonP, Promise.resolve()]);
-  if (addonCands.length > 0) {
+  if (!manualFirst && addonCands.length > 0) {
     const [winner, ...rest] = addonCands;
     const addonHeight = Number(winner.qualityHeight ?? 0) || 0;
     const siteCanImprove = siteCouldBeatHeight(addonHeight);
@@ -898,7 +913,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
             resolve((val && typeof val === 'object' ? val : { ok: false, raceId, backups: [], tried: 0, elapsedMs: Date.now() - t0 }) as Record<string, unknown>);
           }
         });
-        nat.raceSites!(raceId, JSON.stringify({ ...payload, maxQuality, sites: ordered }));
+        nat.raceSites!(raceId, JSON.stringify({ ...payload, ...(manualFirst ? { manualFirst: true } : {}), maxQuality, sites: ordered }));
       });
       currentProgress = { active: false };
       if (result.canceled) return result;
@@ -1086,6 +1101,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
               try { window.dispatchEvent(new CustomEvent('easyplay:race', { detail: currentProgress })); } catch { /* ignore */ }
             }
             if (enumerate && foundList.length >= Math.min(maxResults, 8)) done();
+            else if (manualFirst && manualChosen && (s.url === manualChosen.url || cleanHost(s.host) === cleanHost(manualChosen.host))) done();
           })().catch(() => undefined).finally(() => {
             activeIndices.delete(siteIdx);
             if (activeIndices.size <= 0) {
@@ -1094,13 +1110,13 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
               if (!hasHigherPotential(bestSoFar)) return done();
               const elapsed = Date.now() - t0;
               if (bestSoFar >= 1080) {
-                if (graceState.kind !== '1080') scheduleGrace('1080', Math.min(2200, Math.max(800, 6000 - elapsed)));
+                if (graceState.kind !== '1080') scheduleGrace('1080', Math.min(1800, Math.max(700, 4500 - elapsed)));
               } else if (bestSoFar >= 720) {
-                if (graceState.kind !== '720') scheduleGrace('720', Math.min(1900, Math.max(600, 4200 - elapsed)));
+                if (graceState.kind !== '720') scheduleGrace('720', Math.min(1500, Math.max(500, 3600 - elapsed)));
               } else if (graceState.kind === 'none') {
                 scheduleGrace('low', hasHigherPotential(1080)
-                  ? Math.min(2000, Math.max(1200, 5200 - elapsed))
-                  : Math.min(2200, Math.max(900, 4500 - elapsed)));
+                  ? Math.min(1800, Math.max(800, 4200 - elapsed))
+                  : Math.min(1600, Math.max(600, 3600 - elapsed)));
               }
             }
           });
@@ -1139,7 +1155,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
 
   const siteRaceP = runSiteRace();
   let siteResult: Record<string, unknown>;
-  if (!enumerate) {
+  if (!enumerate && !manualFirst) {
     type EarlyOutcome =
       | { kind: 'addon'; list: typeof addonCands }
       | { kind: 'site'; res: Record<string, unknown> };
@@ -1155,7 +1171,7 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
     if (early.kind === 'addon') {
       const topAddonH = early.list[0] ? streamEffectiveHeight(early.list[0]) : 0;
       if (siteCouldBeatHeight(topAddonH)) {
-        const waitMs = Math.min(3600, Math.max(1200, 7200 - (Date.now() - t0)));
+        const waitMs = Math.min(1800, Math.max(700, 4500 - (Date.now() - t0)));
         if (waitMs > 0) {
           let graceTmr: ReturnType<typeof setTimeout> | undefined;
           const settledSite = await Promise.race([
@@ -1195,13 +1211,15 @@ async function runStandaloneRace(payload: Record<string, unknown>, fixedRaceId?:
         let waitTmr: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
           trackedAddonP,
-          new Promise<void>((r) => { waitTmr = setTimeout(() => r(), 3200); })
+          new Promise<void>((r) => { waitTmr = setTimeout(() => r(), 1400); })
         ]);
         clearTimeout(waitTmr);
       } else {
         await trackedAddonP;
       }
     }
+  } else if (manualFirst) {
+    siteResult = await siteRaceP;
   } else {
     const [, res] = await Promise.all([trackedAddonP, siteRaceP]);
     siteResult = res;

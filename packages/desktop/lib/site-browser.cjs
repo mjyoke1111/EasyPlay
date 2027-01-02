@@ -36,7 +36,7 @@ const DUMMY_SNIFFER = Object.freeze({
 });
 
 const REQ_HEADERS_MAX = 512;
-const RACE_POOL_MAX = 3;
+const RACE_POOL_MAX = 4;
 const MANIFEST_TEXT_MAX = 262_144;
 const PROMO_PATH_RE = /(?:^|[/._-])(promo|promos|preroll|pre-roll|bumper|bumpers|trailer|trailers|teaser|teasers|preview|previews|sample|samples|featurette|clip)(?:[/._-]|$)/i;
 const SEARCH_URL_RE = /\/search\b|[?&](q|s|query|keyword)=/i;
@@ -150,7 +150,7 @@ function createSiteBrowser(deps) {
   });
   const pruneHiddenSiteWins = () => {
     for (const old of [...siteTabs.values()]) {
-      if (!old.racing && !old.parked && old.autoPlay && old.win && !old.win.isDestroyed() && !old.win.isVisible()) destroyWin(old.win);
+      if (!old.racing && !old.parked && old !== chainTab && !old.chain?.active && old.autoPlay && old.win && !old.win.isDestroyed() && !old.win.isVisible()) destroyWin(old.win);
     }
   };
   const stopChain = (tab) => { if (tab?.chain) { tab.chain.active = false; clearTimeout(tab.chain.timer); } };
@@ -276,7 +276,15 @@ function createSiteBrowser(deps) {
     clearTimeout(tab.chain.timer);
     clearTabTimers(tab);
     const sites = tab.chain.sites;
-    tab.chain.idx += 1;
+    const tried = tab.chain.triedStems || (tab.chain.triedStems = new Set());
+    let nextIdx = tab.chain.idx + 1;
+    while (nextIdx < sites.length) {
+      const cand = sites[nextIdx];
+      const stem = core.siteStem(core.cleanHost(cand.host || cand.url)) || core.cleanHost(cand.host || cand.url);
+      if (!stem || !tried.has(stem)) break;
+      nextIdx += 1;
+    }
+    tab.chain.idx = nextIdx;
     if (tab.chain.idx >= sites.length) {
       tab.chain.active = false;
       deps.sendWin('easyplay:chain-done', { ok: false });
@@ -284,6 +292,8 @@ function createSiteBrowser(deps) {
       return;
     }
     const site = sites[tab.chain.idx];
+    const nextStem = core.siteStem(core.cleanHost(site.host || site.url)) || core.cleanHost(site.host || site.url);
+    if (nextStem) tried.add(nextStem);
     Object.assign(tab, {
       siteUrl: site.url, autoTitle: `${tab.chain.title ?? ''} · ${site.host}`,
       searchTitle: site.search ? (site.query ?? tab.chain.title ?? '') : '', searchYear: tab.chain.year ?? '',
@@ -297,12 +307,24 @@ function createSiteBrowser(deps) {
 
   function startSiteChain(list, title, year, blocklist, siteRules, meta, playerMode) {
     if (chainTab) { stopChain(chainTab); destroyWin(chainTab.win); }
-    const siteWin = openSiteWindow(list[0].url, { blocklist, siteRules: siteRules ?? {}, playerMode: playerMode ?? 'auto', autoPlay: true, title: `${title} · ${list[0].host}`, meta: meta ?? null });
+    const showWin = (playerMode ?? 'auto') !== 'auto';
+    const siteWin = openSiteWindow(list[0].url, { show: showWin, blocklist, siteRules: siteRules ?? {}, playerMode: playerMode ?? 'auto', autoPlay: true, title: `${title} · ${list[0].host}`, meta: meta ?? null });
     const tab = siteTabs.get(siteWin.webContents.id);
     chainTab = tab;
-    tab.chain = { sites: list, idx: 0, title, year: year ?? '', active: true, timer: null };
+    const firstStem = core.siteStem(core.cleanHost(list[0].host || list[0].url)) || core.cleanHost(list[0].host || list[0].url);
+    tab.chain = { sites: list, idx: 0, title, year: year ?? '', active: true, timer: null, triedStems: new Set(firstStem ? [firstStem] : []) };
     tab.searchTitle = list[0].search ? (list[0].query ?? title) : '';
     tab.searchYear = year ?? '';
+    if (!showWin && tab.wc && !tab.wc.isDestroyed()) {
+      tab.wc.on('did-finish-load', () => {
+        if (!tab.chain?.active || tab.parked || siteWin.isDestroyed() || siteWin.isVisible()) return;
+        tab.wc.executeJavaScript(CHALLENGE_PROBE_JS, true).then((info) => {
+          if (info && !siteWin.isDestroyed() && (info.form || CHALLENGE_RE.test(`${info.title} ${info.text}`))) {
+            siteWin.show();
+          }
+        }).catch(() => undefined);
+      });
+    }
     deps.sendWin('easyplay:chain-progress', { idx: 0, total: list.length, host: list[0].host });
     armChainTimer(tab, 30000);
     return siteWin;
@@ -582,10 +604,12 @@ function createSiteBrowser(deps) {
     let armedNav = '';
     const schedulePlayAndServers = (slow) => {
       const fastLw = tab.lightweight && !slow;
-      for (const ms of fastLw ? [50, 320, 900, 2000] : [slow ? 6000 : 2500]) {
+      const playTimes = fastLw ? [50, 320, 900, 2000] : (slow ? [1500, 3500, 6000] : [200, 900, 2200]);
+      for (const ms of playTimes) {
         addActionTimer(tab, () => { if (!tab.parked && !tab.got4k && (!fastLw || !tab.autoHanded)) execSite(wc, "postMessage({fp:'play'},'*')"); }, ms);
       }
-      for (const ms of fastLw ? [450, 1500] : (slow ? [7000, 11000] : [4000, 6500])) {
+      const srvTimes = fastLw ? [450, 1500] : (slow ? [2800, 5500] : [1200, 3000]);
+      for (const ms of srvTimes) {
         addActionTimer(tab, () => { if (!tab.parked && !tab.got4k && (!fastLw || !tab.autoHanded)) execSite(wc, `postMessage({fp:'servers',gen:'${Date.now()}-${ms}'},'*')`); }, ms);
       }
     };
@@ -889,9 +913,10 @@ function createSiteBrowser(deps) {
       preferredHost: payload?.preferredHost || sticky?.host || undefined,
       preferredUrl,
       skipSticky: Boolean(payload?.skipSticky),
+      manualFirst: Boolean(payload?.manualFirst),
       forceFresh: Boolean(payload?.forceFresh),
       maxQuality: maxQuality || undefined,
-      concurrency: opts.warm ? (os.totalmem() >= 8 * 1024 ** 3 ? 4 : 3) : (payload?.concurrency !== undefined ? Number(payload.concurrency) : (reqConc >= 1 ? reqConc : 4)),
+      concurrency: opts.warm ? (os.totalmem() >= 8 * 1024 ** 3 ? 4 : 3) : (payload?.concurrency !== undefined ? Number(payload.concurrency) : (reqConc >= 1 ? reqConc : (os.totalmem() >= 8 * 1024 ** 3 ? 5 : 4))),
       perSiteTimeoutMs: payload?.perSiteTimeoutMs !== undefined ? Number(payload.perSiteTimeoutMs) : undefined,
       graceMs: payload?.graceMs !== undefined ? Number(payload.graceMs) : undefined,
       hdSettleMs: payload?.hdSettleMs !== undefined ? Number(payload.hdSettleMs) : undefined,

@@ -145,7 +145,10 @@ export class RecsService {
   async anime(imdb: string): Promise<CatalogTitle[]> {
     if (!imdb.startsWith('tt')) return [];
     try {
-      const armText = await this.catalog.fetchCached(`${ARM_IMDB}${encodeURIComponent(imdb)}`, true);
+      let armText = await this.catalog.fetchCached(`${ARM_IMDB}${encodeURIComponent(imdb)}`, true);
+      if (!armText || !armText.trim().startsWith('[{')) {
+        armText = await this.catalog.fetchCached(`${ARM_IMDB}${encodeURIComponent(imdb)}&again=${Math.floor(Date.now() / 86_400_000)}`, true);
+      }
       if (!armText) return [];
       const entries = JSON.parse(armText) as Array<Record<string, unknown>>;
       const anilistId = Number(entries.find((e) => Number(e.anilist ?? -1) > 0)?.anilist ?? -1);

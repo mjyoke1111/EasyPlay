@@ -131,6 +131,7 @@ function parseRaceRequestBody(
       ...(autoPlayProfile ? { autoPlayProfile } : {}),
       ...(debridStreams && debridStreams.length > 0 ? { debridStreams } : {}),
       enumerate: b.enumerate === true,
+      manualFirst: Boolean(b.manualFirst),
       minQuality: b.minQuality ? Number(b.minQuality) : undefined,
       onlyQualities: Array.isArray(b.onlyQualities)
         ? b.onlyQualities.map(Number).filter((n) => Number.isFinite(n) && n > 0)
