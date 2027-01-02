@@ -31,7 +31,7 @@
   "devDependencies": {
     "app-builder-bin": "5.0.0-alpha.10",
     "electron": "^45.8.1",
-    "electron-builder": "27.0.0-alpha.15"
+    "electron-builder": "27.0.0-alpha.17"
   },
   "build": {
     "appId": "app.easyplay.desktop",
