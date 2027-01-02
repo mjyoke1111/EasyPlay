@@ -923,24 +923,34 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 
   check('no console errors after Home and Settings', errors.length === 0, errors.slice(0, 3).join(' | '));
 
-  // a language chip opens New + Popular rails
+  // a language filter activates Filters (1) / Clear and renders matching posters in the unified grid
   await page.evaluate(() => localStorage.setItem('easyplay.country', 'IN'));
   await page.goto(`${BASE}/#/movies`, { waitUntil: 'domcontentloaded' });
   await page.waitForTimeout(1200);
+  await page.locator('.chipbtn', { hasText: /^Filters/ }).first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(300);
   const langChips = await page.locator('.chipbtn').allInnerTexts().catch(() => []);
   const hindi = langChips.find((c) => /Hindi/i.test(c));
-  check('country language chips appear on Movies', Boolean(hindi), langChips.slice(0, 6).join(', '));
+  check('country language chips appear on Movies', Boolean(hindi), langChips.slice(0, 12).join(', '));
   if (hindi) {
     await page.locator('.chipbtn', { hasText: /Hindi/i }).first().click().catch(() => undefined);
-    await page.waitForTimeout(2500);
-    const headings = await page.locator('.row-title h2').allInnerTexts().catch(() => []);
-    check('a language chip shows New and Popular rails', headings.some((h) => /New$/.test(h)) && headings.some((h) => h === 'Hindi'), headings.join(' / '));
+    let posterCount = 0;
+    for (let i = 0; i < 10; i++) {
+      await page.waitForTimeout(250);
+      posterCount = await page.locator('.poster-grid .poster').count().catch(() => 0);
+      if (posterCount > 0) break;
+    }
+    const activeChips = await page.locator('.cat-pills .chipbtn').allInnerTexts().catch(() => []);
+    const filterActive = activeChips.some((c) => /Filters\s*\(1\)/i.test(c)) && activeChips.some((c) => /^Clear$/i.test(c));
+    check('a language chip activates the filter and renders results', filterActive && posterCount > 0, `chips=[${activeChips.join(', ')}] posters=${posterCount}`);
   }
   await page.evaluate(() => localStorage.removeItem('easyplay.country'));
 
   // TV Shows tab uses TV-native categories instead of movie-only genres
   await page.goto(`${BASE}/#/tvshows`, { waitUntil: 'domcontentloaded' });
   await page.waitForTimeout(1200);
+  await page.locator('.chipbtn', { hasText: /^Filters/ }).first().click({ timeout: 4000 }).catch(() => undefined);
+  await page.waitForTimeout(300);
   const tvChips = await page.locator('.chipbtn').allInnerTexts().catch(() => []);
   check(
     'TV Shows tab displays TV-native categories',

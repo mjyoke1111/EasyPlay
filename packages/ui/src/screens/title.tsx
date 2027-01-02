@@ -129,6 +129,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   const pickerPrevFocusRef = useRef<HTMLElement | null>(null);
   const activeRaceIdRef = useRef('');
   const activeCacheKeyRef = useRef('');
+  const pickerWinnerSessionRef = useRef('');
   const warmKeyRef = useRef('');
   const lastPickedEpRef = useRef<{ season: number; episode: number; at: number } | null>(null);
   const linksScopeRef = useRef(initLinks && initialMeta ? `${initialMeta.id}:${initSeason}:1` : '');
@@ -983,19 +984,17 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
 
   const closeStreamPicker = useCallback((closeSessions = true, restoreFocus = closeSessions, keepSessionId?: string): void => {
     pickerGenRef.current += 1;
+    const hadActiveRace = Boolean(activeRaceIdRef.current && pickerCancelRef.current);
     pickerCancelRef.current?.(keepSessionId);
     pickerCancelRef.current = null;
     activeRaceIdRef.current = '';
     activeCacheKeyRef.current = '';
-    setPicker((prev) => {
-      if (closeSessions && prev.streams.length) {
-        for (let i = 0; i < prev.streams.length; i++) {
-          const sid = prev.streams[i].siteSession;
-          if (sid && sid !== keepSessionId) void api.site.close(sid).catch(() => undefined);
-        }
-      }
-      return PICKER_INITIAL;
-    });
+    const keptWinnerSession = pickerWinnerSessionRef.current;
+    pickerWinnerSessionRef.current = '';
+    if (closeSessions && !hadActiveRace && keptWinnerSession && keptWinnerSession !== keepSessionId) {
+      void api.site.close(keptWinnerSession).catch(() => undefined);
+    }
+    setPicker(() => PICKER_INITIAL);
     const prevEl = pickerPrevFocusRef.current;
     pickerPrevFocusRef.current = null;
     if (restoreFocus) {
@@ -1067,6 +1066,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
     if (!picker.open) pickerPrevFocusRef.current = document.activeElement as HTMLElement | null;
     pickerCancelRef.current?.();
     pickerCancelRef.current = null;
+    pickerWinnerSessionRef.current = '';
     const gen = ++pickerGenRef.current;
     const useSeason = seasonOverride ?? season;
     const useEp = t.type === 'series' ? (epOverride ?? episode ?? eps[0]?.number ?? 1) : 1;
@@ -1164,6 +1164,7 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
         pickerCancelRef.current = null;
         activeRaceIdRef.current = '';
         activeCacheKeyRef.current = '';
+        pickerWinnerSessionRef.current = result.winner?.siteSession || '';
         const combined = dedupeRacePool(result.winner, result.backups);
         setPicker((prev) => {
           if (!prev.open) return prev;
@@ -1194,9 +1195,12 @@ export function Title({ type, id, autoplay, resume }: { type: string; id: string
   const playPickedStream = (chosen: RaceStreamCandidate): void => {
     if (!t) return;
     const remainingBackups: RaceStreamCandidate[] = [];
+    const closedSessions = new Set<string>();
     for (const b of picker.streams) {
       if (b.url === chosen.url) continue;
-      if (b.siteSession && b.siteSession !== chosen.siteSession) {
+      if (b.siteSession && b.siteSession !== chosen.siteSession && !closedSessions.has(b.siteSession)) {
+        closedSessions.add(b.siteSession);
+        if (pickerWinnerSessionRef.current === b.siteSession) pickerWinnerSessionRef.current = '';
         void api.site.close(b.siteSession).catch(() => undefined);
       }
       remainingBackups.push(b);

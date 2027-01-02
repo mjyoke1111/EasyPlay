@@ -212,6 +212,7 @@ export function Browse(): JSX.Element {
       window.clearTimeout(epTimer.current);
       window.clearTimeout(epBackupTimer.current);
       const id = idRef.current;
+      idRef.current = '';
       if (id && ui.get().player?.siteSession !== id) void api.site.close(id).catch(() => undefined);
     };
   }, []);
@@ -400,6 +401,7 @@ export function Browse(): JSX.Element {
     if (prev && !player) {
       if (nextSourceRef.current) { nextSourceRef.current = false; return; }
       if (idRef.current && prev.siteSession === idRef.current) {
+        setRealMouse(false);
         setStepsHidden(true);
         void api.site.backFromPlayer(idRef.current).then(setSite).catch(() => undefined);
       }
@@ -520,11 +522,8 @@ export function Browse(): JSX.Element {
       ev.stopPropagation();
       send({ kind: 'key', key: mapped });
     };
-    const onMouseMove = (): void => setRealMouse(true);
-    window.addEventListener('mousemove', onMouseMove, { passive: true });
     window.addEventListener('keydown', onKey, true);
     return () => {
-      window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('keydown', onKey, true);
     };
   }, [send, typing, cursorMode]);
@@ -600,6 +599,7 @@ export function Browse(): JSX.Element {
               <button data-nav className={cursorMode ? 'on' : ''} title="Cursor / focus mode" onClick={() => {
                 const next = !cursorMode;
                 setCursorMode(next);
+                if (next) setRealMouse(false);
                 lsSet('easyplay.cursor', next ? '1' : '0');
                 toast(next ? 'Cursor mode: arrows move it, OK taps' : 'Focus mode: arrows move the page focus', 'info');
               }}>
@@ -696,7 +696,7 @@ export function Browse(): JSX.Element {
         </div>
       )}
 
-      <div className="browse-stage" ref={stageRef} onClick={onStageClick}>
+      <div className="browse-stage" ref={stageRef} onClick={onStageClick} onMouseMove={() => { if (!ui.get().player && !curtainRef.current) setRealMouse(true); }}>
         <div className="browse-frame" style={fit}>
           {frameSrc ? (
             <img
