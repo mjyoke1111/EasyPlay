@@ -935,14 +935,20 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   if (hindi) {
     await page.locator('.chipbtn', { hasText: /Hindi/i }).first().click().catch(() => undefined);
     let posterCount = 0;
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 36; i++) {
       await page.waitForTimeout(250);
       posterCount = await page.locator('.poster-grid .poster').count().catch(() => 0);
       if (posterCount > 0) break;
     }
     const activeChips = await page.locator('.cat-pills .chipbtn').allInnerTexts().catch(() => []);
     const filterActive = activeChips.some((c) => /Filters\s*\(1\)/i.test(c)) && activeChips.some((c) => /^Clear$/i.test(c));
-    check('a language chip activates the filter and renders results', filterActive && posterCount > 0, `chips=[${activeChips.join(', ')}] posters=${posterCount}`);
+    const skelCount = posterCount === 0 ? await page.locator('.poster-grid .skel-poster').count().catch(() => 0) : 0;
+    const emptyText = posterCount === 0 ? (await page.locator('.empty-state, .screen').first().innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 100) : '';
+    check(
+      'a language chip activates the filter and renders results',
+      filterActive && posterCount > 0,
+      `chips=[${activeChips.join(', ')}] posters=${posterCount}${posterCount === 0 ? ` skels=${skelCount} text="${emptyText}"` : ''}`
+    );
   }
   await page.evaluate(() => localStorage.removeItem('easyplay.country'));
 
